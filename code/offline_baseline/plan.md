@@ -384,23 +384,31 @@ Responsibilities:
 - Save metrics, optimized parameters, and visualizations.
 
 Near-term implementation task before multi-start:
+- Highest priority:
+  integrate the geometry-only initialization sampler into `optimizer_loop.py`
+  so optimization starts from multiple sampled `(trans, rot6d, joints)`
+  candidates instead of the current fixed single start pose.
 - Completed: refactor the loop so contact supervision uses `contact_points`
   while penetration supervision uses `collision_points`.
 - Completed: implement the first hand-specific contact-surface specification
   for the current Shadow Hand URDF.
+- Completed: implement a geometry-only initialization sampler that samples
+  global hand translation and rotation without using target contact heatmaps.
 - Next: add contact-surface specifications for other supported hand models so
   the contact/collision split becomes a reusable hand-model capability rather
   than a Shadow-Hand-only special case.
-- Next: revisit initialization only after the hand inventory and contact
-  surface definitions are in place, because poor nearest-point geometry and
-  hand-specific contact semantics both affect the qualitative meaning of the
-  initial pose.
+- Next: after loop integration, evaluate whether the geometry-only sampler
+  needs additional constraints on radius, orientation diversity, or candidate
+  count for stable multi-start optimization.
 
 Default initialization:
 
-- Place the hand around the object bounding sphere or bounding box.
-- Sample several global rotations around high-contact regions.
-- Initialize joints near a neutral or half-closed hand pose.
+- Sample initial hand poses from geometry only, without access to target
+  contact heatmaps or any high-contact supervision.
+- Use an object-centered sampling radius defined from object scale, palm
+  length, and clearance, so the hand starts outside immediate contact.
+- Keep hand joints fixed to an explicit seed pose for the first multi-start
+  baseline; the current implementation uses the neutral hand pose.
 
 The baseline should support multi-start optimization because single-start
 gradient descent is likely to get stuck.

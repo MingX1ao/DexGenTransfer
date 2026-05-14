@@ -207,6 +207,55 @@ class HandKinematics:
             upper=upper,
         )
 
+    def get_neutral_joints(
+        self,
+        *,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        joint_limits = self.get_joint_limits(device=device, dtype=dtype)
+        return 0.5 * (joint_limits.lower + joint_limits.upper)
+
+    def estimate_palm_length(
+        self,
+        *,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        palm_link = self.contact_surface_spec.palm_link_name
+        if palm_link not in self.link_points:
+            raise KeyError(f"Palm link {palm_link} is missing from loaded link points")
+
+        palm_points = self.link_points[palm_link]
+        palm_points = palm_points.to(
+            device=device or palm_points.device,
+            dtype=dtype or palm_points.dtype,
+        )
+        centered = palm_points - palm_points.mean(dim=0, keepdim=True)
+        _, _, vh = torch.linalg.svd(centered, full_matrices=False)
+        principal_axis = vh[0]
+        projections = centered @ principal_axis
+        return projections.max() - projections.min()
+
+    def estimate_local_contact_direction(
+        self,
+        *,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        target_device = device or self._device
+        target_dtype = dtype or self._dtype
+        neutral_joints = self.get_neutral_joints(device=target_device, dtype=target_dtype)
+        trans = torch.zeros((1, 3), dtype=target_dtype, device=target_device)
+        rot6d = torch.tensor(
+            [[1.0, 0.0, 0.0, 0.0, 1.0, 0.0]],
+            dtype=target_dtype,
+            device=target_device,
+        )
+        output = self.forward(trans, rot6d, neutral_joints.unsqueeze(0))
+        contact_center = output.contact_points[0].mean(dim=0)
+        return F.normalize(contact_center, dim=0, eps=1e-8)
+
     def _load_link_points(
         self,
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], torch.Tensor]:

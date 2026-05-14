@@ -68,6 +68,9 @@ Use this Python interpreter:
 - [run_single_grab_optimization.py](./run_single_grab_optimization.py)
   Runs single-sample GRAB optimization and exports `raw_data.npz`,
   `scene_points.ply`, and `metadata.json`.
+- [sample_initial_grab_poses.py](./sample_initial_grab_poses.py)
+  Samples geometry-only initial hand poses for one GRAB object and exports
+  candidate tensors plus a preview scene.
 
 ## Data Assumptions
 
@@ -154,32 +157,51 @@ What is not implemented yet:
 Run one GRAB sample:
 
 ```bash
-/home/junhao_wang/miniconda3/envs/GripperHandAdapter/bin/python \
-  code/offline_baseline/run_single_grab_optimization.py \
+python code/offline_baseline/run_single_grab_optimization.py \
   --grab-root data/contactmap/GRAB/data_extract
 ```
 
 Run on GPU explicitly:
 
 ```bash
-/home/junhao_wang/miniconda3/envs/GripperHandAdapter/bin/python \
-  code/offline_baseline/run_single_grab_optimization.py \
+python code/offline_baseline/run_single_grab_optimization.py \
   --grab-root data/contactmap/GRAB/data_extract \
   --device cuda
 ```
 
 `--device auto` is the default and prefers CUDA when available.
 
+Sample geometry-only initial poses:
+
+```bash
+python code/offline_baseline/sample_initial_grab_poses.py \
+  --grab-root data/contactmap/GRAB/data_extract
+```
+
+This sampler does not use `target_heatmap` and keeps hand joints fixed at the
+neutral pose. It samples only global translation and rotation, and by default
+applies a 180-degree flip of the local hand `z` axis before aligning the hand
+toward the object.
+
 ## Export Notes
 
 The runnable optimization script exports a combined `scene_points.ply` for
 headless inspection.
 
-- Object points are colored by GRAB ground-truth `contact_frequency`.
-- Hand points are the optimized hand point cloud and use a uniform color.
+- In optimization exports, object points are colored by GRAB ground-truth
+  `contact_frequency`.
+- In optimization exports, green hand points are contact-capable hand surface
+  points and blue hand points are collision-only points.
 - This means the object colors in the exported scene are reference supervision,
   not the predicted contact heatmap.
 - `raw_data.npz` contains both sampled optimization tensors and full object-side
   reference arrays.
 - `metadata.json` records run arguments, final metrics, history, and the
   resolved execution device.
+
+The initialization-sampling script exports a separate `scene_points.ply` where:
+
+- Object points are colored uniformly in gray.
+- Green hand points are contact-capable hand surface points.
+- Blue hand points are collision-only hand surface points.
+- No target heatmap is used or visualized in this export.
