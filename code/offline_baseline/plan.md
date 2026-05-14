@@ -1,5 +1,22 @@
 # Project Plan: Offline Differentiable Dexterous Grasp Baseline from Contact Maps
 
+## Status Snapshot
+
+Status as of 2026-05-14, based on the current implementation under
+`code/offline_baseline`.
+
+- Completed:
+  GRAB canonical loader, aligned-distance contact heatmap, URDF-based hand
+  kinematics, object SDF build/query, loss computation, single-sample
+  optimization loop, and headless artifact export.
+- Partially completed:
+  Single-sample optimization is implemented, but the plan's intended
+  multi-start orchestration, richer evaluation metrics, and richer
+  visualization outputs are not implemented yet.
+- Not completed:
+  DexGraspNet adapter, benchmark runner, cached SDF volumes, config system, and
+  broader evaluation/logging infrastructure.
+
 ## 0. Code Development Principles
 
 Keep the implementation simple and explicit.
@@ -27,6 +44,11 @@ Keep the implementation simple and explicit.
 This baseline skips the World Model stage for now. The input is an existing
 object-side contact map dataset, and the output is an optimized dexterous hand
 pose and joint configuration whose induced contact map matches the target.
+
+Status:
+- Core single-sample pipeline goal is completed.
+- Remaining gap is to turn the current minimal baseline into a stronger
+  experiment framework with multi-start search and batch evaluation.
 
 The first milestone is to run the full offline optimization pipeline:
 
@@ -188,6 +210,12 @@ valid ranges.
 
 ### 4.1 Dataset Module (`datasets/contactmap_dataset.py`)
 
+Status:
+- Completed: GRAB sample discovery, required-file validation, canonical sample
+  interface, mesh loading, vertex-normal computation, and metadata extraction.
+- Not completed: deterministic subsampling inside the dataset module and object
+  normalization/remapping support.
+
 Responsibilities:
 
 - Enumerate GRAB sequence folders.
@@ -199,13 +227,34 @@ Responsibilities:
 
 ### 4.2 Kinematics Module (`kinematics_module.py`)
 
+Status:
+- Completed: URDF loading, joint-limit parsing, differentiable forward
+  kinematics, and batched dense hand-point output.
+- Not completed: split outputs for contact-vs-collision point sets, explicit
+  sparse contact candidate points, and optional `hand_link_ids` debug output.
+
+Design decision:
+- The hand representation must separate contact geometry from collision
+  geometry.
+- `collision_points` may include a broad hand surface used for penetration
+  penalties.
+- `contact_points` must exclude non-contacting structures such as forearm,
+  wrist, and other back-side geometry that should not supervise object-side
+  contact matching.
+- The split between `contact_points` and `collision_points` must not be hardcoded
+  as a single global heuristic for all hands. Each hand model should provide its
+  own contact-surface specification.
+- A hand-specific contact-surface specification should define:
+  which links participate in contact matching, which side of those links is
+  considered contact-capable, and which links remain collision-only.
+
 Responsibilities:
 
 - Load hand assets from `data/HandsAndObejects/hands`.
 - Convert `trans`, `rot6d`, and `joints` into world-space hand points.
 - Use differentiable forward kinematics for the selected hand model.
-- Return both dense hand surface points and sparse contact candidate points if
-  the hand asset provides them.
+- Return both dense collision points and contact-filtered points, and optionally
+  sparse contact candidate points if the hand asset provides them.
 
 Asset-path convention:
 
@@ -221,15 +270,29 @@ Expected input:
 
 Expected output:
 
-- `hand_points`: `(B, M, 3)`.
+- `collision_points`: `(B, M, 3)`.
+- `contact_points`: `(B, K, 3)`.
 - optional `hand_link_ids`: `(M,)` for debugging and visualization.
 
 ### 4.3 Contact Math Module (`contact_math.py`)
 
+Status:
+- Completed: aligned-distance computation, chunked object-point processing, and
+  `exp(-D / tau)` heatmap conversion.
+
+Design decision:
+- Object-side contact prediction must use `contact_points`, not the full hand
+  point cloud.
+- The previous behavior of querying against all visual-mesh points is not a
+  valid long-term design, because it incorrectly allows wrist, forearm, hand
+  back, and other non-contact surfaces to dominate the nearest-point query.
+- Penetration penalties may continue to use `collision_points`, which can be
+  denser and more inclusive than the contact set.
+
 Responsibilities:
 
 - Compute a differentiable object-side contact heatmap from object points,
-  object normals, and hand points.
+  object normals, and hand contact points.
 - Implement the aligned distance used by GenDexGrasp-style contact matching.
 
 For each object point `v_o` and hand point `v_h`:
@@ -253,6 +316,10 @@ Notes:
   GRAB heatmaps: smaller `D` means stronger contact.
 
 ### 4.4 Loss Module (`loss_module.py`)
+
+Status:
+- Completed: contact loss, penetration loss, joint-limit loss, joint-prior
+  loss, pose-prior loss, and weighted total loss.
 
 The first baseline should include:
 
@@ -278,6 +345,11 @@ mix of touched and untouched vertices.
 
 ### 4.5 SDF / Collision Module (`object_sdf.py`)
 
+Status:
+- Completed: mesh-path resolution, regular-grid SDF construction, and
+  differentiable SDF query with `grid_sample`.
+- Not completed: SDF caching by object ID / normalization setting.
+
 Responsibilities:
 
 - Precompute or lazily build an object SDF grid from the object mesh.
@@ -289,6 +361,13 @@ important than having a stable penalty that discourages obvious penetration.
 
 ### 4.6 Optimizer Loop (`optimizer_loop.py`)
 
+Status:
+- Partially completed: single-sample loading, point subsampling, hand
+  initialization, gradient-based optimization, and final artifact export are
+  implemented.
+- Not completed: multiple initial candidates, best-candidate selection, and
+  broader experiment/result management.
+
 Responsibilities:
 
 - Build batches from canonical dataset samples.
@@ -296,6 +375,15 @@ Responsibilities:
 - Run gradient-based optimization.
 - Select the best candidate by total loss or validation metrics.
 - Save metrics, optimized parameters, and visualizations.
+
+Near-term implementation task before multi-start:
+- Refactor the loop so contact supervision uses `contact_points` while
+  penetration supervision uses `collision_points`.
+- Implement the first hand-specific contact-surface specification for the
+  current Shadow Hand URDF before adding multi-start initialization.
+- Revisit initialization only after the contact surface definition is corrected,
+  because poor nearest-point geometry currently corrupts the qualitative meaning
+  of the initial pose.
 
 Default initialization:
 
@@ -307,6 +395,13 @@ The baseline should support multi-start optimization because single-start
 gradient descent is likely to get stuck.
 
 ## 5. Evaluation and Logging
+
+Status:
+- Partially completed: final loss terms, optimization history, `raw_data.npz`,
+  `scene_points.ply`, and `metadata.json` export are implemented.
+- Not completed: the full metric set below, predicted/error heatmap
+  visualizations, optimization-curve plots, and the richer run-directory layout
+  described here.
 
 Metrics:
 
@@ -352,30 +447,58 @@ outputs/offlineBaseline/<timestamp>/
 
 ### Milestone 1: GRAB Data Loader and Visualization
 
+Status: Partially completed.
+
 - Implement a GRAB adapter returning the canonical sample interface.
+- Completed.
 - Verify that `contact_frequency` aligns with vertices loaded from
   `contact_heatmap.ply`.
+- Completed through strict shape checks in the loader.
 - Add a script to export target heatmap visualizations for a few samples.
+- Not completed. Current export is a combined scene point cloud from the
+  optimization entrypoint, not a dedicated target-heatmap visualization script.
 
 ### Milestone 2: Contact Math Smoke Test
 
+Status: Completed at module level, but no dedicated smoke-test script exists.
+
 - Implement aligned distance contact prediction from arbitrary hand points.
+- Completed.
 - Test on synthetic hand points near a GRAB object mesh.
+- Not completed as a dedicated scripted test.
 - Verify output shape, range, gradients, and memory behavior.
+- Partially completed in implementation structure and validation, but not as a
+  formal standalone test artifact.
 
 ### Milestone 3: Hand FK Integration
 
+Status: Completed for the baseline scope.
+
 - Load the chosen dexterous hand model.
+- Completed.
 - Produce differentiable hand points from `trans`, `rot6d`, and `joints`.
+- Completed.
 - Add joint limit handling.
+- Completed via parsed joint limits and loss-based regularization.
 
 ### Milestone 4: Single-Sample Optimization
 
+Status: Partially completed.
+
 - Optimize one GRAB sequence with multi-start initialization.
+- Partially completed: single-sequence optimization exists, but multi-start
+  initialization is not implemented.
 - Log contact loss, penetration loss, and predicted heatmap.
+- Partially completed: contact and penetration losses are logged, predicted
+  heatmap is exported in `raw_data.npz`, but no dedicated predicted-heatmap
+  visualization is produced.
 - Save the best hand parameters and visual overlays.
+- Partially completed: final parameters and a combined scene point cloud are
+  exported, but there is no multi-candidate "best" selection yet.
 
 ### Milestone 5: Small Benchmark
+
+Status: Not completed.
 
 - Run the baseline on a small set of GRAB objects and sequences.
 - Report contact fit, penetration, and stability metrics.
