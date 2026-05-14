@@ -230,8 +230,11 @@ Responsibilities:
 Status:
 - Completed: URDF loading, joint-limit parsing, differentiable forward
   kinematics, and batched dense hand-point output.
-- Not completed: split outputs for contact-vs-collision point sets, explicit
-  sparse contact candidate points, and optional `hand_link_ids` debug output.
+- Partially completed: split outputs for contact-vs-collision point sets are
+  implemented for the current Shadow Hand baseline.
+- Not completed: contact-surface specifications for additional hand models,
+  explicit sparse contact candidate points, and optional `hand_link_ids` debug
+  output.
 
 Design decision:
 - The hand representation must separate contact geometry from collision
@@ -247,6 +250,10 @@ Design decision:
 - A hand-specific contact-surface specification should define:
   which links participate in contact matching, which side of those links is
   considered contact-capable, and which links remain collision-only.
+- The current Shadow Hand implementation is only the first registered contact
+  specification. Additional supported hands must add their own explicit
+  contact-vs-collision definitions before they are used in optimization
+  experiments.
 
 Responsibilities:
 
@@ -377,13 +384,17 @@ Responsibilities:
 - Save metrics, optimized parameters, and visualizations.
 
 Near-term implementation task before multi-start:
-- Refactor the loop so contact supervision uses `contact_points` while
-  penetration supervision uses `collision_points`.
-- Implement the first hand-specific contact-surface specification for the
-  current Shadow Hand URDF before adding multi-start initialization.
-- Revisit initialization only after the contact surface definition is corrected,
-  because poor nearest-point geometry currently corrupts the qualitative meaning
-  of the initial pose.
+- Completed: refactor the loop so contact supervision uses `contact_points`
+  while penetration supervision uses `collision_points`.
+- Completed: implement the first hand-specific contact-surface specification
+  for the current Shadow Hand URDF.
+- Next: add contact-surface specifications for other supported hand models so
+  the contact/collision split becomes a reusable hand-model capability rather
+  than a Shadow-Hand-only special case.
+- Next: revisit initialization only after the hand inventory and contact
+  surface definitions are in place, because poor nearest-point geometry and
+  hand-specific contact semantics both affect the qualitative meaning of the
+  initial pose.
 
 Default initialization:
 

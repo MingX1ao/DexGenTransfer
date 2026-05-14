@@ -140,22 +140,29 @@ def _write_raw_data(path: Path, sample, result) -> None:
         predicted_heatmap_sampled=result.predicted_heatmap.cpu().numpy(),
         object_points_full=sample.obj_points,
         target_heatmap_full=sample.target_heatmap,
-        hand_points=result.hand_points.cpu().numpy(),
+        hand_contact_points=result.contact_points.cpu().numpy(),
+        hand_collision_points=result.collision_points.cpu().numpy(),
     )
 
 
 def _write_scene_point_cloud(path: Path, sample, result) -> None:
     object_points = sample.obj_points.astype(np.float32)
-    hand_points = result.hand_points[0].cpu().numpy().astype(np.float32)
+    contact_points = result.contact_points[0].cpu().numpy().astype(np.float32)
+    collision_points = result.collision_points[0].cpu().numpy().astype(np.float32)
+    collision_only_points = _subtract_contact_points(collision_points, contact_points)
 
     object_colors = _heatmap_to_rgba(sample.target_heatmap)
-    hand_colors = np.tile(
+    contact_colors = np.tile(
+        np.array([[0, 200, 0, 255]], dtype=np.uint8),
+        (contact_points.shape[0], 1),
+    )
+    collision_colors = np.tile(
         np.array([[30, 144, 255, 255]], dtype=np.uint8),
-        (hand_points.shape[0], 1),
+        (collision_only_points.shape[0], 1),
     )
 
-    scene_points = np.concatenate([object_points, hand_points], axis=0)
-    scene_colors = np.concatenate([object_colors, hand_colors], axis=0)
+    scene_points = np.concatenate([object_points, collision_only_points, contact_points], axis=0)
+    scene_colors = np.concatenate([object_colors, collision_colors, contact_colors], axis=0)
     cloud = trimesh.points.PointCloud(vertices=scene_points, colors=scene_colors)
     cloud.export(path)
 
@@ -185,7 +192,8 @@ def _write_metadata(
         },
         "visualization_notes": {
             "object_points": "Colored by GRAB ground-truth contact_frequency for reference.",
-            "hand_points": "Colored uniformly for the optimized hand point cloud.",
+            "hand_collision_points": "Blue points show the broad hand surface used for SDF penetration queries.",
+            "hand_contact_points": "Green points show the filtered contact-capable hand surface used for contact matching.",
         },
         "final_metrics": {
             "total": float(result.final_loss.total.item()),
@@ -207,6 +215,30 @@ def _heatmap_to_rgba(heatmap: np.ndarray) -> np.ndarray:
     blue = np.round(255.0 * (1.0 - clipped)).astype(np.uint8)
     alpha = np.full_like(red, 255, dtype=np.uint8)
     return np.stack([red, green, blue, alpha], axis=1)
+
+
+def _subtract_contact_points(
+    collision_points: np.ndarray,
+    contact_points: np.ndarray,
+) -> np.ndarray:
+    if collision_points.ndim != 2 or collision_points.shape[1] != 3:
+        raise ValueError(
+            f"collision_points must have shape (N, 3), got {collision_points.shape}"
+        )
+    if contact_points.ndim != 2 or contact_points.shape[1] != 3:
+        raise ValueError(f"contact_points must have shape (K, 3), got {contact_points.shape}")
+
+    collision_keys = np.round(collision_points, decimals=7)
+    contact_keys = np.round(contact_points, decimals=7)
+
+    collision_view = np.ascontiguousarray(collision_keys).view(
+        np.dtype((np.void, collision_keys.dtype.itemsize * collision_keys.shape[1]))
+    ).reshape(-1)
+    contact_view = np.ascontiguousarray(contact_keys).view(
+        np.dtype((np.void, contact_keys.dtype.itemsize * contact_keys.shape[1]))
+    ).reshape(-1)
+    keep_mask = ~np.isin(collision_view, contact_view)
+    return collision_points[keep_mask]
 
 
 if __name__ == "__main__":

@@ -47,7 +47,8 @@ class OptimizationResult:
     final_state: OptimizerState
     final_loss: LossBreakdown
     predicted_heatmap: torch.Tensor
-    hand_points: torch.Tensor
+    contact_points: torch.Tensor
+    collision_points: torch.Tensor
     object_points: torch.Tensor
     target_heatmap: torch.Tensor
     history: list[dict[str, float]]
@@ -103,12 +104,12 @@ def optimize_grab_sample(
         pred_heatmap = compute_contact_heatmap(
             obj_points,
             obj_normals,
-            hand_output.hand_points,
+            hand_output.contact_points,
             gamma=config.gamma,
             tau=config.tau,
             chunk_size=config.contact_chunk_size,
         )
-        sampled_sdf = query_sdf(sdf_volume, hand_output.hand_points)
+        sampled_sdf = query_sdf(sdf_volume, hand_output.collision_points)
         loss = compute_total_loss(
             pred_heatmap=pred_heatmap,
             target_heatmap=target_heatmap,
@@ -142,12 +143,12 @@ def optimize_grab_sample(
         final_heatmap = compute_contact_heatmap(
             obj_points,
             obj_normals,
-            final_hand.hand_points,
+            final_hand.contact_points,
             gamma=config.gamma,
             tau=config.tau,
             chunk_size=config.contact_chunk_size,
         )
-        final_sdf = query_sdf(sdf_volume, final_hand.hand_points)
+        final_sdf = query_sdf(sdf_volume, final_hand.collision_points)
         final_loss = compute_total_loss(
             pred_heatmap=final_heatmap,
             target_heatmap=target_heatmap,
@@ -171,7 +172,8 @@ def optimize_grab_sample(
         final_state=final_state,
         final_loss=final_loss,
         predicted_heatmap=final_heatmap.detach().clone(),
-        hand_points=final_hand.hand_points.detach().clone(),
+        contact_points=final_hand.contact_points.detach().clone(),
+        collision_points=final_hand.collision_points.detach().clone(),
         object_points=obj_points.detach().clone(),
         target_heatmap=target_heatmap.detach().clone(),
         history=history,

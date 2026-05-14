@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytorch_kinematics as pk
 import torch
+import torch.nn.functional as F
 import trimesh
 
 from utils.validation import (
@@ -21,8 +22,22 @@ HAND_ASSET_ROOT = Path("data/HandsAndObejects/hands")
 
 @dataclass(frozen=True)
 class HandKinematicsOutput:
-    hand_points: torch.Tensor
+    collision_points: torch.Tensor
+    contact_points: torch.Tensor
     link_point_counts: torch.Tensor
+    contact_link_point_counts: torch.Tensor
+
+    @property
+    def hand_points(self) -> torch.Tensor:
+        return self.collision_points
+
+
+@dataclass(frozen=True)
+class ContactSurfaceSpec:
+    palm_link_name: str
+    cavity_point_in_palm: tuple[float, float, float]
+    contact_link_names: tuple[str, ...]
+    contact_point_fractions: dict[str, float]
 
 
 @dataclass(frozen=True)
@@ -47,8 +62,10 @@ class HandKinematics:
         if not self.joint_names:
             raise RuntimeError(f"No actuated joints found in URDF: {self.urdf_path}")
 
-        self.link_points, self.link_point_counts = self._load_link_points()
+        self.link_points, self.link_normals, self.link_point_counts = self._load_link_points()
         self.joint_limits = self._load_joint_limits()
+        self.contact_surface_spec = self._build_contact_surface_spec()
+        self.contact_link_point_counts = self._build_contact_link_point_counts()
         self._device = torch.device("cpu")
         self._dtype = torch.float32
 
@@ -68,7 +85,12 @@ class HandKinematics:
             name: points.to(device=target_device, dtype=target_dtype)
             for name, points in self.link_points.items()
         }
+        self.link_normals = {
+            name: normals.to(device=target_device, dtype=target_dtype)
+            for name, normals in self.link_normals.items()
+        }
         self.link_point_counts = self.link_point_counts.to(device=target_device)
+        self.contact_link_point_counts = self.contact_link_point_counts.to(device=target_device)
         self.joint_limits = JointLimits(
             joint_names=self.joint_limits.joint_names,
             lower=self.joint_limits.lower.to(device=target_device, dtype=target_dtype),
@@ -105,10 +127,19 @@ class HandKinematics:
 
         rotation = pk.rotation_6d_to_matrix(rot6d)
         fk_results = self.chain.forward_kinematics(joints)
+        cavity_center = self._compute_cavity_center(
+            fk_results,
+            rotation=rotation,
+            trans=trans,
+            dtype=trans.dtype,
+            device=trans.device,
+        )
 
         base_counts = self.link_point_counts.to(device=trans.device)
+        contact_counts = self.contact_link_point_counts.to(device=trans.device)
 
-        world_points = []
+        collision_points = []
+        contact_points = []
         for link_name, local_points in self.link_points.items():
             if local_points.numel() == 0:
                 continue
@@ -117,19 +148,46 @@ class HandKinematics:
 
             link_transform = fk_results[link_name]
             local_points = local_points.to(device=trans.device, dtype=trans.dtype)
+            local_normals = self.link_normals[link_name].to(device=trans.device, dtype=trans.dtype)
             batch_link_points = local_points.unsqueeze(0).expand(trans.shape[0], -1, -1)
-            link_world_points = link_transform.transform_points(batch_link_points)
-            link_world_points = torch.matmul(link_world_points, rotation.transpose(1, 2))
-            link_world_points = link_world_points + trans.unsqueeze(1)
-            world_points.append(link_world_points)
+            batch_link_normals = local_normals.unsqueeze(0).expand(trans.shape[0], -1, -1)
 
-        if not world_points:
+            link_world_points = self._transform_link_points(
+                link_transform,
+                batch_link_points,
+                rotation=rotation,
+                trans=trans,
+            )
+            link_world_normals = self._transform_link_normals(
+                link_transform,
+                batch_link_normals,
+                rotation=rotation,
+            )
+            collision_points.append(link_world_points)
+
+            if link_name in self.contact_surface_spec.contact_link_names:
+                selected = self._select_contact_points(
+                    link_name,
+                    link_world_points=link_world_points,
+                    link_world_normals=link_world_normals,
+                    cavity_center=cavity_center,
+                )
+                contact_points.append(selected)
+
+        if not collision_points:
             raise RuntimeError(f"No link points were loaded from URDF meshes: {self.urdf_path}")
+        if not contact_points:
+            raise RuntimeError(
+                f"No contact points were selected for hand model: {self.urdf_path}"
+            )
 
-        hand_points = torch.cat(world_points, dim=1)
+        collision_points_tensor = torch.cat(collision_points, dim=1)
+        contact_points_tensor = torch.cat(contact_points, dim=1)
         return HandKinematicsOutput(
-            hand_points=hand_points,
+            collision_points=collision_points_tensor,
+            contact_points=contact_points_tensor,
             link_point_counts=base_counts,
+            contact_link_point_counts=contact_counts,
         )
 
     def get_joint_limits(
@@ -149,26 +207,35 @@ class HandKinematics:
             upper=upper,
         )
 
-    def _load_link_points(self) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+    def _load_link_points(
+        self,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], torch.Tensor]:
         tree = ET.parse(self.urdf_path)
         root = tree.getroot()
         link_points: dict[str, torch.Tensor] = {}
+        link_normals: dict[str, torch.Tensor] = {}
         link_counts: list[int] = []
 
         for link_element in root.findall("link"):
             link_name = link_element.attrib["name"]
-            visual_points = self._load_visual_points(link_element)
-            if visual_points is None:
+            visual_geometry = self._load_visual_points(link_element)
+            if visual_geometry is None:
                 continue
+            visual_points, visual_normals = visual_geometry
             link_points[link_name] = visual_points
+            link_normals[link_name] = visual_normals
             link_counts.append(visual_points.shape[0])
 
         if not link_points:
             raise RuntimeError(f"No visual mesh points could be loaded from URDF: {self.urdf_path}")
-        return link_points, torch.tensor(link_counts, dtype=torch.int64)
+        return link_points, link_normals, torch.tensor(link_counts, dtype=torch.int64)
 
-    def _load_visual_points(self, link_element: ET.Element) -> torch.Tensor | None:
+    def _load_visual_points(
+        self,
+        link_element: ET.Element,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
         collected_points: list[torch.Tensor] = []
+        collected_normals: list[torch.Tensor] = []
 
         for visual in link_element.findall("visual"):
             geometry = visual.find("geometry")
@@ -197,15 +264,151 @@ class HandKinematics:
                 raise TypeError(f"Expected a single mesh in {mesh_path}, got {type(mesh_data).__name__}")
 
             vertices = torch.from_numpy(mesh_data.vertices.astype("float32"))
+            normals = torch.from_numpy(mesh_data.vertex_normals.astype("float32"))
             vertices = vertices * scale.unsqueeze(0)
             rotation = _rpy_to_matrix(visual_rpy)
             vertices = torch.matmul(vertices, rotation.transpose(0, 1))
             vertices = vertices + visual_xyz.unsqueeze(0)
+            normals = torch.matmul(normals, rotation.transpose(0, 1))
+            normals = F.normalize(normals, dim=-1, eps=1e-8)
             collected_points.append(vertices)
+            collected_normals.append(normals)
 
         if not collected_points:
             return None
-        return torch.cat(collected_points, dim=0)
+        return torch.cat(collected_points, dim=0), torch.cat(collected_normals, dim=0)
+
+    def _build_contact_surface_spec(self) -> ContactSurfaceSpec:
+        if self.urdf_path.name == "shadow_hand_right.urdf":
+            return ContactSurfaceSpec(
+                palm_link_name="palm",
+                cavity_point_in_palm=(0.01, -0.03, 0.10),
+                contact_link_names=(
+                    "palm",
+                    "ffproximal",
+                    "ffmiddle",
+                    "ffdistal",
+                    "mfproximal",
+                    "mfmiddle",
+                    "mfdistal",
+                    "rfproximal",
+                    "rfmiddle",
+                    "rfdistal",
+                    "lfmetacarpal",
+                    "lfproximal",
+                    "lfmiddle",
+                    "lfdistal",
+                    "thproximal",
+                    "thmiddle",
+                    "thdistal",
+                ),
+                contact_point_fractions={
+                    "palm": 0.40,
+                    "lfmetacarpal": 0.30,
+                    "thproximal": 0.45,
+                    "thmiddle": 0.45,
+                    "thdistal": 0.50,
+                },
+            )
+        raise RuntimeError(
+            "No contact-surface specification is registered for hand URDF: "
+            f"{self.urdf_path}. Add a hand-specific spec before using this model."
+        )
+
+    def _build_contact_link_point_counts(self) -> torch.Tensor:
+        missing = set(self.contact_surface_spec.contact_link_names).difference(self.link_points.keys())
+        if missing:
+            raise RuntimeError(
+                "Contact-surface specification references unknown links: "
+                f"{sorted(missing)} for {self.urdf_path}"
+            )
+
+        counts: list[int] = []
+        for link_name in self.contact_surface_spec.contact_link_names:
+            num_points = self.link_points[link_name].shape[0]
+            fraction = self.contact_surface_spec.contact_point_fractions.get(link_name, 0.35)
+            validate_finite_scalar(f"{link_name}.contact_point_fraction", fraction, positive=True)
+            if fraction > 1.0:
+                raise ValueError(
+                    f"{link_name}.contact_point_fraction must be <= 1.0, got {fraction}"
+                )
+            count = max(1, int(round(fraction * num_points)))
+            counts.append(count)
+        return torch.tensor(counts, dtype=torch.int64)
+
+    def _compute_cavity_center(
+        self,
+        fk_results: dict[str, object],
+        *,
+        rotation: torch.Tensor,
+        trans: torch.Tensor,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        palm_link = self.contact_surface_spec.palm_link_name
+        if palm_link not in fk_results:
+            raise KeyError(f"Palm link {palm_link} is missing from forward_kinematics results")
+
+        cavity_point = torch.tensor(
+            self.contact_surface_spec.cavity_point_in_palm,
+            dtype=dtype,
+            device=device,
+        ).view(1, 1, 3)
+        cavity_point = cavity_point.expand(trans.shape[0], -1, -1)
+        palm_world = self._transform_link_points(
+            fk_results[palm_link],
+            cavity_point,
+            rotation=rotation,
+            trans=trans,
+        )
+        return palm_world[:, 0, :]
+
+    @staticmethod
+    def _transform_link_points(
+        link_transform,
+        points: torch.Tensor,
+        *,
+        rotation: torch.Tensor,
+        trans: torch.Tensor,
+    ) -> torch.Tensor:
+        world_points = link_transform.transform_points(points)
+        world_points = torch.matmul(world_points, rotation.transpose(1, 2))
+        world_points = world_points + trans.unsqueeze(1)
+        return world_points
+
+    @staticmethod
+    def _transform_link_normals(
+        link_transform,
+        normals: torch.Tensor,
+        *,
+        rotation: torch.Tensor,
+    ) -> torch.Tensor:
+        zeros = torch.zeros((normals.shape[0], 1, 3), dtype=normals.dtype, device=normals.device)
+        world_origin = link_transform.transform_points(zeros)
+        world_normals = link_transform.transform_points(normals) - world_origin
+        world_normals = torch.matmul(world_normals, rotation.transpose(1, 2))
+        return F.normalize(world_normals, dim=-1, eps=1e-8)
+
+    def _select_contact_points(
+        self,
+        link_name: str,
+        *,
+        link_world_points: torch.Tensor,
+        link_world_normals: torch.Tensor,
+        cavity_center: torch.Tensor,
+    ) -> torch.Tensor:
+        direction_to_cavity = F.normalize(
+            cavity_center.unsqueeze(1) - link_world_points,
+            dim=-1,
+            eps=1e-8,
+        )
+        alignment = (link_world_normals * direction_to_cavity).sum(dim=-1)
+
+        fraction = self.contact_surface_spec.contact_point_fractions.get(link_name, 0.35)
+        num_keep = max(1, int(round(fraction * link_world_points.shape[1])))
+        topk_indices = torch.topk(alignment, k=num_keep, dim=1, largest=True, sorted=False).indices
+        gather_indices = topk_indices.unsqueeze(-1).expand(-1, -1, link_world_points.shape[-1])
+        return torch.gather(link_world_points, dim=1, index=gather_indices)
 
     def _load_joint_limits(self) -> JointLimits:
         tree = ET.parse(self.urdf_path)
