@@ -1,0 +1,241 @@
+from __future__ import annotations
+
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytorch_kinematics as pk
+import torch
+import trimesh
+
+from utils.validation import (
+    validate_finite_scalar,
+    validate_same_device,
+    validate_torch_tensor,
+    validate_vector_batch_pair,
+)
+
+
+HAND_ASSET_ROOT = Path("data/HandsAndObejects/hands")
+
+
+@dataclass(frozen=True)
+class HandKinematicsOutput:
+    hand_points: torch.Tensor
+    link_point_counts: torch.Tensor
+
+
+@dataclass(frozen=True)
+class JointLimits:
+    joint_names: list[str]
+    lower: torch.Tensor
+    upper: torch.Tensor
+
+
+class HandKinematics:
+    def __init__(self, urdf_path: str | Path) -> None:
+        self.urdf_path = Path(urdf_path)
+        if not self.urdf_path.exists():
+            raise FileNotFoundError(f"URDF path does not exist: {self.urdf_path}")
+        if self.urdf_path.suffix.lower() != ".urdf":
+            raise ValueError(f"Expected a .urdf file, got: {self.urdf_path}")
+
+        urdf_bytes = self.urdf_path.read_bytes()
+        self.chain = pk.build_chain_from_urdf(urdf_bytes)
+        self.urdf_dir = self.urdf_path.parent
+        self.joint_names = self.chain.get_joint_parameter_names()
+        if not self.joint_names:
+            raise RuntimeError(f"No actuated joints found in URDF: {self.urdf_path}")
+
+        self.link_points, self.link_point_counts = self._load_link_points()
+        self.joint_limits = self._load_joint_limits()
+
+    def num_joints(self) -> int:
+        return len(self.joint_names)
+
+    def forward(
+        self,
+        trans: torch.Tensor,
+        rot6d: torch.Tensor,
+        joints: torch.Tensor,
+    ) -> HandKinematicsOutput:
+        validate_torch_tensor("trans", trans, ndim=2)
+        validate_torch_tensor("rot6d", rot6d, ndim=2)
+        validate_torch_tensor("joints", joints, ndim=2)
+        if trans.shape[1] != 3:
+            raise ValueError(f"trans must have shape (B, 3), got {tuple(trans.shape)}")
+        if rot6d.shape[1] != 6:
+            raise ValueError(f"rot6d must have shape (B, 6), got {tuple(rot6d.shape)}")
+        if joints.shape[1] != self.num_joints():
+            raise ValueError(
+                f"joints width must match URDF joint count {self.num_joints()}, "
+                f"got {joints.shape[1]}"
+            )
+        if trans.shape[0] != rot6d.shape[0] or trans.shape[0] != joints.shape[0]:
+            raise ValueError(
+                "trans, rot6d, and joints must share the same batch size, got "
+                f"{trans.shape[0]}, {rot6d.shape[0]}, {joints.shape[0]}"
+            )
+        validate_same_device(("trans", trans), ("rot6d", rot6d), ("joints", joints))
+
+        rotation = pk.rotation_6d_to_matrix(rot6d)
+        fk_results = self.chain.forward_kinematics(joints)
+
+        base_counts = self.link_point_counts.to(device=trans.device)
+
+        world_points = []
+        for link_name, local_points in self.link_points.items():
+            if local_points.numel() == 0:
+                continue
+            if link_name not in fk_results:
+                raise KeyError(f"Link {link_name} is missing from forward_kinematics results")
+
+            link_transform = fk_results[link_name]
+            local_points = local_points.to(device=trans.device, dtype=trans.dtype)
+            batch_link_points = local_points.unsqueeze(0).expand(trans.shape[0], -1, -1)
+            link_world_points = link_transform.transform_points(batch_link_points)
+            link_world_points = torch.matmul(link_world_points, rotation.transpose(1, 2))
+            link_world_points = link_world_points + trans.unsqueeze(1)
+            world_points.append(link_world_points)
+
+        if not world_points:
+            raise RuntimeError(f"No link points were loaded from URDF meshes: {self.urdf_path}")
+
+        hand_points = torch.cat(world_points, dim=1)
+        return HandKinematicsOutput(
+            hand_points=hand_points,
+            link_point_counts=base_counts,
+        )
+
+    def get_joint_limits(
+        self,
+        *,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> JointLimits:
+        lower = self.joint_limits.lower
+        upper = self.joint_limits.upper
+        if device is not None or dtype is not None:
+            lower = lower.to(device=device or lower.device, dtype=dtype or lower.dtype)
+            upper = upper.to(device=device or upper.device, dtype=dtype or upper.dtype)
+        return JointLimits(
+            joint_names=list(self.joint_limits.joint_names),
+            lower=lower,
+            upper=upper,
+        )
+
+    def _load_link_points(self) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        tree = ET.parse(self.urdf_path)
+        root = tree.getroot()
+        link_points: dict[str, torch.Tensor] = {}
+        link_counts: list[int] = []
+
+        for link_element in root.findall("link"):
+            link_name = link_element.attrib["name"]
+            visual_points = self._load_visual_points(link_element)
+            if visual_points is None:
+                continue
+            link_points[link_name] = visual_points
+            link_counts.append(visual_points.shape[0])
+
+        if not link_points:
+            raise RuntimeError(f"No visual mesh points could be loaded from URDF: {self.urdf_path}")
+        return link_points, torch.tensor(link_counts, dtype=torch.int64)
+
+    def _load_visual_points(self, link_element: ET.Element) -> torch.Tensor | None:
+        collected_points: list[torch.Tensor] = []
+
+        for visual in link_element.findall("visual"):
+            geometry = visual.find("geometry")
+            if geometry is None:
+                continue
+            mesh = geometry.find("mesh")
+            if mesh is None:
+                continue
+
+            mesh_filename = mesh.attrib.get("filename")
+            if mesh_filename is None:
+                raise RuntimeError(
+                    f"Mesh filename missing in link {link_element.attrib['name']} of {self.urdf_path}"
+                )
+            mesh_path = self.urdf_dir / mesh_filename
+            if not mesh_path.exists():
+                raise FileNotFoundError(f"Referenced mesh does not exist: {mesh_path}")
+
+            scale = _parse_xyz(mesh.attrib.get("scale", "1 1 1"))
+            origin = visual.find("origin")
+            visual_xyz = _parse_xyz(origin.attrib.get("xyz", "0 0 0")) if origin is not None else torch.zeros(3)
+            visual_rpy = _parse_xyz(origin.attrib.get("rpy", "0 0 0")) if origin is not None else torch.zeros(3)
+
+            mesh_data = trimesh.load_mesh(mesh_path, process=False)
+            if not isinstance(mesh_data, trimesh.Trimesh):
+                raise TypeError(f"Expected a single mesh in {mesh_path}, got {type(mesh_data).__name__}")
+
+            vertices = torch.from_numpy(mesh_data.vertices.astype("float32"))
+            vertices = vertices * scale.unsqueeze(0)
+            rotation = _rpy_to_matrix(visual_rpy)
+            vertices = torch.matmul(vertices, rotation.transpose(0, 1))
+            vertices = vertices + visual_xyz.unsqueeze(0)
+            collected_points.append(vertices)
+
+        if not collected_points:
+            return None
+        return torch.cat(collected_points, dim=0)
+
+    def _load_joint_limits(self) -> JointLimits:
+        tree = ET.parse(self.urdf_path)
+        root = tree.getroot()
+        limit_by_name: dict[str, tuple[float, float]] = {}
+
+        for joint_element in root.findall("joint"):
+            joint_name = joint_element.attrib["name"]
+            limit_element = joint_element.find("limit")
+            if limit_element is None:
+                continue
+            lower_text = limit_element.attrib.get("lower")
+            upper_text = limit_element.attrib.get("upper")
+            if lower_text is None or upper_text is None:
+                continue
+            lower = float(lower_text)
+            upper = float(upper_text)
+            validate_finite_scalar(f"{joint_name}.lower", lower)
+            validate_finite_scalar(f"{joint_name}.upper", upper)
+            if lower > upper:
+                raise ValueError(f"Joint {joint_name} has lower > upper: {lower} > {upper}")
+            limit_by_name[joint_name] = (lower, upper)
+
+        missing = [name for name in self.joint_names if name not in limit_by_name]
+        if missing:
+            raise RuntimeError(f"Missing joint limits for actuated joints: {missing}")
+
+        lower = torch.tensor([limit_by_name[name][0] for name in self.joint_names], dtype=torch.float32)
+        upper = torch.tensor([limit_by_name[name][1] for name in self.joint_names], dtype=torch.float32)
+        validate_vector_batch_pair(lower.unsqueeze(0), lower, "lower_batch", "lower")
+        validate_vector_batch_pair(upper.unsqueeze(0), upper, "upper_batch", "upper")
+        return JointLimits(
+            joint_names=list(self.joint_names),
+            lower=lower,
+            upper=upper,
+        )
+
+
+def _parse_xyz(raw_value: str) -> torch.Tensor:
+    parts = raw_value.split()
+    if len(parts) != 3:
+        raise ValueError(f"Expected three values, got: {raw_value}")
+    values = [float(part) for part in parts]
+    for index, value in enumerate(values):
+        validate_finite_scalar(f"xyz[{index}]", value)
+    return torch.tensor(values, dtype=torch.float32)
+
+
+def _rpy_to_matrix(rpy: torch.Tensor) -> torch.Tensor:
+    roll, pitch, yaw = rpy.tolist()
+    cx, sx = torch.cos(torch.tensor(roll)), torch.sin(torch.tensor(roll))
+    cy, sy = torch.cos(torch.tensor(pitch)), torch.sin(torch.tensor(pitch))
+    cz, sz = torch.cos(torch.tensor(yaw)), torch.sin(torch.tensor(yaw))
+
+    rx = torch.tensor([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]])
+    ry = torch.tensor([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]])
+    rz = torch.tensor([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]])
+    return rz @ ry @ rx
