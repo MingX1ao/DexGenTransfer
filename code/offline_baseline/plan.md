@@ -15,6 +15,12 @@ Keep the implementation simple and explicit.
 - If a required library is missing, do not replace it with a handwritten
   compatibility implementation. Report the missing dependency and ask the user
   to install the target library.
+- Do not add `__init__.py` unless necessary.
+- Assume commands are run from the repository root:
+  `/home/junhao_wang/Gripper-Hand-Adapter/`.
+- Use repository-root-relative paths for code, configs, assets, and datasets.
+  Do not hardcode absolute project paths in implementation unless a tool
+  interface explicitly requires one.
 
 ## 1. Current Goal
 
@@ -195,10 +201,17 @@ Responsibilities:
 
 Responsibilities:
 
+- Load hand assets from `data/HandsAndObejects/hands`.
 - Convert `trans`, `rot6d`, and `joints` into world-space hand points.
 - Use differentiable forward kinematics for the selected hand model.
 - Return both dense hand surface points and sparse contact candidate points if
   the hand asset provides them.
+
+Asset-path convention:
+
+- Treat `data/HandsAndObejects/hands` as the root directory for hand URDF and
+  related hand assets.
+- Resolve specific URDF paths relative to the repository root.
 
 Expected input:
 
@@ -316,7 +329,7 @@ Visualizations:
 Artifacts should be saved under a run directory such as:
 
 ```text
-outputs/offline_baseline/<timestamp>/
+outputs/offlineBaseline/<timestamp>/
   config.yaml
   metrics.jsonl
   checkpoints/
