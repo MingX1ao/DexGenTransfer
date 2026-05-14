@@ -1,6 +1,10 @@
 # Data Folder
 data/
 
+# Output Folder
+outputs/
+
+
 # Python cache and bytecode
 __pycache__/
 *.py[cod]

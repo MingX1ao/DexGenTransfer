@@ -1,0 +1,169 @@
+# Offline Baseline
+
+This directory contains the current implementation of the offline
+differentiable dexterous-grasp baseline described in [plan.md](./plan.md).
+
+The baseline currently targets GRAB object-side contact maps and builds a
+single-sample optimization loop from:
+
+1. GRAB contact-map loading
+2. Hand kinematics from URDF
+3. Object-side aligned-distance contact prediction
+4. Object SDF construction and SDF query
+5. Loss computation
+6. Gradient-based optimization
+
+## Working Assumption
+
+Run commands from the repository root:
+
+```text
+/home/junhao_wang/Gripper-Hand-Adapter
+```
+
+Paths inside this directory are written relative to the repository root.
+
+Use this Python interpreter:
+
+```text
+/home/junhao_wang/miniconda3/envs/GripperHandAdapter/bin/python
+```
+
+## Directory Structure
+
+### Utility Modules
+
+- [utils/contact_math.py](./utils/contact_math.py)
+  Computes aligned distance from object points to hand points and converts the
+  result into an object-side contact heatmap with `exp(-D / tau)`.
+
+- [utils/kinematics_module.py](./utils/kinematics_module.py)
+  Loads a hand URDF, parses visual meshes into per-link point clouds, reads
+  joint limits, and runs differentiable forward kinematics to produce batched
+  hand points.
+
+- [utils/loss_module.py](./utils/loss_module.py)
+  Defines contact loss, penetration loss, joint-limit loss, joint-prior loss,
+  pose-prior loss, and the combined weighted total loss.
+
+- [utils/object_sdf.py](./utils/object_sdf.py)
+  Builds a regular-grid signed-distance volume from an object mesh and provides
+  differentiable SDF queries with `torch.nn.functional.grid_sample`.
+
+- [utils/optimizer_loop.py](./utils/optimizer_loop.py)
+  Connects the current modules into a minimal single-sample optimization loop
+  for GRAB. This is the current end-to-end baseline entry for optimization
+  logic.
+
+- [utils/contactmap_dataset.py](./utils/contactmap_dataset.py)
+  Loads GRAB samples from `data/contactmap/GRAB/data_extract` and returns the
+  canonical sample interface used by the rest of the baseline.
+
+- [utils/validation.py](./utils/validation.py)
+  Shared input-validation helpers for torch tensors, numpy arrays, devices,
+  scalar arguments, and shape conventions.
+
+### Entrypoint
+
+- [run_single_grab_optimization.py](./run_single_grab_optimization.py)
+  Runs single-sample GRAB optimization and exports `raw_data.npz`,
+  `scene_points.ply`, and `metadata.json`.
+
+## Data Assumptions
+
+### GRAB Contact Maps
+
+The current implementation assumes GRAB contact-map exports under:
+
+```text
+data/contactmap/GRAB/data_extract/
+```
+
+Each sample directory should contain:
+
+```text
+contact_heatmap.ply
+contact_stats.npz
+summary.json
+```
+
+### GRAB Object Meshes
+
+The SDF module expects the original GRAB object meshes to be extracted under:
+
+```text
+data/contactmap/GRAB/contact_meshes/
+```
+
+The `mesh_source` field inside the GRAB export is treated as a path relative to:
+
+```text
+data/contactmap/GRAB/
+```
+
+### Hand Assets
+
+Hand URDF files and related mesh assets are expected under:
+
+```text
+data/HandsAndObejects/hands/
+```
+
+The current smoke-tested hand model is:
+
+```text
+data/HandsAndObejects/hands/shadow_hand/shadow_hand_right.urdf
+```
+
+## Dependencies
+
+The current implementation expects these libraries to be available in the
+active environment:
+
+- `numpy`
+- `torch`
+- `trimesh`
+- `rtree`
+- `pytorch_kinematics`
+- `kornia`
+
+If a required library is missing, install that library directly. The code does
+not include handwritten fallback implementations for missing dependencies.
+
+## Current Scope
+
+What is implemented:
+
+- GRAB canonical dataset loader
+- Aligned-distance contact heatmap computation
+- URDF-based hand kinematics
+- Mesh-based object SDF construction and query
+- Loss computation
+- Minimal single-sample optimizer loop
+
+What is not implemented yet:
+
+- Multi-start search orchestration
+- Result export and visualization pipeline
+- Benchmark runner over many GRAB samples
+- DexGraspNet adapter
+- Training/evaluation configuration system
+
+## Basic Usage
+
+Run one GRAB sample:
+
+```bash
+python code/offline_baseline/run_single_grab_optimization.py \
+  --grab-root data/contactmap/GRAB/data_extract
+```
+
+## Export Notes
+
+The runnable optimization script exports a combined `scene_points.ply` for
+headless inspection.
+
+- Object points are colored by GRAB ground-truth `contact_frequency`.
+- Hand points are the optimized hand point cloud and use a uniform color.
+- This means the object colors in the exported scene are reference supervision,
+  not the predicted contact heatmap.
