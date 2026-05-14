@@ -14,7 +14,7 @@ if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
 from contact_math import compute_aligned_distance, compute_contact_heatmap
-from datasets.contactmap_dataset import GrabContactMapDataset
+from utils.contactmap_dataset import GrabContactMapDataset
 
 
 def parse_args() -> argparse.Namespace:

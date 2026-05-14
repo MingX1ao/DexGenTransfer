@@ -8,6 +8,8 @@ from typing import Any
 import numpy as np
 import trimesh
 
+from utils.validation import validate_numpy_array
+
 
 @dataclass(frozen=True)
 class CanonicalContactSample:
@@ -60,7 +62,9 @@ class GrabContactMapDataset:
             "contact_count": self._require_array(stats, "contact_count", np.int32),
             "dominant_contact_id": self._require_array(stats, "dominant_contact_id", np.int8),
             "touched_vertex_mask": self._require_array(stats, "touched_vertex_mask", np.bool_),
-            "label_counts_per_vertex": self._require_array(stats, "label_counts_per_vertex", np.int32),
+            "label_counts_per_vertex": self._require_array(
+                stats, "label_counts_per_vertex", np.int32
+            ),
             "sequence_path": self._load_scalar_string(stats, "sequence_path"),
             "mesh_source": self._load_scalar_string(stats, "mesh_source"),
             "sample_dir": str(sample_dir),
@@ -117,10 +121,9 @@ class GrabContactMapDataset:
     @staticmethod
     def _compute_vertex_normals(mesh: trimesh.Trimesh) -> np.ndarray:
         normals = np.asarray(mesh.vertex_normals, dtype=np.float32)
-        if normals.ndim != 2 or normals.shape[1] != 3:
-            raise RuntimeError(
-                f"Vertex normals must have shape (N, 3), got {normals.shape}"
-            )
+        validate_numpy_array("vertex_normals", normals, ndim=2, dtype=np.float32)
+        if normals.shape[1] != 3:
+            raise RuntimeError(f"Vertex normals must have shape (N, 3), got {normals.shape}")
         if normals.shape[0] != mesh.vertices.shape[0]:
             raise RuntimeError(
                 "Vertex-normal count does not match vertex count: "
@@ -157,9 +160,7 @@ class GrabContactMapDataset:
                 f"{stats_path}: {target_heatmap.shape[0]} vs {num_vertices}"
             )
         if np.min(target_heatmap) < 0.0 or np.max(target_heatmap) > 1.0:
-            raise RuntimeError(
-                f"contact_frequency must lie in [0, 1] in {stats_path}"
-            )
+            raise RuntimeError(f"contact_frequency must lie in [0, 1] in {stats_path}")
         return target_heatmap
 
     @staticmethod
@@ -171,12 +172,7 @@ class GrabContactMapDataset:
         if key not in stats:
             raise KeyError(f"Missing required key in contact_stats.npz: {key}")
         array = stats[key]
-        if not isinstance(array, np.ndarray):
-            raise TypeError(f"Expected key {key} to be an ndarray, got {type(array).__name__}")
-        if array.dtype != np.dtype(expected_dtype):
-            raise RuntimeError(
-                f"Key {key} has dtype {array.dtype}, expected {np.dtype(expected_dtype)}"
-            )
+        validate_numpy_array(key, array, dtype=expected_dtype)
         return array
 
     @staticmethod
@@ -184,8 +180,7 @@ class GrabContactMapDataset:
         if key not in stats:
             raise KeyError(f"Missing required key in contact_stats.npz: {key}")
         value = stats[key]
-        if not isinstance(value, np.ndarray):
-            raise TypeError(f"Expected key {key} to be an ndarray, got {type(value).__name__}")
+        validate_numpy_array(key, value)
         if value.size != 1:
             raise RuntimeError(f"Key {key} must contain exactly one string value")
         scalar = value.reshape(-1)[0]

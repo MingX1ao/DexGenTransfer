@@ -11,7 +11,7 @@ CODE_ROOT = SCRIPT_DIR.parent
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from datasets.contactmap_dataset import GrabContactMapDataset
+from utils.contactmap_dataset import GrabContactMapDataset
 
 
 def parse_args() -> argparse.Namespace:
