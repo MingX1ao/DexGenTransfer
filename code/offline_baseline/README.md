@@ -125,7 +125,6 @@ active environment:
 - `trimesh`
 - `rtree`
 - `pytorch_kinematics`
-- `kornia`
 
 If a required library is missing, install that library directly. The code does
 not include handwritten fallback implementations for missing dependencies.
@@ -140,11 +139,12 @@ What is implemented:
 - Mesh-based object SDF construction and query
 - Loss computation
 - Minimal single-sample optimizer loop
+- Headless export of optimization artifacts
+- Device selection with `--device auto|cpu|cuda`
 
 What is not implemented yet:
 
 - Multi-start search orchestration
-- Result export and visualization pipeline
 - Benchmark runner over many GRAB samples
 - DexGraspNet adapter
 - Training/evaluation configuration system
@@ -154,9 +154,21 @@ What is not implemented yet:
 Run one GRAB sample:
 
 ```bash
-python code/offline_baseline/run_single_grab_optimization.py \
+/home/junhao_wang/miniconda3/envs/GripperHandAdapter/bin/python \
+  code/offline_baseline/run_single_grab_optimization.py \
   --grab-root data/contactmap/GRAB/data_extract
 ```
+
+Run on GPU explicitly:
+
+```bash
+/home/junhao_wang/miniconda3/envs/GripperHandAdapter/bin/python \
+  code/offline_baseline/run_single_grab_optimization.py \
+  --grab-root data/contactmap/GRAB/data_extract \
+  --device cuda
+```
+
+`--device auto` is the default and prefers CUDA when available.
 
 ## Export Notes
 
@@ -167,3 +179,7 @@ headless inspection.
 - Hand points are the optimized hand point cloud and use a uniform color.
 - This means the object colors in the exported scene are reference supervision,
   not the predicted contact heatmap.
+- `raw_data.npz` contains both sampled optimization tensors and full object-side
+  reference arrays.
+- `metadata.json` records run arguments, final metrics, history, and the
+  resolved execution device.

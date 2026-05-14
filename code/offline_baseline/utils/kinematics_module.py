@@ -49,9 +49,34 @@ class HandKinematics:
 
         self.link_points, self.link_point_counts = self._load_link_points()
         self.joint_limits = self._load_joint_limits()
+        self._device = torch.device("cpu")
+        self._dtype = torch.float32
 
     def num_joints(self) -> int:
         return len(self.joint_names)
+
+    def to(
+        self,
+        *,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> "HandKinematics":
+        target_device = device or self._device
+        target_dtype = dtype or self._dtype
+        self.chain = self.chain.to(device=target_device, dtype=target_dtype)
+        self.link_points = {
+            name: points.to(device=target_device, dtype=target_dtype)
+            for name, points in self.link_points.items()
+        }
+        self.link_point_counts = self.link_point_counts.to(device=target_device)
+        self.joint_limits = JointLimits(
+            joint_names=self.joint_limits.joint_names,
+            lower=self.joint_limits.lower.to(device=target_device, dtype=target_dtype),
+            upper=self.joint_limits.upper.to(device=target_device, dtype=target_dtype),
+        )
+        self._device = target_device
+        self._dtype = target_dtype
+        return self
 
     def forward(
         self,

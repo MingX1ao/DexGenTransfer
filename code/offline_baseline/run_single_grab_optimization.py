@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+import torch
 import trimesh
 
 from utils.optimizer_loop import OptimizerConfig, load_grab_sample, optimize_grab_sample
@@ -69,6 +70,12 @@ def parse_args() -> argparse.Namespace:
         default=Path("outputs/offlineBaseline"),
         help="Root directory for exported optimization results.",
     )
+    parser.add_argument(
+        "--device",
+        choices=("auto", "cpu", "cuda"),
+        default="auto",
+        help="Execution device. 'auto' prefers CUDA when available.",
+    )
     return parser.parse_args()
 
 
@@ -76,8 +83,10 @@ def main() -> None:
     args = parse_args()
 
     sample = load_grab_sample(args.grab_root, args.sample_index)
+    device = _resolve_device(args.device)
     config = OptimizerConfig(
         urdf_path=args.urdf_path,
+        device=device,
         steps=args.steps,
         learning_rate=args.learning_rate,
         object_point_budget=args.object_point_budget,
@@ -98,6 +107,7 @@ def main() -> None:
         "sample_id": sample.sample_id,
         "object_id": sample.object_id,
         "steps": args.steps,
+        "device": device,
         "final_total": float(result.final_loss.total.item()),
         "final_contact": float(result.final_loss.contact.item()),
         "final_penetration": float(result.final_loss.penetration.item()),
@@ -111,6 +121,12 @@ def main() -> None:
 def _make_run_dir(output_root: Path, sample_id: str) -> Path:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     return output_root / f"{timestamp}_{sample_id}"
+
+
+def _resolve_device(device_arg: str) -> str:
+    if device_arg == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    return device_arg
 
 
 def _write_raw_data(path: Path, sample, result) -> None:
@@ -159,6 +175,7 @@ def _write_metadata(
         "grab_root": str(args.grab_root),
         "urdf_path": str(args.urdf_path),
         "steps": config.steps,
+        "device": config.device,
         "learning_rate": config.learning_rate,
         "object_point_budget": config.object_point_budget,
         "contact_chunk_size": config.contact_chunk_size,

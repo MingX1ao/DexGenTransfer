@@ -16,6 +16,7 @@ from utils.validation import validate_finite_scalar
 @dataclass(frozen=True)
 class OptimizerConfig:
     urdf_path: Path
+    device: str = "cpu"
     steps: int = 10
     learning_rate: float = 1e-2
     gamma: float = 5.0
@@ -58,9 +59,9 @@ def optimize_grab_sample(
 ) -> OptimizationResult:
     _validate_config(config)
 
-    hand_model = HandKinematics(config.urdf_path)
-    device = torch.device("cpu")
+    device = torch.device(config.device)
     dtype = torch.float32
+    hand_model = HandKinematics(config.urdf_path).to(device=device, dtype=dtype)
 
     obj_points_np, obj_normals_np, target_heatmap_np = _subsample_object_points(
         sample,
@@ -213,6 +214,10 @@ def _subsample_object_points(
 def _validate_config(config: OptimizerConfig) -> None:
     if config.steps <= 0:
         raise ValueError(f"steps must be positive, got {config.steps}")
+    if config.device not in {"cpu", "cuda"}:
+        raise ValueError(f"device must be 'cpu' or 'cuda', got {config.device}")
+    if config.device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("OptimizerConfig requested device='cuda' but CUDA is not available")
     validate_finite_scalar("learning_rate", config.learning_rate, positive=True)
     validate_finite_scalar("gamma", config.gamma)
     validate_finite_scalar("tau", config.tau, positive=True)
