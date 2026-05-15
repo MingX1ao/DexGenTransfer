@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 import trimesh
 
+from utils.hand_model_specs import HandModelSpec, get_hand_model_spec
 from utils.validation import (
     validate_finite_scalar,
     validate_same_device,
@@ -71,6 +72,7 @@ class HandKinematics:
         }
         self.collision_point_link_ids = self._build_collision_point_link_ids()
         self.joint_limits = self._load_joint_limits()
+        self.hand_model_spec = get_hand_model_spec(self.urdf_path.name)
         self.contact_surface_spec = self._build_contact_surface_spec()
         self.contact_link_point_counts = self._build_contact_link_point_counts()
         self.self_collision_exempt_mask = self._build_self_collision_exempt_mask()
@@ -246,43 +248,55 @@ class HandKinematics:
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
-        joint_limits = self.get_joint_limits(device=device, dtype=dtype)
-        if self.urdf_path.name != "shadow_hand_right.urdf":
-            return self.get_straight_joints(device=device, dtype=dtype)
+        return self._get_named_joint_seed(
+            label="relaxed-open",
+            device=device,
+            dtype=dtype,
+        )
 
-        seed_by_name = {
-            "WRJ2": 0.0,
-            "WRJ1": 0.0,
-            "FFJ4": 0.0,
-            "FFJ3": 0.20,
-            "FFJ2": 0.20,
-            "FFJ1": 0.20,
-            "MFJ4": 0.0,
-            "MFJ3": 0.20,
-            "MFJ2": 0.20,
-            "MFJ1": 0.20,
-            "RFJ4": 0.0,
-            "RFJ3": 0.20,
-            "RFJ2": 0.20,
-            "RFJ1": 0.20,
-            "LFJ5": 0.10,
-            "LFJ4": 0.0,
-            "LFJ3": 0.20,
-            "LFJ2": 0.20,
-            "LFJ1": 0.20,
-            "THJ5": -0.10,
-            "THJ4": 0.20,
-            "THJ3": 0.0,
-            "THJ2": -0.15,
-            "THJ1": 0.20,
-        }
+    def get_half_closed_joints(
+        self,
+        *,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        return self._get_named_joint_seed(
+            label="half-closed",
+            device=device,
+            dtype=dtype,
+        )
+
+    def get_pinch_joints(
+        self,
+        *,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        return self._get_named_joint_seed(
+            label="pinch-like",
+            device=device,
+            dtype=dtype,
+        )
+
+    def _get_named_joint_seed(
+        self,
+        *,
+        label: str,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        joint_limits = self.get_joint_limits(device=device, dtype=dtype)
+        if label not in self.hand_model_spec.joint_seeds:
+            raise KeyError(
+                f"Unknown joint seed '{label}' for hand URDF {self.urdf_path.name}"
+            )
+        seed_by_name = self.hand_model_spec.joint_seeds[label]
 
         seed = torch.zeros_like(joint_limits.lower)
         for index, joint_name in enumerate(joint_limits.joint_names):
             if joint_name not in seed_by_name:
                 raise KeyError(
-                    "Missing relaxed-open seed value for Shadow Hand joint: "
-                    f"{joint_name}"
+                    f"Missing {label} seed value for hand joint {joint_name} in {self.urdf_path.name}"
                 )
             seed[index] = seed_by_name[joint_name]
         return torch.clamp(seed, min=joint_limits.lower, max=joint_limits.upper)
@@ -408,36 +422,12 @@ class HandKinematics:
         return torch.cat(collected_points, dim=0), torch.cat(collected_normals, dim=0)
 
     def _build_contact_surface_spec(self) -> ContactSurfaceSpec:
-        if self.urdf_path.name == "shadow_hand_right.urdf":
-            return ContactSurfaceSpec(
-                palm_link_name="palm",
-                cavity_point_in_palm=(0.01, -0.03, 0.10),
-                contact_link_names=(
-                    # "ffproximal",
-                    "ffmiddle",
-                    "ffdistal",
-                    # "mfproximal",
-                    "mfmiddle",
-                    "mfdistal",
-                    # "rfproximal",
-                    "rfmiddle",
-                    "rfdistal",
-                    # "lfproximal",
-                    "lfmiddle",
-                    "lfdistal",
-                    # "thproximal",
-                    # "thmiddle",
-                    "thdistal",
-                ),
-                contact_point_fractions={
-                    # "thproximal": 0.45,
-                    # "thmiddle": 0.45,
-                    "thdistal": 0.35,
-                },
-            )
-        raise RuntimeError(
-            "No contact-surface specification is registered for hand URDF: "
-            f"{self.urdf_path}. Add a hand-specific spec before using this model."
+        spec = self.hand_model_spec
+        return ContactSurfaceSpec(
+            palm_link_name=spec.palm_link_name,
+            cavity_point_in_palm=spec.cavity_point_in_palm,
+            contact_link_names=spec.contact_link_names,
+            contact_point_fractions=spec.contact_point_fractions,
         )
 
     def _build_contact_link_point_counts(self) -> torch.Tensor:

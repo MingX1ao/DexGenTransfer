@@ -13,6 +13,7 @@ single-sample multi-start optimization loop from:
 5. Loss computation
 6. Geometry-only multi-start initialization
 7. Gradient-based optimization with best-candidate selection
+8. Contact-quality evaluation and headless visualization export
 
 ## Working Assumption
 
@@ -47,6 +48,14 @@ Use this Python interpreter:
   Defines contact loss, penetration loss, joint-limit loss, joint-prior loss,
   pose-prior loss, and the combined weighted total loss.
 
+- [utils/contact_objective.py](./utils/contact_objective.py)
+  Builds contact-loss weights that emphasize touched vertices, high-contact
+  vertices, and target top-k vertices.
+
+- [utils/contact_metrics.py](./utils/contact_metrics.py)
+  Computes per-candidate contact-quality metrics such as touched-MSE, top-k
+  overlap, high-contact recall, and heatmap correlation.
+
 - [utils/object_sdf.py](./utils/object_sdf.py)
   Builds a regular-grid signed-distance volume from an object mesh and provides
   differentiable SDF queries with `torch.nn.functional.grid_sample`.
@@ -55,6 +64,32 @@ Use this Python interpreter:
   Connects the current modules into a single-sample multi-start optimization
   loop for GRAB and selects the best final candidate. This is the current
   end-to-end baseline entry for optimization logic.
+
+- [utils/optimizer_metrics.py](./utils/optimizer_metrics.py)
+  Combines contact metrics, penetration, self-collision, and joint-limit terms
+  into per-candidate evaluation summaries and selection scores.
+
+- [utils/init_sampling.py](./utils/init_sampling.py)
+  Samples geometry-only multi-start hand poses and tiles them across multiple
+  hand joint seeds.
+
+- [utils/hand_model_specs.py](./utils/hand_model_specs.py)
+  Stores a registry of hand-model specifications, including contact-surface
+  metadata and named joint-seed presets. Shadow Hand is the first registered
+  implementation.
+
+- [utils/optimization_export.py](./utils/optimization_export.py)
+  Exports optimization artifacts, heatmap point clouds, and metadata.
+
+- [utils/init_sampling_export.py](./utils/init_sampling_export.py)
+  Exports initialization candidates, preview scenes, and metadata.
+
+- [utils/export_utils.py](./utils/export_utils.py)
+  Shared point-cloud and heatmap-color helpers used by headless exporters.
+
+- [utils/cli_utils.py](./utils/cli_utils.py)
+  Shared CLI helpers for run-directory creation, device resolution, and config
+  parsing.
 
 - [utils/contactmap_dataset.py](./utils/contactmap_dataset.py)
   Loads GRAB samples from `data/contactmap/GRAB/data_extract` and returns the
@@ -142,8 +177,10 @@ What is implemented:
 - URDF-based hand kinematics
 - Mesh-based object SDF construction and query
 - Loss computation
-- Geometry-only multi-start initialization and best-candidate selection
+- Geometry-only multi-start initialization with multiple joint-shape seeds
+- Best-candidate selection using contact-quality metrics in addition to total loss
 - Headless export of optimization artifacts
+- Predicted/target/error heatmap point-cloud export
 - Device selection with `--device auto|cpu|cuda`
 
 What is not implemented yet:
@@ -180,22 +217,38 @@ python code/offline_baseline/run_single_grab_optimization.py \
   --init-random-seed 0
 ```
 
+Control joint-shape seeds and contact weighting explicitly:
+
+```bash
+python code/offline_baseline/run_single_grab_optimization.py \
+  --grab-root data/contactmap/GRAB/data_extract \
+  --init-joint-seeds relaxed-open,half-closed,pinch-like \
+  --high-contact-threshold 0.5 \
+  --high-contact-weight 4.0 \
+  --topk-ratio 0.05 \
+  --topk-weight 4.0
+```
+
 Sample geometry-only initial poses:
 
 ```bash
 python code/offline_baseline/sample_initial_grab_poses.py \
-  --grab-root data/contactmap/GRAB/data_extract
+  --grab-root data/contactmap/GRAB/data_extract \
+  --joint-seeds relaxed-open,half-closed,pinch-like
 ```
 
-This sampler does not use `target_heatmap` and keeps hand joints fixed at the
-neutral pose. It samples only global translation and rotation, and by default
+This sampler does not use `target_heatmap`. It samples only global translation
+and rotation, and tiles candidates across explicit joint seeds. By default it
 applies a 180-degree flip of the local hand `z` axis before aligning the hand
 toward the object.
 
 ## Export Notes
 
-The runnable optimization script exports a combined `scene_points.ply` for
-headless inspection.
+The runnable optimization script exports:
+
+- `scene_points.ply`
+- `raw_data.npz`
+- `metadata.json`
 
 - In optimization exports, object points are colored by GRAB ground-truth
   `contact_frequency`.
@@ -203,10 +256,11 @@ headless inspection.
   points and blue hand points are collision-only points.
 - This means the object colors in the exported scene are reference supervision,
   not the predicted contact heatmap.
-- `raw_data.npz` contains both sampled optimization tensors and full object-side
-  reference arrays.
-- `metadata.json` records run arguments, final metrics, history, and the
-  resolved execution device.
+- `raw_data.npz` contains sampled optimization tensors, full object-side
+  reference arrays, and sampled prediction error.
+- `metadata.json` records run arguments, contact-objective settings,
+  multi-start seed labels, per-candidate metrics, history, and the resolved
+  execution device.
 
 The initialization-sampling script exports a separate `scene_points.ply` where:
 

@@ -9,13 +9,15 @@ Status as of 2026-05-15, based on the current implementation under
   GRAB canonical loader, aligned-distance contact heatmap, URDF-based hand
   kinematics, object SDF build/query, loss computation, single-sample
   multi-start optimization loop, hand self-collision loss, CLI loss-weight
-  overrides, relaxed-open Shadow Hand initialization, and headless artifact
-  export.
+  overrides, multi-seed Shadow Hand initialization, contact-quality-based
+  candidate selection, predicted/target/error heatmap export, modularized
+  script/export utilities, reusable hand-model specification registry, and
+  headless artifact export.
 - Partially completed:
   Single-sample multi-start optimization is implemented, but the current
-  contact objective can reduce heatmap MSE without producing a natural grasping
-  posture. Richer evaluation metrics, best-candidate selection metrics, and
-  richer visualization outputs are still incomplete.
+  contact objective can still reduce heatmap loss without guaranteeing a
+  natural grasping posture. Broader benchmark infrastructure, optimization-curve
+  visualization, and richer run-directory management are still incomplete.
 - Not completed:
   DexGraspNet adapter, benchmark runner, cached SDF volumes, config system, and
   broader evaluation/logging infrastructure.
@@ -329,7 +331,8 @@ Notes:
 
 Status:
 - Completed: contact loss, penetration loss, joint-limit loss, joint-prior
-  loss, pose-prior loss, and weighted total loss.
+  loss, pose-prior loss, weighted total loss, and stronger heatmap weighting
+  for touched / high-contact / target-top-k vertices.
 
 The first baseline should include:
 
@@ -364,10 +367,10 @@ Observed issue from `outputs/offlineBaseline` logs:
   not visually match a plausible grasp. The optimizer can satisfy the loss by
   matching a broad object-side heatmap field instead of forcing finger pads to
   align with specific contact regions.
-- Next contact-loss revision should emphasize high-contact vertices through
-  thresholded masks, top-k target vertices, or stronger heatmap-dependent
-  weighting. Candidate selection should also consider high-contact recall or
-  top-k overlap, not only weighted total loss.
+- Completed: current contact-loss weighting now emphasizes touched vertices,
+  high-contact vertices, and target top-k vertices.
+- Completed: candidate selection now considers high-contact recall and top-k
+  overlap in addition to weighted total loss.
 
 ### 4.5 SDF / Collision Module (`object_sdf.py`)
 
@@ -389,10 +392,10 @@ important than having a stable penalty that discourages obvious penetration.
 
 Status:
 - Partially completed: single-sample loading, point subsampling, multi-start
-  hand initialization, gradient-based optimization, best-by-total-loss
-  selection, and final artifact export are implemented.
-- Not completed: best-candidate selection by contact-quality metrics, diverse
-  joint-shape seeds, and broader experiment/result management.
+  hand initialization, gradient-based optimization, contact-quality-based
+  candidate selection, and final artifact export are implemented.
+- Not completed: broader experiment/result management and reusable support for
+  additional hand-model contact specifications.
 
 Responsibilities:
 
@@ -417,10 +420,11 @@ Near-term implementation tasks:
   for the current Shadow Hand URDF.
 - Completed: implement a geometry-only initialization sampler that samples
   global hand translation and rotation without using target contact heatmaps.
-- Next: add multiple joint-shape seeds, such as relaxed-open, half-closed, and
-  pinch-like seeds, so multi-start covers hand shape as well as SE(3).
-- Next: select the best candidate using contact-quality metrics such as top-k
-  overlap or high-contact recall in addition to weighted total loss.
+- Completed: add multiple joint-shape seeds, including relaxed-open,
+  half-closed, and pinch-like seeds, so multi-start covers hand shape as well
+  as SE(3).
+- Completed: select the best candidate using contact-quality metrics such as
+  top-k overlap and high-contact recall in addition to weighted total loss.
 - Next: add contact-surface specifications for other supported hand models so
   the contact/collision split becomes a reusable hand-model capability rather
   than a Shadow-Hand-only special case.
@@ -434,8 +438,9 @@ Default initialization:
   contact heatmaps or any high-contact supervision.
 - Use an object-centered sampling radius defined from object scale, palm
   length, and clearance, so the hand starts outside immediate contact.
-- Keep hand joints fixed to an explicit seed pose for the first multi-start
-  baseline; the current implementation uses a relaxed-open Shadow Hand pose.
+- Tile sampled SE(3) candidates across explicit joint-shape seeds. The current
+  implementation uses relaxed-open, half-closed, and pinch-like Shadow Hand
+  seeds.
 
 The baseline should support multi-start optimization because single-start
 gradient descent is likely to get stuck.
@@ -444,9 +449,9 @@ gradient descent is likely to get stuck.
 
 Status:
 - Partially completed: final loss terms, optimization history, `raw_data.npz`,
-  `scene_points.ply`, and `metadata.json` export are implemented.
-- Not completed: the full metric set below, predicted/error heatmap
-  visualizations, optimization-curve plots, and the richer run-directory layout
+  `scene_points.ply`, `metadata.json`, and per-candidate contact metrics are
+  implemented.
+- Not completed: optimization-curve plots and the richer run-directory layout
   described here.
 
 Metrics:
@@ -470,8 +475,7 @@ Recent log diagnosis:
 - Many candidates in the same multi-start batch remain near the initial
   `0.468` contact loss, which means only a minority of initial SE(3) candidates
   enter a useful basin.
-- Current MSE-only candidate ranking does not reliably correspond to visually
-  plausible grasp fit. Add top-k/high-contact metrics to metadata and use them
+- Completed: top-k/high-contact metrics are now exported to metadata and used
   for candidate selection experiments.
 
 Visualizations:
@@ -516,8 +520,8 @@ Status: Partially completed.
   `contact_heatmap.ply`.
 - Completed through strict shape checks in the loader.
 - Add a script to export target heatmap visualizations for a few samples.
-- Not completed. Current export is a combined scene point cloud from the
-  optimization entrypoint, not a dedicated target-heatmap visualization script.
+- Not completed. There is still no separate standalone visualization script
+  over multiple samples.
 
 ### Milestone 2: Contact Math Smoke Test
 
@@ -547,16 +551,15 @@ Status: Completed for the baseline scope.
 Status: Partially completed.
 
 - Optimize one GRAB sequence with multi-start initialization.
-- Completed for the current single-sample scope: multi-start initialization and
-  best-by-total-loss selection are implemented.
+- Completed for the current single-sample scope: multi-start initialization,
+  multi-joint-seed coverage, and contact-quality-based candidate selection are
+  implemented.
 - Log contact loss, penetration loss, and predicted heatmap.
-- Partially completed: contact and penetration losses are logged, predicted
-  heatmap and additional loss terms are exported in `raw_data.npz` and
-  `metadata.json`, but no dedicated predicted-heatmap visualization is produced.
+- Completed for the current single-sample scope: contact and penetration losses
+  are logged, and predicted heatmap tensors are exported.
 - Save the best hand parameters and visual overlays.
-- Partially completed: final parameters and a combined scene point cloud are
-  exported, but candidate selection still needs contact-quality metrics beyond
-  weighted total loss.
+- Completed for the current single-sample scope: final parameters, combined
+  scene point cloud, and contact-quality metrics are exported.
 
 ### Milestone 5: Small Benchmark
 

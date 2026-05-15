@@ -2,15 +2,15 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import datetime
 from pathlib import Path
 
-import numpy as np
-import torch
-import trimesh
-
+from utils.cli_utils import make_timestamped_run_dir, parse_csv_tuple, resolve_device
 from utils.init_sampling import InitSamplingConfig, sample_initial_hand_poses
-from utils.kinematics_module import HandKinematics
+from utils.init_sampling_export import (
+    write_init_candidates_npz,
+    write_init_metadata,
+    write_init_preview_scene,
+)
 from utils.optimizer_loop import load_grab_sample
 
 
@@ -41,6 +41,12 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=32,
         help="Number of initial poses to sample.",
+    )
+    parser.add_argument(
+        "--joint-seeds",
+        type=str,
+        default=None,
+        help="Comma-separated joint-seed labels used to tile the sampled candidates.",
     )
     parser.add_argument(
         "--clearance",
@@ -84,10 +90,14 @@ def main() -> None:
     args = parse_args()
 
     sample = load_grab_sample(args.grab_root, args.sample_index)
-    device = _resolve_device(args.device)
+    device = resolve_device(args.device)
     config = InitSamplingConfig(
         urdf_path=args.urdf_path,
         num_candidates=args.num_candidates,
+        joint_seed_labels=parse_csv_tuple(
+            args.joint_seeds,
+            default=("relaxed-open", "half-closed", "pinch-like"),
+        ),
         clearance=args.clearance,
         radial_jitter=args.radial_jitter,
         apply_orientation_flip=not args.disable_orientation_flip,
@@ -96,24 +106,31 @@ def main() -> None:
     )
     result = sample_initial_hand_poses(sample, config)
 
-    run_dir = _make_run_dir(args.output_root, sample.sample_id)
+    run_dir = make_timestamped_run_dir(args.output_root, sample.sample_id)
     run_dir.mkdir(parents=True, exist_ok=False)
 
-    _write_candidates_npz(run_dir / "initial_candidates.npz", result)
-    _write_preview_scene(
+    write_init_candidates_npz(run_dir / "initial_candidates.npz", result)
+    write_init_preview_scene(
         run_dir / "scene_points.ply",
         sample=sample,
         urdf_path=args.urdf_path,
         result=result,
         device=device,
     )
-    _write_metadata(run_dir / "metadata.json", sample, args, config, result)
+    write_init_metadata(
+        run_dir / "metadata.json",
+        sample=sample,
+        args=args,
+        config=config,
+        result=result,
+    )
 
     payload = {
         "run_dir": str(run_dir),
         "sample_id": sample.sample_id,
         "object_id": sample.object_id,
         "num_candidates": args.num_candidates,
+        "joint_seed_labels": list(config.joint_seed_labels),
         "device": device,
         "sampling_radius": result.sampling_radius,
         "object_radius": result.object_radius,
@@ -123,115 +140,6 @@ def main() -> None:
         "metadata_path": str(run_dir / "metadata.json"),
     }
     print(json.dumps(payload, indent=2))
-
-
-def _make_run_dir(output_root: Path, sample_id: str) -> Path:
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return output_root / f"{timestamp}_{sample_id}"
-
-
-def _resolve_device(device_arg: str) -> str:
-    if device_arg == "auto":
-        return "cuda" if torch.cuda.is_available() else "cpu"
-    return device_arg
-
-
-def _write_candidates_npz(path: Path, result) -> None:
-    np.savez(
-        path,
-        trans=result.trans.cpu().numpy(),
-        rot6d=result.rot6d.cpu().numpy(),
-        joints=result.joints.cpu().numpy(),
-        object_center=result.object_center.cpu().numpy(),
-        object_radius=np.array(result.object_radius, dtype=np.float32),
-        palm_length=np.array(result.palm_length, dtype=np.float32),
-        sampling_radius=np.array(result.sampling_radius, dtype=np.float32),
-    )
-
-
-def _write_preview_scene(
-    path: Path,
-    *,
-    sample,
-    urdf_path: Path,
-    result,
-    device: str,
-) -> None:
-    hand_model = HandKinematics(urdf_path).to(device=torch.device(device), dtype=torch.float32)
-    hand_output = hand_model.forward(result.trans, result.rot6d, result.joints)
-
-    object_points = sample.obj_points.astype(np.float32)
-    object_colors = np.tile(
-        np.array([[160, 160, 160, 255]], dtype=np.uint8),
-        (object_points.shape[0], 1),
-    )
-
-    collision_points = hand_output.collision_points.cpu().numpy().reshape(-1, 3).astype(np.float32)
-    contact_points = hand_output.contact_points.cpu().numpy().reshape(-1, 3).astype(np.float32)
-    collision_only_points = _subtract_contact_points(collision_points, contact_points)
-
-    collision_colors = np.tile(
-        np.array([[30, 144, 255, 255]], dtype=np.uint8),
-        (collision_only_points.shape[0], 1),
-    )
-    contact_colors = np.tile(
-        np.array([[0, 200, 0, 255]], dtype=np.uint8),
-        (contact_points.shape[0], 1),
-    )
-
-    scene_points = np.concatenate([object_points, collision_only_points, contact_points], axis=0)
-    scene_colors = np.concatenate([object_colors, collision_colors, contact_colors], axis=0)
-    cloud = trimesh.points.PointCloud(vertices=scene_points, colors=scene_colors)
-    cloud.export(path)
-
-
-def _write_metadata(
-    path: Path,
-    sample,
-    args: argparse.Namespace,
-    config: InitSamplingConfig,
-    result,
-) -> None:
-    payload = {
-        "sample_id": sample.sample_id,
-        "object_id": sample.object_id,
-        "sequence_path": sample.metadata["sequence_path"],
-        "mesh_source": sample.metadata["mesh_source"],
-        "grab_root": str(args.grab_root),
-        "urdf_path": str(args.urdf_path),
-        "num_candidates": config.num_candidates,
-        "clearance": config.clearance,
-        "radial_jitter": config.radial_jitter,
-        "apply_orientation_flip": config.apply_orientation_flip,
-        "random_seed": config.random_seed,
-        "device": config.device,
-        "object_radius": result.object_radius,
-        "palm_length": result.palm_length,
-        "sampling_radius": result.sampling_radius,
-        "visualization_notes": {
-            "object_points": "Gray points show object geometry only. No target heatmap is used in this sampler.",
-            "hand_collision_points": "Blue points show collision-only hand surface points from sampled initial poses.",
-            "hand_contact_points": "Green points show contact-capable hand surface points from sampled initial poses.",
-        },
-    }
-    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-
-
-def _subtract_contact_points(
-    collision_points: np.ndarray,
-    contact_points: np.ndarray,
-) -> np.ndarray:
-    collision_keys = np.round(collision_points, decimals=7)
-    contact_keys = np.round(contact_points, decimals=7)
-
-    collision_view = np.ascontiguousarray(collision_keys).view(
-        np.dtype((np.void, collision_keys.dtype.itemsize * collision_keys.shape[1]))
-    ).reshape(-1)
-    contact_view = np.ascontiguousarray(contact_keys).view(
-        np.dtype((np.void, contact_keys.dtype.itemsize * contact_keys.shape[1]))
-    ).reshape(-1)
-    keep_mask = ~np.isin(collision_view, contact_view)
-    return collision_points[keep_mask]
 
 
 if __name__ == "__main__":

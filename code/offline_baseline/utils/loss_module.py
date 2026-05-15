@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
+from utils.contact_objective import build_contact_loss_weights
 from utils.validation import (
     validate_finite_scalar,
     validate_heatmap,
@@ -52,17 +53,27 @@ def compute_contact_loss_per_sample(
     target_heatmap: torch.Tensor,
     *,
     touched_weight: float = 1.0,
+    high_contact_threshold: float = 0.5,
+    high_contact_weight: float = 1.0,
+    topk_ratio: float = 0.05,
+    topk_min_count: int = 32,
+    topk_weight: float = 1.0,
 ) -> torch.Tensor:
     validate_same_shape(pred_heatmap, target_heatmap, "pred_heatmap", "target_heatmap")
     validate_heatmap("pred_heatmap", pred_heatmap)
     validate_heatmap("target_heatmap", target_heatmap)
-    validate_finite_scalar("touched_weight", touched_weight)
-    if touched_weight < 1.0:
-        raise ValueError(f"touched_weight must be >= 1.0, got {touched_weight}")
 
     squared_error = (pred_heatmap - target_heatmap).square()
-    weights = torch.ones_like(target_heatmap)
-    weights = torch.where(target_heatmap > 0.0, weights * touched_weight, weights)
+    weights = build_contact_loss_weights(
+        pred_heatmap,
+        target_heatmap,
+        touched_weight=touched_weight,
+        high_contact_threshold=high_contact_threshold,
+        high_contact_weight=high_contact_weight,
+        topk_ratio=topk_ratio,
+        topk_min_count=topk_min_count,
+        topk_weight=topk_weight,
+    )
     return (weights * squared_error).mean(dim=1)
 
 
@@ -71,11 +82,21 @@ def compute_contact_loss(
     target_heatmap: torch.Tensor,
     *,
     touched_weight: float = 1.0,
+    high_contact_threshold: float = 0.5,
+    high_contact_weight: float = 1.0,
+    topk_ratio: float = 0.05,
+    topk_min_count: int = 32,
+    topk_weight: float = 1.0,
 ) -> torch.Tensor:
     return compute_contact_loss_per_sample(
         pred_heatmap,
         target_heatmap,
         touched_weight=touched_weight,
+        high_contact_threshold=high_contact_threshold,
+        high_contact_weight=high_contact_weight,
+        topk_ratio=topk_ratio,
+        topk_min_count=topk_min_count,
+        topk_weight=topk_weight,
     ).mean()
 
 
@@ -285,6 +306,11 @@ def compute_total_loss_per_sample(
     self_collision_exempt_mask: torch.Tensor | None = None,
     weights: LossWeights,
     touched_weight: float = 1.0,
+    high_contact_threshold: float = 0.5,
+    high_contact_weight: float = 1.0,
+    topk_ratio: float = 0.05,
+    topk_min_count: int = 32,
+    topk_weight: float = 1.0,
     trans_prior: torch.Tensor | None = None,
     rot6d_prior: torch.Tensor | None = None,
     self_collision_margin: float = 0.01,
@@ -294,6 +320,11 @@ def compute_total_loss_per_sample(
         pred_heatmap,
         target_heatmap,
         touched_weight=touched_weight,
+        high_contact_threshold=high_contact_threshold,
+        high_contact_weight=high_contact_weight,
+        topk_ratio=topk_ratio,
+        topk_min_count=topk_min_count,
+        topk_weight=topk_weight,
     )
     penetration = compute_penetration_loss_per_sample(sampled_sdf)
     if collision_points is None or collision_point_link_ids is None or self_collision_exempt_mask is None:
@@ -352,6 +383,11 @@ def compute_total_loss(
     self_collision_exempt_mask: torch.Tensor | None = None,
     weights: LossWeights,
     touched_weight: float = 1.0,
+    high_contact_threshold: float = 0.5,
+    high_contact_weight: float = 1.0,
+    topk_ratio: float = 0.05,
+    topk_min_count: int = 32,
+    topk_weight: float = 1.0,
     trans_prior: torch.Tensor | None = None,
     rot6d_prior: torch.Tensor | None = None,
     self_collision_margin: float = 0.01,
@@ -372,6 +408,11 @@ def compute_total_loss(
         self_collision_exempt_mask=self_collision_exempt_mask,
         weights=weights,
         touched_weight=touched_weight,
+        high_contact_threshold=high_contact_threshold,
+        high_contact_weight=high_contact_weight,
+        topk_ratio=topk_ratio,
+        topk_min_count=topk_min_count,
+        topk_weight=topk_weight,
         trans_prior=trans_prior,
         rot6d_prior=rot6d_prior,
         self_collision_margin=self_collision_margin,

@@ -6,18 +6,33 @@ from pathlib import Path
 import torch
 
 from utils.contact_math import compute_contact_heatmap
+from utils.contact_metrics import compute_contact_metrics_per_sample
 from utils.contactmap_dataset import CanonicalContactSample, GrabContactMapDataset
 from utils.init_sampling import InitSamplingConfig, sample_initial_hand_poses
 from utils.kinematics_module import HandKinematics
 from utils.loss_module import (
     BatchedLossBreakdown,
-    LossBreakdown,
     LossWeights,
-    compute_total_loss,
     compute_total_loss_per_sample,
+)
+from utils.optimizer_metrics import (
+    CandidateMetrics,
+    CandidateSelectionConfig,
+    build_candidate_metrics,
+    candidate_metrics_to_lists,
 )
 from utils.object_sdf import build_sdf_volume, query_sdf, resolve_grab_mesh_path
 from utils.validation import validate_finite_scalar
+
+
+@dataclass(frozen=True)
+class ContactObjectiveConfig:
+    touched_weight: float = 3.0
+    high_contact_threshold: float = 0.5
+    high_contact_weight: float = 4.0
+    topk_ratio: float = 0.05
+    topk_min_count: int = 32
+    topk_weight: float = 4.0
 
 
 @dataclass(frozen=True)
@@ -31,8 +46,12 @@ class OptimizerConfig:
     sdf_resolution: int = 24
     sdf_padding: float = 5e-3
     object_point_budget: int = 1024
-    touched_weight: float = 3.0
     num_candidates: int = 32
+    init_joint_seed_labels: tuple[str, ...] = (
+        "relaxed-open",
+        "half-closed",
+        "pinch-like",
+    )
     init_clearance: float = 0.02
     init_radial_jitter: float = 0.01
     init_apply_orientation_flip: bool = True
@@ -47,6 +66,8 @@ class OptimizerConfig:
         joint_prior=0.1,
         pose_prior=0.01,
     )
+    contact_objective: ContactObjectiveConfig = ContactObjectiveConfig()
+    candidate_selection: CandidateSelectionConfig = CandidateSelectionConfig()
     contact_chunk_size: int = 256
 
 
@@ -60,14 +81,16 @@ class OptimizerState:
 @dataclass(frozen=True)
 class OptimizationResult:
     final_state: OptimizerState
-    final_loss: LossBreakdown
     best_candidate_index: int
     final_loss_per_candidate: dict[str, list[float]]
+    final_metrics_per_candidate: dict[str, list[float]]
     predicted_heatmap: torch.Tensor
     contact_points: torch.Tensor
     collision_points: torch.Tensor
     object_points: torch.Tensor
     target_heatmap: torch.Tensor
+    joint_seed_labels: tuple[str, ...]
+    best_joint_seed_label: str
     history: list[dict[str, float]]
 
 
@@ -97,6 +120,7 @@ def optimize_grab_sample(
         InitSamplingConfig(
             urdf_path=config.urdf_path,
             num_candidates=config.num_candidates,
+            joint_seed_labels=config.init_joint_seed_labels,
             clearance=config.init_clearance,
             radial_jitter=config.init_radial_jitter,
             apply_orientation_flip=config.init_apply_orientation_flip,
@@ -150,14 +174,34 @@ def optimize_grab_sample(
             collision_point_link_ids=hand_output.collision_point_link_ids,
             self_collision_exempt_mask=hand_output.self_collision_exempt_mask,
             weights=config.loss_weights,
-            touched_weight=config.touched_weight,
+            touched_weight=config.contact_objective.touched_weight,
+            high_contact_threshold=config.contact_objective.high_contact_threshold,
+            high_contact_weight=config.contact_objective.high_contact_weight,
+            topk_ratio=config.contact_objective.topk_ratio,
+            topk_min_count=config.contact_objective.topk_min_count,
+            topk_weight=config.contact_objective.topk_weight,
             self_collision_margin=config.self_collision_margin,
             self_collision_max_points=config.self_collision_max_points,
         )
         batched_loss.total.mean().backward()
         optimizer.step()
 
-        best_index = int(torch.argmin(batched_loss.total).item())
+        step_contact_metrics = compute_contact_metrics_per_sample(
+            pred_heatmap,
+            target_heatmap,
+            topk_ratio=config.contact_objective.topk_ratio,
+            topk_min_count=config.contact_objective.topk_min_count,
+            high_contact_threshold=config.contact_objective.high_contact_threshold,
+        )
+        step_candidate_metrics = build_candidate_metrics(
+            contact_metrics=step_contact_metrics,
+            sampled_sdf=sampled_sdf,
+            self_collision=batched_loss.self_collision,
+            joint_limit=batched_loss.joint_limit,
+            total_loss=batched_loss.total,
+            selection=config.candidate_selection,
+        )
+        best_index = int(torch.argmin(step_candidate_metrics.selection_score).item())
         history.append(
             {
                 "step": float(step),
@@ -176,6 +220,18 @@ def optimize_grab_sample(
                 "best_joint_limit": float(batched_loss.joint_limit[best_index].item()),
                 "best_joint_prior": float(batched_loss.joint_prior[best_index].item()),
                 "best_pose_prior": float(batched_loss.pose_prior[best_index].item()),
+                "best_contact_mse_touched": float(
+                    step_candidate_metrics.contact_mse_touched[best_index].item()
+                ),
+                "best_topk_overlap": float(
+                    step_candidate_metrics.topk_overlap[best_index].item()
+                ),
+                "best_high_contact_recall": float(
+                    step_candidate_metrics.high_contact_recall[best_index].item()
+                ),
+                "best_selection_score": float(
+                    step_candidate_metrics.selection_score[best_index].item()
+                ),
             }
         )
 
@@ -204,12 +260,31 @@ def optimize_grab_sample(
             collision_point_link_ids=final_hand.collision_point_link_ids,
             self_collision_exempt_mask=final_hand.self_collision_exempt_mask,
             weights=config.loss_weights,
-            touched_weight=config.touched_weight,
+            touched_weight=config.contact_objective.touched_weight,
+            high_contact_threshold=config.contact_objective.high_contact_threshold,
+            high_contact_weight=config.contact_objective.high_contact_weight,
+            topk_ratio=config.contact_objective.topk_ratio,
+            topk_min_count=config.contact_objective.topk_min_count,
+            topk_weight=config.contact_objective.topk_weight,
             self_collision_margin=config.self_collision_margin,
             self_collision_max_points=config.self_collision_max_points,
         )
-        best_candidate_index = int(torch.argmin(final_loss_batched.total).item())
-        final_loss = _select_single_loss(final_loss_batched, best_candidate_index)
+        final_contact_metrics = compute_contact_metrics_per_sample(
+            final_heatmap,
+            target_heatmap,
+            topk_ratio=config.contact_objective.topk_ratio,
+            topk_min_count=config.contact_objective.topk_min_count,
+            high_contact_threshold=config.contact_objective.high_contact_threshold,
+        )
+        final_candidate_metrics = build_candidate_metrics(
+            contact_metrics=final_contact_metrics,
+            sampled_sdf=final_sdf,
+            self_collision=final_loss_batched.self_collision,
+            joint_limit=final_loss_batched.joint_limit,
+            total_loss=final_loss_batched.total,
+            selection=config.candidate_selection,
+        )
+        best_candidate_index = int(torch.argmin(final_candidate_metrics.selection_score).item())
 
     final_state = OptimizerState(
         trans=trans[best_candidate_index : best_candidate_index + 1].detach().clone(),
@@ -218,9 +293,9 @@ def optimize_grab_sample(
     )
     return OptimizationResult(
         final_state=final_state,
-        final_loss=final_loss,
         best_candidate_index=best_candidate_index,
         final_loss_per_candidate=_loss_breakdown_to_lists(final_loss_batched),
+        final_metrics_per_candidate=candidate_metrics_to_lists(final_candidate_metrics),
         predicted_heatmap=final_heatmap[
             best_candidate_index : best_candidate_index + 1
         ].detach().clone(),
@@ -232,6 +307,10 @@ def optimize_grab_sample(
         ].detach().clone(),
         object_points=obj_points_single.unsqueeze(0).detach().clone(),
         target_heatmap=target_heatmap_single.unsqueeze(0).detach().clone(),
+        joint_seed_labels=init_result.joint_seed_labels,
+        best_joint_seed_label=init_result.joint_seed_labels[
+            int(init_result.joint_seed_index_per_candidate[best_candidate_index].item())
+        ],
         history=history,
     )
 
@@ -289,35 +368,92 @@ def _validate_config(config: OptimizerConfig) -> None:
         )
     if config.num_candidates <= 0:
         raise ValueError(f"num_candidates must be positive, got {config.num_candidates}")
+    if not config.init_joint_seed_labels:
+        raise ValueError("init_joint_seed_labels must contain at least one label")
     validate_finite_scalar("init_clearance", config.init_clearance)
     validate_finite_scalar("init_radial_jitter", config.init_radial_jitter)
     validate_finite_scalar("self_collision_margin", config.self_collision_margin, positive=True)
+    validate_finite_scalar(
+        "contact_objective.touched_weight",
+        config.contact_objective.touched_weight,
+    )
+    validate_finite_scalar(
+        "contact_objective.high_contact_threshold",
+        config.contact_objective.high_contact_threshold,
+    )
+    validate_finite_scalar(
+        "contact_objective.high_contact_weight",
+        config.contact_objective.high_contact_weight,
+    )
+    validate_finite_scalar(
+        "contact_objective.topk_ratio",
+        config.contact_objective.topk_ratio,
+    )
+    validate_finite_scalar(
+        "contact_objective.topk_weight",
+        config.contact_objective.topk_weight,
+    )
+    validate_finite_scalar(
+        "candidate_selection.contact_mse_touched_weight",
+        config.candidate_selection.contact_mse_touched_weight,
+    )
+    validate_finite_scalar(
+        "candidate_selection.high_contact_recall_weight",
+        config.candidate_selection.high_contact_recall_weight,
+    )
+    validate_finite_scalar(
+        "candidate_selection.topk_overlap_weight",
+        config.candidate_selection.topk_overlap_weight,
+    )
+    validate_finite_scalar(
+        "candidate_selection.penetration_weight",
+        config.candidate_selection.penetration_weight,
+    )
+    validate_finite_scalar(
+        "candidate_selection.self_collision_weight",
+        config.candidate_selection.self_collision_weight,
+    )
     if config.init_clearance < 0.0:
         raise ValueError(f"init_clearance must be >= 0, got {config.init_clearance}")
     if config.init_radial_jitter < 0.0:
         raise ValueError(
             f"init_radial_jitter must be >= 0, got {config.init_radial_jitter}"
         )
+    if config.contact_objective.touched_weight < 1.0:
+        raise ValueError(
+            "contact_objective.touched_weight must be >= 1.0, got "
+            f"{config.contact_objective.touched_weight}"
+        )
+    if not 0.0 <= config.contact_objective.high_contact_threshold <= 1.0:
+        raise ValueError(
+            "contact_objective.high_contact_threshold must be within [0, 1], got "
+            f"{config.contact_objective.high_contact_threshold}"
+        )
+    if config.contact_objective.high_contact_weight < 1.0:
+        raise ValueError(
+            "contact_objective.high_contact_weight must be >= 1.0, got "
+            f"{config.contact_objective.high_contact_weight}"
+        )
+    if not 0.0 < config.contact_objective.topk_ratio <= 1.0:
+        raise ValueError(
+            "contact_objective.topk_ratio must be within (0, 1], got "
+            f"{config.contact_objective.topk_ratio}"
+        )
+    if config.contact_objective.topk_min_count <= 0:
+        raise ValueError(
+            "contact_objective.topk_min_count must be positive, got "
+            f"{config.contact_objective.topk_min_count}"
+        )
+    if config.contact_objective.topk_weight < 1.0:
+        raise ValueError(
+            "contact_objective.topk_weight must be >= 1.0, got "
+            f"{config.contact_objective.topk_weight}"
+        )
     if config.self_collision_max_points is not None and config.self_collision_max_points <= 1:
         raise ValueError(
             "self_collision_max_points must be > 1 when provided, got "
             f"{config.self_collision_max_points}"
         )
-
-
-def _select_single_loss(
-    batched_loss: BatchedLossBreakdown,
-    index: int,
-) -> LossBreakdown:
-    return LossBreakdown(
-        total=batched_loss.total[index],
-        contact=batched_loss.contact[index],
-        penetration=batched_loss.penetration[index],
-        self_collision=batched_loss.self_collision[index],
-        joint_limit=batched_loss.joint_limit[index],
-        joint_prior=batched_loss.joint_prior[index],
-        pose_prior=batched_loss.pose_prior[index],
-    )
 
 
 def _loss_breakdown_to_lists(

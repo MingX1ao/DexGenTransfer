@@ -15,6 +15,7 @@ from utils.validation import validate_finite_scalar
 class InitSamplingConfig:
     urdf_path: Path
     num_candidates: int = 32
+    joint_seed_labels: tuple[str, ...] = ("relaxed-open",)
     clearance: float = 0.02
     radial_jitter: float = 0.01
     apply_orientation_flip: bool = True
@@ -27,6 +28,8 @@ class InitSamplingResult:
     trans: torch.Tensor
     rot6d: torch.Tensor
     joints: torch.Tensor
+    joint_seed_labels: tuple[str, ...]
+    joint_seed_index_per_candidate: torch.Tensor
     object_center: torch.Tensor
     object_radius: float
     palm_length: float
@@ -80,13 +83,25 @@ def sample_initial_hand_poses(
     )
     rot6d = rot_mats[:, :, :2].reshape(config.num_candidates, 6)
 
-    relaxed_open_joints = hand_model.get_relaxed_open_joints(device=device, dtype=dtype)
-    joints = relaxed_open_joints.unsqueeze(0).expand(config.num_candidates, -1).clone()
+    seed_bank = _build_joint_seed_bank(
+        hand_model,
+        joint_seed_labels=config.joint_seed_labels,
+        device=device,
+        dtype=dtype,
+    )
+    joint_seed_index_per_candidate = torch.arange(
+        config.num_candidates,
+        device=device,
+        dtype=torch.int64,
+    ) % seed_bank.shape[0]
+    joints = seed_bank.index_select(dim=0, index=joint_seed_index_per_candidate).clone()
 
     return InitSamplingResult(
         trans=trans,
         rot6d=rot6d,
         joints=joints,
+        joint_seed_labels=config.joint_seed_labels,
+        joint_seed_index_per_candidate=joint_seed_index_per_candidate,
         object_center=object_center,
         object_radius=float(object_radius.item()),
         palm_length=float(palm_length.item()),
@@ -97,6 +112,8 @@ def sample_initial_hand_poses(
 def _validate_config(config: InitSamplingConfig) -> None:
     if config.num_candidates <= 0:
         raise ValueError(f"num_candidates must be positive, got {config.num_candidates}")
+    if not config.joint_seed_labels:
+        raise ValueError("joint_seed_labels must contain at least one label")
     validate_finite_scalar("clearance", config.clearance)
     validate_finite_scalar("radial_jitter", config.radial_jitter)
     if config.clearance < 0.0:
@@ -107,6 +124,27 @@ def _validate_config(config: InitSamplingConfig) -> None:
         raise ValueError(f"device must be 'cpu' or 'cuda', got {config.device}")
     if config.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("InitSamplingConfig requested device='cuda' but CUDA is not available")
+
+
+def _build_joint_seed_bank(
+    hand_model: HandKinematics,
+    *,
+    joint_seed_labels: tuple[str, ...],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    seeds: list[torch.Tensor] = []
+    for label in joint_seed_labels:
+        if label == "relaxed-open":
+            seed = hand_model.get_relaxed_open_joints(device=device, dtype=dtype)
+        elif label == "half-closed":
+            seed = hand_model.get_half_closed_joints(device=device, dtype=dtype)
+        elif label == "pinch-like":
+            seed = hand_model.get_pinch_joints(device=device, dtype=dtype)
+        else:
+            raise ValueError(f"Unsupported joint seed label: {label}")
+        seeds.append(seed)
+    return torch.stack(seeds, dim=0)
 
 
 def _sample_unit_vectors(
