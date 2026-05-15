@@ -24,6 +24,8 @@ HAND_ASSET_ROOT = Path("data/HandsAndObejects/hands")
 class HandKinematicsOutput:
     collision_points: torch.Tensor
     contact_points: torch.Tensor
+    collision_point_link_ids: torch.Tensor
+    self_collision_exempt_mask: torch.Tensor
     link_point_counts: torch.Tensor
     contact_link_point_counts: torch.Tensor
 
@@ -63,9 +65,15 @@ class HandKinematics:
             raise RuntimeError(f"No actuated joints found in URDF: {self.urdf_path}")
 
         self.link_points, self.link_normals, self.link_point_counts = self._load_link_points()
+        self.link_names = tuple(self.link_points.keys())
+        self.link_name_to_index = {
+            link_name: index for index, link_name in enumerate(self.link_names)
+        }
+        self.collision_point_link_ids = self._build_collision_point_link_ids()
         self.joint_limits = self._load_joint_limits()
         self.contact_surface_spec = self._build_contact_surface_spec()
         self.contact_link_point_counts = self._build_contact_link_point_counts()
+        self.self_collision_exempt_mask = self._build_self_collision_exempt_mask()
         self._device = torch.device("cpu")
         self._dtype = torch.float32
 
@@ -91,6 +99,10 @@ class HandKinematics:
         }
         self.link_point_counts = self.link_point_counts.to(device=target_device)
         self.contact_link_point_counts = self.contact_link_point_counts.to(device=target_device)
+        self.collision_point_link_ids = self.collision_point_link_ids.to(device=target_device)
+        self.self_collision_exempt_mask = self.self_collision_exempt_mask.to(
+            device=target_device
+        )
         self.joint_limits = JointLimits(
             joint_names=self.joint_limits.joint_names,
             lower=self.joint_limits.lower.to(device=target_device, dtype=target_dtype),
@@ -186,6 +198,8 @@ class HandKinematics:
         return HandKinematicsOutput(
             collision_points=collision_points_tensor,
             contact_points=contact_points_tensor,
+            collision_point_link_ids=self.collision_point_link_ids.to(device=trans.device),
+            self_collision_exempt_mask=self.self_collision_exempt_mask.to(device=trans.device),
             link_point_counts=base_counts,
             contact_link_point_counts=contact_counts,
         )
@@ -215,6 +229,63 @@ class HandKinematics:
     ) -> torch.Tensor:
         joint_limits = self.get_joint_limits(device=device, dtype=dtype)
         return 0.5 * (joint_limits.lower + joint_limits.upper)
+
+    def get_straight_joints(
+        self,
+        *,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        joint_limits = self.get_joint_limits(device=device, dtype=dtype)
+        zeros = torch.zeros_like(joint_limits.lower)
+        return torch.clamp(zeros, min=joint_limits.lower, max=joint_limits.upper)
+
+    def get_relaxed_open_joints(
+        self,
+        *,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        joint_limits = self.get_joint_limits(device=device, dtype=dtype)
+        if self.urdf_path.name != "shadow_hand_right.urdf":
+            return self.get_straight_joints(device=device, dtype=dtype)
+
+        seed_by_name = {
+            "WRJ2": 0.0,
+            "WRJ1": 0.0,
+            "FFJ4": 0.0,
+            "FFJ3": 0.20,
+            "FFJ2": 0.20,
+            "FFJ1": 0.20,
+            "MFJ4": 0.0,
+            "MFJ3": 0.20,
+            "MFJ2": 0.20,
+            "MFJ1": 0.20,
+            "RFJ4": 0.0,
+            "RFJ3": 0.20,
+            "RFJ2": 0.20,
+            "RFJ1": 0.20,
+            "LFJ5": 0.10,
+            "LFJ4": 0.0,
+            "LFJ3": 0.20,
+            "LFJ2": 0.20,
+            "LFJ1": 0.20,
+            "THJ5": -0.10,
+            "THJ4": 0.20,
+            "THJ3": 0.0,
+            "THJ2": -0.15,
+            "THJ1": 0.20,
+        }
+
+        seed = torch.zeros_like(joint_limits.lower)
+        for index, joint_name in enumerate(joint_limits.joint_names):
+            if joint_name not in seed_by_name:
+                raise KeyError(
+                    "Missing relaxed-open seed value for Shadow Hand joint: "
+                    f"{joint_name}"
+                )
+            seed[index] = seed_by_name[joint_name]
+        return torch.clamp(seed, min=joint_limits.lower, max=joint_limits.upper)
 
     def estimate_palm_length(
         self,
@@ -279,6 +350,15 @@ class HandKinematics:
             raise RuntimeError(f"No visual mesh points could be loaded from URDF: {self.urdf_path}")
         return link_points, link_normals, torch.tensor(link_counts, dtype=torch.int64)
 
+    def _build_collision_point_link_ids(self) -> torch.Tensor:
+        collision_point_link_ids: list[torch.Tensor] = []
+        for link_index, link_name in enumerate(self.link_names):
+            num_points = self.link_points[link_name].shape[0]
+            collision_point_link_ids.append(
+                torch.full((num_points,), link_index, dtype=torch.int64)
+            )
+        return torch.cat(collision_point_link_ids, dim=0)
+
     def _load_visual_points(
         self,
         link_element: ET.Element,
@@ -333,30 +413,26 @@ class HandKinematics:
                 palm_link_name="palm",
                 cavity_point_in_palm=(0.01, -0.03, 0.10),
                 contact_link_names=(
-                    "palm",
-                    "ffproximal",
+                    # "ffproximal",
                     "ffmiddle",
                     "ffdistal",
-                    "mfproximal",
+                    # "mfproximal",
                     "mfmiddle",
                     "mfdistal",
-                    "rfproximal",
+                    # "rfproximal",
                     "rfmiddle",
                     "rfdistal",
-                    "lfmetacarpal",
-                    "lfproximal",
+                    # "lfproximal",
                     "lfmiddle",
                     "lfdistal",
-                    "thproximal",
-                    "thmiddle",
+                    # "thproximal",
+                    # "thmiddle",
                     "thdistal",
                 ),
                 contact_point_fractions={
-                    "palm": 0.40,
-                    "lfmetacarpal": 0.30,
-                    "thproximal": 0.45,
-                    "thmiddle": 0.45,
-                    "thdistal": 0.50,
+                    # "thproximal": 0.45,
+                    # "thmiddle": 0.45,
+                    "thdistal": 0.35,
                 },
             )
         raise RuntimeError(
@@ -375,7 +451,7 @@ class HandKinematics:
         counts: list[int] = []
         for link_name in self.contact_surface_spec.contact_link_names:
             num_points = self.link_points[link_name].shape[0]
-            fraction = self.contact_surface_spec.contact_point_fractions.get(link_name, 0.35)
+            fraction = self.contact_surface_spec.contact_point_fractions.get(link_name, 0.25)
             validate_finite_scalar(f"{link_name}.contact_point_fraction", fraction, positive=True)
             if fraction > 1.0:
                 raise ValueError(
@@ -384,6 +460,32 @@ class HandKinematics:
             count = max(1, int(round(fraction * num_points)))
             counts.append(count)
         return torch.tensor(counts, dtype=torch.int64)
+
+    def _build_self_collision_exempt_mask(self) -> torch.Tensor:
+        num_links = len(self.link_names)
+        exempt_mask = torch.eye(num_links, dtype=torch.bool)
+
+        tree = ET.parse(self.urdf_path)
+        root = tree.getroot()
+        for joint_element in root.findall("joint"):
+            parent_element = joint_element.find("parent")
+            child_element = joint_element.find("child")
+            if parent_element is None or child_element is None:
+                continue
+
+            parent_link = parent_element.attrib.get("link")
+            child_link = child_element.attrib.get("link")
+            if parent_link is None or child_link is None:
+                continue
+            if parent_link not in self.link_name_to_index or child_link not in self.link_name_to_index:
+                continue
+
+            parent_index = self.link_name_to_index[parent_link]
+            child_index = self.link_name_to_index[child_link]
+            exempt_mask[parent_index, child_index] = True
+            exempt_mask[child_index, parent_index] = True
+
+        return exempt_mask
 
     def _compute_cavity_center(
         self,

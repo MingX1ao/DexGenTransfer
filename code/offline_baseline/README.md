@@ -4,14 +4,15 @@ This directory contains the current implementation of the offline
 differentiable dexterous-grasp baseline described in [plan.md](./plan.md).
 
 The baseline currently targets GRAB object-side contact maps and builds a
-single-sample optimization loop from:
+single-sample multi-start optimization loop from:
 
 1. GRAB contact-map loading
 2. Hand kinematics from URDF
 3. Object-side aligned-distance contact prediction
 4. Object SDF construction and SDF query
 5. Loss computation
-6. Gradient-based optimization
+6. Geometry-only multi-start initialization
+7. Gradient-based optimization with best-candidate selection
 
 ## Working Assumption
 
@@ -51,9 +52,9 @@ Use this Python interpreter:
   differentiable SDF queries with `torch.nn.functional.grid_sample`.
 
 - [utils/optimizer_loop.py](./utils/optimizer_loop.py)
-  Connects the current modules into a minimal single-sample optimization loop
-  for GRAB. This is the current end-to-end baseline entry for optimization
-  logic.
+  Connects the current modules into a single-sample multi-start optimization
+  loop for GRAB and selects the best final candidate. This is the current
+  end-to-end baseline entry for optimization logic.
 
 - [utils/contactmap_dataset.py](./utils/contactmap_dataset.py)
   Loads GRAB samples from `data/contactmap/GRAB/data_extract` and returns the
@@ -141,13 +142,12 @@ What is implemented:
 - URDF-based hand kinematics
 - Mesh-based object SDF construction and query
 - Loss computation
-- Minimal single-sample optimizer loop
+- Geometry-only multi-start initialization and best-candidate selection
 - Headless export of optimization artifacts
 - Device selection with `--device auto|cpu|cuda`
 
 What is not implemented yet:
 
-- Multi-start search orchestration
 - Benchmark runner over many GRAB samples
 - DexGraspNet adapter
 - Training/evaluation configuration system
@@ -170,6 +170,15 @@ python code/offline_baseline/run_single_grab_optimization.py \
 ```
 
 `--device auto` is the default and prefers CUDA when available.
+
+Control the multi-start candidate count explicitly:
+
+```bash
+python code/offline_baseline/run_single_grab_optimization.py \
+  --grab-root data/contactmap/GRAB/data_extract \
+  --num-candidates 64 \
+  --init-random-seed 0
+```
 
 Sample geometry-only initial poses:
 

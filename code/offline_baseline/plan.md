@@ -2,17 +2,20 @@
 
 ## Status Snapshot
 
-Status as of 2026-05-14, based on the current implementation under
+Status as of 2026-05-15, based on the current implementation under
 `code/offline_baseline`.
 
 - Completed:
   GRAB canonical loader, aligned-distance contact heatmap, URDF-based hand
   kinematics, object SDF build/query, loss computation, single-sample
-  optimization loop, and headless artifact export.
+  multi-start optimization loop, hand self-collision loss, CLI loss-weight
+  overrides, relaxed-open Shadow Hand initialization, and headless artifact
+  export.
 - Partially completed:
-  Single-sample optimization is implemented, but the plan's intended
-  multi-start orchestration, richer evaluation metrics, and richer
-  visualization outputs are not implemented yet.
+  Single-sample multi-start optimization is implemented, but the current
+  contact objective can reduce heatmap MSE without producing a natural grasping
+  posture. Richer evaluation metrics, best-candidate selection metrics, and
+  richer visualization outputs are still incomplete.
 - Not completed:
   DexGraspNet adapter, benchmark runner, cached SDF volumes, config system, and
   broader evaluation/logging infrastructure.
@@ -332,6 +335,8 @@ The first baseline should include:
 
 - `contact_loss`: weighted MSE or BCE between current and target heatmaps.
 - `penetration_loss`: SDF penalty for hand points inside the object.
+- `self_collision_loss`: penalty for non-exempt hand-link point pairs that are
+  closer than a configured margin.
 - `joint_limit_loss`: soft penalty near or outside joint limits.
 - `joint_prior_loss`: weak regularizer toward a neutral hand pose.
 - `pose_prior_loss`: weak regularizer on global translation and orientation.
@@ -341,6 +346,7 @@ Recommended first objective:
 ```text
 L = w_contact * L_contact
   + w_pen * L_penetration
+  + w_self_collision * L_self_collision
   + w_joint_limit * L_joint_limit
   + w_joint_prior * L_joint_prior
   + w_pose_prior * L_pose_prior
@@ -349,6 +355,19 @@ L = w_contact * L_contact
 For GRAB, contact supervision is sparse over the mesh. The contact loss should
 handle class imbalance by upweighting touched vertices or by sampling a balanced
 mix of touched and untouched vertices.
+
+Observed issue from `outputs/offlineBaseline` logs:
+- For `s2_apple_eat_1`, sampled GRAB `contact_frequency` values are nonzero on
+  all sampled object points, with a broad target distribution rather than a
+  sparse high-contact region.
+- Plain heatmap MSE can drop substantially while the optimized hand still does
+  not visually match a plausible grasp. The optimizer can satisfy the loss by
+  matching a broad object-side heatmap field instead of forcing finger pads to
+  align with specific contact regions.
+- Next contact-loss revision should emphasize high-contact vertices through
+  thresholded masks, top-k target vertices, or stronger heatmap-dependent
+  weighting. Candidate selection should also consider high-contact recall or
+  top-k overlap, not only weighted total loss.
 
 ### 4.5 SDF / Collision Module (`object_sdf.py`)
 
@@ -369,11 +388,11 @@ important than having a stable penalty that discourages obvious penetration.
 ### 4.6 Optimizer Loop (`optimizer_loop.py`)
 
 Status:
-- Partially completed: single-sample loading, point subsampling, hand
-  initialization, gradient-based optimization, and final artifact export are
-  implemented.
-- Not completed: multiple initial candidates, best-candidate selection, and
-  broader experiment/result management.
+- Partially completed: single-sample loading, point subsampling, multi-start
+  hand initialization, gradient-based optimization, best-by-total-loss
+  selection, and final artifact export are implemented.
+- Not completed: best-candidate selection by contact-quality metrics, diverse
+  joint-shape seeds, and broader experiment/result management.
 
 Responsibilities:
 
@@ -383,23 +402,31 @@ Responsibilities:
 - Select the best candidate by total loss or validation metrics.
 - Save metrics, optimized parameters, and visualizations.
 
-Near-term implementation task before multi-start:
-- Highest priority:
-  integrate the geometry-only initialization sampler into `optimizer_loop.py`
-  so optimization starts from multiple sampled `(trans, rot6d, joints)`
-  candidates instead of the current fixed single start pose.
+Near-term implementation tasks:
+- Completed: integrate the geometry-only initialization sampler into
+  `optimizer_loop.py` so optimization starts from multiple sampled
+  `(trans, rot6d, joints)` candidates instead of the previous fixed single start
+  pose.
+- Completed: add hand self-collision loss over non-exempt link point pairs.
+- Completed: expose loss weights through a CLI array override.
+- Completed: use a relaxed-open Shadow Hand seed pose instead of fully straight
+  or joint-limit midpoint initialization.
 - Completed: refactor the loop so contact supervision uses `contact_points`
   while penetration supervision uses `collision_points`.
 - Completed: implement the first hand-specific contact-surface specification
   for the current Shadow Hand URDF.
 - Completed: implement a geometry-only initialization sampler that samples
   global hand translation and rotation without using target contact heatmaps.
+- Next: add multiple joint-shape seeds, such as relaxed-open, half-closed, and
+  pinch-like seeds, so multi-start covers hand shape as well as SE(3).
+- Next: select the best candidate using contact-quality metrics such as top-k
+  overlap or high-contact recall in addition to weighted total loss.
 - Next: add contact-surface specifications for other supported hand models so
   the contact/collision split becomes a reusable hand-model capability rather
   than a Shadow-Hand-only special case.
-- Next: after loop integration, evaluate whether the geometry-only sampler
-  needs additional constraints on radius, orientation diversity, or candidate
-  count for stable multi-start optimization.
+- Next: evaluate whether the geometry-only sampler needs additional constraints
+  on radius, orientation diversity, or candidate count for stable multi-start
+  optimization.
 
 Default initialization:
 
@@ -408,7 +435,7 @@ Default initialization:
 - Use an object-centered sampling radius defined from object scale, palm
   length, and clearance, so the hand starts outside immediate contact.
 - Keep hand joints fixed to an explicit seed pose for the first multi-start
-  baseline; the current implementation uses the neutral hand pose.
+  baseline; the current implementation uses a relaxed-open Shadow Hand pose.
 
 The baseline should support multi-start optimization because single-start
 gradient descent is likely to get stuck.
@@ -427,10 +454,25 @@ Metrics:
 - `contact_mse`: MSE over all evaluated object points.
 - `contact_mse_touched`: MSE over vertices with target heatmap greater than 0.
 - `topk_overlap`: overlap between top-k predicted and target contact vertices.
+- `high_contact_recall`: fraction of high-target-contact vertices that are also
+  predicted as high contact.
+- `heatmap_correlation`: correlation between predicted and target heatmaps,
+  used only as a diagnostic because it does not guarantee grasp plausibility.
 - `penetration_mean`: mean penetration depth over hand points.
 - `penetration_ratio`: fraction of hand points inside the object.
+- `self_collision_loss`: final hand self-collision penalty.
 - `joint_limit_violation`: amount outside valid joint limits, if any.
 - `final_total_loss`: final weighted objective.
+
+Recent log diagnosis:
+- `apple` runs show contact loss decreasing from roughly `0.468` to the
+  `0.09-0.13` range, so gradients are reaching the optimizer.
+- Many candidates in the same multi-start batch remain near the initial
+  `0.468` contact loss, which means only a minority of initial SE(3) candidates
+  enter a useful basin.
+- Current MSE-only candidate ranking does not reliably correspond to visually
+  plausible grasp fit. Add top-k/high-contact metrics to metadata and use them
+  for candidate selection experiments.
 
 Visualizations:
 
@@ -505,15 +547,16 @@ Status: Completed for the baseline scope.
 Status: Partially completed.
 
 - Optimize one GRAB sequence with multi-start initialization.
-- Partially completed: single-sequence optimization exists, but multi-start
-  initialization is not implemented.
+- Completed for the current single-sample scope: multi-start initialization and
+  best-by-total-loss selection are implemented.
 - Log contact loss, penetration loss, and predicted heatmap.
 - Partially completed: contact and penetration losses are logged, predicted
-  heatmap is exported in `raw_data.npz`, but no dedicated predicted-heatmap
-  visualization is produced.
+  heatmap and additional loss terms are exported in `raw_data.npz` and
+  `metadata.json`, but no dedicated predicted-heatmap visualization is produced.
 - Save the best hand parameters and visual overlays.
 - Partially completed: final parameters and a combined scene point cloud are
-  exported, but there is no multi-candidate "best" selection yet.
+  exported, but candidate selection still needs contact-quality metrics beyond
+  weighted total loss.
 
 ### Milestone 5: Small Benchmark
 
@@ -528,6 +571,15 @@ Status: Not completed.
 - GRAB contact heatmaps are object-side human contact frequencies, not direct
   dexterous hand supervision. The baseline may match contact regions without
   producing a physically natural hand pose.
+- Broad GRAB heatmaps can make ordinary heatmap MSE a weak proxy for grasp
+  quality. The optimizer may match the average heatmap distribution without
+  placing finger pads into a plausible grasp configuration.
+- A contact surface that is too narrow can make the hand unable to explain broad
+  human contact maps. For Shadow Hand experiments, finger proximal links and
+  thumb proximal/middle links should be included or ablated explicitly rather
+  than removed silently.
+- Multi-start over SE(3) alone is not enough when hand shape matters. The
+  initializer needs multiple joint-shape seeds, not just multiple global poses.
 - Large GRAB meshes can make pairwise distances expensive; balanced subsampling
   and chunking are required.
 - SDF quality may be coarse in the first version; early evaluation should focus

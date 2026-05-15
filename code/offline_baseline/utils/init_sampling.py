@@ -80,8 +80,8 @@ def sample_initial_hand_poses(
     )
     rot6d = rot_mats[:, :, :2].reshape(config.num_candidates, 6)
 
-    neutral_joints = hand_model.get_neutral_joints(device=device, dtype=dtype)
-    joints = neutral_joints.unsqueeze(0).expand(config.num_candidates, -1).clone()
+    relaxed_open_joints = hand_model.get_relaxed_open_joints(device=device, dtype=dtype)
+    joints = relaxed_open_joints.unsqueeze(0).expand(config.num_candidates, -1).clone()
 
     return InitSamplingResult(
         trans=trans,

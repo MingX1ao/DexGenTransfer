@@ -7,8 +7,15 @@ import torch
 
 from utils.contact_math import compute_contact_heatmap
 from utils.contactmap_dataset import CanonicalContactSample, GrabContactMapDataset
+from utils.init_sampling import InitSamplingConfig, sample_initial_hand_poses
 from utils.kinematics_module import HandKinematics
-from utils.loss_module import LossBreakdown, LossWeights, compute_total_loss
+from utils.loss_module import (
+    BatchedLossBreakdown,
+    LossBreakdown,
+    LossWeights,
+    compute_total_loss,
+    compute_total_loss_per_sample,
+)
 from utils.object_sdf import build_sdf_volume, query_sdf, resolve_grab_mesh_path
 from utils.validation import validate_finite_scalar
 
@@ -18,18 +25,26 @@ class OptimizerConfig:
     urdf_path: Path
     device: str = "cpu"
     steps: int = 10
-    learning_rate: float = 1e-2
-    gamma: float = 5.0
-    tau: float = 1e-2
+    learning_rate: float = 3e-2
+    gamma: float = 1.0
+    tau: float = 3e-2
     sdf_resolution: int = 24
     sdf_padding: float = 5e-3
     object_point_budget: int = 1024
     touched_weight: float = 3.0
+    num_candidates: int = 32
+    init_clearance: float = 0.02
+    init_radial_jitter: float = 0.01
+    init_apply_orientation_flip: bool = True
+    init_random_seed: int = 0
+    self_collision_margin: float = 0.01
+    self_collision_max_points: int | None = 512
     loss_weights: LossWeights = LossWeights(
         contact=1.0,
         penetration=1.0,
+        self_collision=1.0,
         joint_limit=0.1,
-        joint_prior=0.01,
+        joint_prior=0.1,
         pose_prior=0.01,
     )
     contact_chunk_size: int = 256
@@ -46,6 +61,8 @@ class OptimizerState:
 class OptimizationResult:
     final_state: OptimizerState
     final_loss: LossBreakdown
+    best_candidate_index: int
+    final_loss_per_candidate: dict[str, list[float]]
     predicted_heatmap: torch.Tensor
     contact_points: torch.Tensor
     collision_points: torch.Tensor
@@ -69,23 +86,32 @@ def optimize_grab_sample(
         budget=config.object_point_budget,
     )
 
-    obj_points = torch.from_numpy(obj_points_np).unsqueeze(0).to(dtype=dtype, device=device)
-    obj_normals = torch.from_numpy(obj_normals_np).unsqueeze(0).to(dtype=dtype, device=device)
-    target_heatmap = (
-        torch.from_numpy(target_heatmap_np).unsqueeze(0).to(dtype=dtype, device=device)
-    )
+    obj_points_single = torch.from_numpy(obj_points_np).to(dtype=dtype, device=device)
+    obj_normals_single = torch.from_numpy(obj_normals_np).to(dtype=dtype, device=device)
+    target_heatmap_single = torch.from_numpy(target_heatmap_np).to(dtype=dtype, device=device)
 
     joint_limits = hand_model.get_joint_limits(device=device, dtype=dtype)
     joints_prior = 0.5 * (joint_limits.lower + joint_limits.upper)
-
-    trans = torch.tensor([[0.0, 0.0, 0.25]], dtype=dtype, device=device, requires_grad=True)
-    rot6d = torch.tensor(
-        [[1.0, 0.0, 0.0, 0.0, 1.0, 0.0]],
-        dtype=dtype,
-        device=device,
-        requires_grad=True,
+    init_result = sample_initial_hand_poses(
+        sample,
+        InitSamplingConfig(
+            urdf_path=config.urdf_path,
+            num_candidates=config.num_candidates,
+            clearance=config.init_clearance,
+            radial_jitter=config.init_radial_jitter,
+            apply_orientation_flip=config.init_apply_orientation_flip,
+            random_seed=config.init_random_seed,
+            device=config.device,
+        ),
     )
-    joints = joints_prior.unsqueeze(0).clone().detach().requires_grad_(True)
+
+    trans = init_result.trans.clone().detach().requires_grad_(True)
+    rot6d = init_result.rot6d.clone().detach().requires_grad_(True)
+    joints = init_result.joints.clone().detach().requires_grad_(True)
+
+    obj_points = obj_points_single.unsqueeze(0).expand(config.num_candidates, -1, -1)
+    obj_normals = obj_normals_single.unsqueeze(0).expand(config.num_candidates, -1, -1)
+    target_heatmap = target_heatmap_single.unsqueeze(0).expand(config.num_candidates, -1)
 
     mesh_path = resolve_grab_mesh_path(sample.metadata["mesh_source"])
     sdf_volume = build_sdf_volume(
@@ -110,7 +136,7 @@ def optimize_grab_sample(
             chunk_size=config.contact_chunk_size,
         )
         sampled_sdf = query_sdf(sdf_volume, hand_output.collision_points)
-        loss = compute_total_loss(
+        batched_loss = compute_total_loss_per_sample(
             pred_heatmap=pred_heatmap,
             target_heatmap=target_heatmap,
             sampled_sdf=sampled_sdf,
@@ -120,21 +146,36 @@ def optimize_grab_sample(
             joint_prior=joints_prior,
             trans=trans,
             rot6d=rot6d,
+            collision_points=hand_output.collision_points,
+            collision_point_link_ids=hand_output.collision_point_link_ids,
+            self_collision_exempt_mask=hand_output.self_collision_exempt_mask,
             weights=config.loss_weights,
             touched_weight=config.touched_weight,
+            self_collision_margin=config.self_collision_margin,
+            self_collision_max_points=config.self_collision_max_points,
         )
-        loss.total.backward()
+        batched_loss.total.mean().backward()
         optimizer.step()
 
+        best_index = int(torch.argmin(batched_loss.total).item())
         history.append(
             {
                 "step": float(step),
-                "total": float(loss.total.item()),
-                "contact": float(loss.contact.item()),
-                "penetration": float(loss.penetration.item()),
-                "joint_limit": float(loss.joint_limit.item()),
-                "joint_prior": float(loss.joint_prior.item()),
-                "pose_prior": float(loss.pose_prior.item()),
+                "best_candidate_index": float(best_index),
+                "total_mean": float(batched_loss.total.mean().item()),
+                "contact_mean": float(batched_loss.contact.mean().item()),
+                "penetration_mean": float(batched_loss.penetration.mean().item()),
+                "self_collision_mean": float(batched_loss.self_collision.mean().item()),
+                "joint_limit_mean": float(batched_loss.joint_limit.mean().item()),
+                "joint_prior_mean": float(batched_loss.joint_prior.mean().item()),
+                "pose_prior_mean": float(batched_loss.pose_prior.mean().item()),
+                "best_total": float(batched_loss.total[best_index].item()),
+                "best_contact": float(batched_loss.contact[best_index].item()),
+                "best_penetration": float(batched_loss.penetration[best_index].item()),
+                "best_self_collision": float(batched_loss.self_collision[best_index].item()),
+                "best_joint_limit": float(batched_loss.joint_limit[best_index].item()),
+                "best_joint_prior": float(batched_loss.joint_prior[best_index].item()),
+                "best_pose_prior": float(batched_loss.pose_prior[best_index].item()),
             }
         )
 
@@ -149,7 +190,7 @@ def optimize_grab_sample(
             chunk_size=config.contact_chunk_size,
         )
         final_sdf = query_sdf(sdf_volume, final_hand.collision_points)
-        final_loss = compute_total_loss(
+        final_loss_batched = compute_total_loss_per_sample(
             pred_heatmap=final_heatmap,
             target_heatmap=target_heatmap,
             sampled_sdf=final_sdf,
@@ -159,23 +200,38 @@ def optimize_grab_sample(
             joint_prior=joints_prior,
             trans=trans,
             rot6d=rot6d,
+            collision_points=final_hand.collision_points,
+            collision_point_link_ids=final_hand.collision_point_link_ids,
+            self_collision_exempt_mask=final_hand.self_collision_exempt_mask,
             weights=config.loss_weights,
             touched_weight=config.touched_weight,
+            self_collision_margin=config.self_collision_margin,
+            self_collision_max_points=config.self_collision_max_points,
         )
+        best_candidate_index = int(torch.argmin(final_loss_batched.total).item())
+        final_loss = _select_single_loss(final_loss_batched, best_candidate_index)
 
     final_state = OptimizerState(
-        trans=trans.detach().clone(),
-        rot6d=rot6d.detach().clone(),
-        joints=joints.detach().clone(),
+        trans=trans[best_candidate_index : best_candidate_index + 1].detach().clone(),
+        rot6d=rot6d[best_candidate_index : best_candidate_index + 1].detach().clone(),
+        joints=joints[best_candidate_index : best_candidate_index + 1].detach().clone(),
     )
     return OptimizationResult(
         final_state=final_state,
         final_loss=final_loss,
-        predicted_heatmap=final_heatmap.detach().clone(),
-        contact_points=final_hand.contact_points.detach().clone(),
-        collision_points=final_hand.collision_points.detach().clone(),
-        object_points=obj_points.detach().clone(),
-        target_heatmap=target_heatmap.detach().clone(),
+        best_candidate_index=best_candidate_index,
+        final_loss_per_candidate=_loss_breakdown_to_lists(final_loss_batched),
+        predicted_heatmap=final_heatmap[
+            best_candidate_index : best_candidate_index + 1
+        ].detach().clone(),
+        contact_points=final_hand.contact_points[
+            best_candidate_index : best_candidate_index + 1
+        ].detach().clone(),
+        collision_points=final_hand.collision_points[
+            best_candidate_index : best_candidate_index + 1
+        ].detach().clone(),
+        object_points=obj_points_single.unsqueeze(0).detach().clone(),
+        target_heatmap=target_heatmap_single.unsqueeze(0).detach().clone(),
         history=history,
     )
 
@@ -231,3 +287,48 @@ def _validate_config(config: OptimizerConfig) -> None:
         raise ValueError(
             f"contact_chunk_size must be positive, got {config.contact_chunk_size}"
         )
+    if config.num_candidates <= 0:
+        raise ValueError(f"num_candidates must be positive, got {config.num_candidates}")
+    validate_finite_scalar("init_clearance", config.init_clearance)
+    validate_finite_scalar("init_radial_jitter", config.init_radial_jitter)
+    validate_finite_scalar("self_collision_margin", config.self_collision_margin, positive=True)
+    if config.init_clearance < 0.0:
+        raise ValueError(f"init_clearance must be >= 0, got {config.init_clearance}")
+    if config.init_radial_jitter < 0.0:
+        raise ValueError(
+            f"init_radial_jitter must be >= 0, got {config.init_radial_jitter}"
+        )
+    if config.self_collision_max_points is not None and config.self_collision_max_points <= 1:
+        raise ValueError(
+            "self_collision_max_points must be > 1 when provided, got "
+            f"{config.self_collision_max_points}"
+        )
+
+
+def _select_single_loss(
+    batched_loss: BatchedLossBreakdown,
+    index: int,
+) -> LossBreakdown:
+    return LossBreakdown(
+        total=batched_loss.total[index],
+        contact=batched_loss.contact[index],
+        penetration=batched_loss.penetration[index],
+        self_collision=batched_loss.self_collision[index],
+        joint_limit=batched_loss.joint_limit[index],
+        joint_prior=batched_loss.joint_prior[index],
+        pose_prior=batched_loss.pose_prior[index],
+    )
+
+
+def _loss_breakdown_to_lists(
+    batched_loss: BatchedLossBreakdown,
+) -> dict[str, list[float]]:
+    return {
+        "total": batched_loss.total.detach().cpu().tolist(),
+        "contact": batched_loss.contact.detach().cpu().tolist(),
+        "penetration": batched_loss.penetration.detach().cpu().tolist(),
+        "self_collision": batched_loss.self_collision.detach().cpu().tolist(),
+        "joint_limit": batched_loss.joint_limit.detach().cpu().tolist(),
+        "joint_prior": batched_loss.joint_prior.detach().cpu().tolist(),
+        "pose_prior": batched_loss.pose_prior.detach().cpu().tolist(),
+    }
