@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from utils.contact_objective import build_contact_loss_weights
+from utils.contact import build_contact_loss_weights
 from utils.validation import (
     validate_finite_scalar,
     validate_heatmap,
@@ -19,11 +19,11 @@ from utils.validation import (
 @dataclass(frozen=True)
 class LossWeights:
     contact: float = 1.0
-    penetration: float = 100
+    penetration: float = 1.0
     self_collision: float = 1.0
-    joint_limit: float = 1.0
-    joint_prior: float = 1.0
-    pose_prior: float = 1.0
+    joint_limit: float = 0.1
+    joint_prior: float = 0.1
+    pose_prior: float = 0.01
 
 
 @dataclass(frozen=True)
@@ -102,7 +102,7 @@ def compute_contact_loss(
 
 def compute_penetration_loss_per_sample(sampled_sdf: torch.Tensor) -> torch.Tensor:
     validate_torch_tensor("sampled_sdf", sampled_sdf, ndim=2)
-    return F.relu(-sampled_sdf).square().mean(dim=1)
+    return F.relu(sampled_sdf).square().mean(dim=1)
 
 
 def compute_penetration_loss(sampled_sdf: torch.Tensor) -> torch.Tensor:

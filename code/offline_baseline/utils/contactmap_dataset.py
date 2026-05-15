@@ -187,3 +187,8 @@ class GrabContactMapDataset:
         if not isinstance(scalar, str):
             raise TypeError(f"Key {key} must contain a string, got {type(scalar).__name__}")
         return scalar
+
+
+def load_grab_sample(dataset_root: str | Path, index: int) -> CanonicalContactSample:
+    dataset = GrabContactMapDataset(dataset_root)
+    return dataset[index]

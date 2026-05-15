@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
+import pytorch_kinematics as pk
 import torch
 
 from utils.contactmap_dataset import CanonicalContactSample
-from utils.kinematics_module import HandKinematics
+from utils.kinematics import HandKinematics
+from utils.object_sdf import SDFVolume, build_sdf_volume, query_sdf, resolve_grab_mesh_path
 from utils.validation import validate_finite_scalar
 
 
@@ -21,7 +23,12 @@ class InitSamplingConfig:
     tangential_rotation_deg: tuple[float, ...] = (-20.0, 0.0, 20.0)
     clearance: float = 0.02
     radial_jitter: float = 0.01
-    apply_orientation_flip: bool = True
+    apply_orientation_flip: bool = False
+    grab_mesh_root: Path = Path("data/contactmap/GRAB")
+    sdf_resolution: int = 24
+    sdf_padding: float = 5e-3
+    min_object_clearance: float = 2e-3
+    max_object_clearance_refinement_steps: int = 64
     random_seed: int = 0
     device: str = "cpu"
 
@@ -39,17 +46,22 @@ class InitSamplingResult:
     sampling_radius: float
     candidate_anchor_scores: torch.Tensor
     candidate_anchor_indices: torch.Tensor
+    candidate_object_clearance: torch.Tensor
+    candidate_clearance_adjustment: torch.Tensor
 
 
 def sample_initial_hand_poses(
     sample: CanonicalContactSample,
     config: InitSamplingConfig,
+    *,
+    sdf_volume: SDFVolume | None = None,
 ) -> InitSamplingResult:
     _validate_config(config)
 
     device = torch.device(config.device)
     dtype = torch.float32
     hand_model = HandKinematics(config.urdf_path).to(device=device, dtype=dtype)
+    sdf_volume = _resolve_sdf_volume(sample, config, sdf_volume=sdf_volume)
 
     obj_points = torch.from_numpy(sample.obj_points).to(device=device, dtype=dtype)
     object_center = obj_points.mean(dim=0)
@@ -68,46 +80,66 @@ def sample_initial_hand_poses(
         num_anchors=config.num_surface_anchors,
         min_anchor_separation=config.min_anchor_separation,
     )
-    directions = _build_candidate_directions(
+    anchor_outward_dirs = _build_anchor_outward_directions(
         anchor_normals=anchor_normals,
         object_center=object_center,
         anchor_points=anchor_points,
-        tangential_rotation_deg=config.tangential_rotation_deg,
+    )
+    roll_angles = _build_roll_angle_tensor(
+        config.tangential_rotation_deg,
         device=device,
         dtype=dtype,
     )
-    anchor_repeat_count = directions.shape[0] // anchor_points.shape[0]
-    candidate_anchor_scores = anchor_scores.repeat_interleave(anchor_repeat_count)
-    candidate_anchor_indices = anchor_indices.repeat_interleave(anchor_repeat_count)
-    if directions.shape[0] < config.num_candidates:
-        raise RuntimeError(
-            "Rule-based initializer generated fewer candidates than requested: "
-            f"{directions.shape[0]} < {config.num_candidates}"
-        )
-    directions = directions[: config.num_candidates]
-    candidate_anchor_scores = candidate_anchor_scores[: config.num_candidates]
-    candidate_anchor_indices = candidate_anchor_indices[: config.num_candidates]
+    roll_count = roll_angles.shape[0]
+    directions = anchor_outward_dirs.repeat_interleave(roll_count, dim=0)
+    candidate_anchor_points = anchor_points.repeat_interleave(roll_count, dim=0)
+    candidate_anchor_scores = anchor_scores.repeat_interleave(roll_count)
+    candidate_anchor_indices = anchor_indices.repeat_interleave(roll_count)
+    candidate_roll_angles = roll_angles.repeat(anchor_points.shape[0])
+
+    (
+        directions,
+        candidate_anchor_points,
+        candidate_anchor_scores,
+        candidate_anchor_indices,
+        candidate_roll_angles,
+    ) = _repeat_candidates_to_count(
+        config.num_candidates,
+        directions,
+        candidate_anchor_points,
+        candidate_anchor_scores,
+        candidate_anchor_indices,
+        candidate_roll_angles,
+    )
+    candidate_pool_size = directions.shape[0]
     radial_offsets = torch.empty(
-        (config.num_candidates,),
+        (candidate_pool_size,),
         device=device,
         dtype=dtype,
     ).uniform_(-config.radial_jitter, config.radial_jitter, generator=generator)
-    radii = sampling_radius + radial_offsets
-    trans = object_center.unsqueeze(0) + directions * radii.unsqueeze(1)
+    anchor_offsets = torch.clamp(
+        palm_length + config.clearance + radial_offsets,
+        min=config.min_object_clearance,
+    )
+    trans = candidate_anchor_points + directions * anchor_offsets.unsqueeze(1)
 
-    contact_direction_local = torch.tensor(
-        [0.0, 0.0, 1.0],
+    grasp_direction_local = hand_model.estimate_local_contact_direction(
         device=device,
         dtype=dtype,
     )
     if config.apply_orientation_flip:
-        contact_direction_local[2] = -contact_direction_local[2]
-    desired_contact_direction = -directions
-    rot_mats = _batch_align_vectors(
-        source=contact_direction_local.unsqueeze(0).expand(config.num_candidates, -1),
-        target=desired_contact_direction,
+        grasp_direction_local = -grasp_direction_local
+    desired_grasp_direction = torch.nn.functional.normalize(
+        candidate_anchor_points - trans,
+        dim=1,
+        eps=1e-8,
     )
-    rot6d = rot_mats[:, :, :2].reshape(config.num_candidates, 6)
+    rot_mats = _build_object_facing_rotations(
+        local_grasp_direction=grasp_direction_local,
+        target_grasp_directions=desired_grasp_direction,
+        roll_angles_deg=candidate_roll_angles,
+    )
+    rot6d = pk.matrix_to_rotation_6d(rot_mats)
 
     seed_bank = _build_joint_seed_bank(
         hand_model,
@@ -116,11 +148,50 @@ def sample_initial_hand_poses(
         dtype=dtype,
     )
     joint_seed_index_per_candidate = torch.arange(
-        config.num_candidates,
+        candidate_pool_size,
         device=device,
         dtype=torch.int64,
     ) % seed_bank.shape[0]
     joints = seed_bank.index_select(dim=0, index=joint_seed_index_per_candidate).clone()
+    trans, candidate_object_clearance, candidate_clearance_adjustment = (
+        _refine_translations_to_clear_object(
+            hand_model=hand_model,
+            sdf_volume=sdf_volume,
+            trans=trans,
+            rot6d=rot6d,
+            joints=joints,
+            directions=directions,
+            min_object_clearance=config.min_object_clearance,
+            max_steps=config.max_object_clearance_refinement_steps,
+        )
+    )
+    _validate_object_facing_rotations(
+        rot6d=rot6d,
+        trans=trans,
+        anchor_points=candidate_anchor_points,
+        local_grasp_direction=grasp_direction_local,
+    )
+
+    (
+        trans,
+        rot6d,
+        joints,
+        candidate_anchor_scores,
+        candidate_anchor_indices,
+        joint_seed_index_per_candidate,
+        candidate_object_clearance,
+        candidate_clearance_adjustment,
+    ) = _take_first_n(
+        config.num_candidates,
+        trans,
+        rot6d,
+        joints,
+        candidate_anchor_scores,
+        candidate_anchor_indices,
+        joint_seed_index_per_candidate,
+        candidate_object_clearance,
+        candidate_clearance_adjustment,
+    )
 
     return InitSamplingResult(
         trans=trans,
@@ -134,6 +205,8 @@ def sample_initial_hand_poses(
         sampling_radius=float(sampling_radius.item()),
         candidate_anchor_scores=candidate_anchor_scores,
         candidate_anchor_indices=candidate_anchor_indices,
+        candidate_object_clearance=candidate_object_clearance,
+        candidate_clearance_adjustment=candidate_clearance_adjustment,
     )
 
 
@@ -149,6 +222,8 @@ def _validate_config(config: InitSamplingConfig) -> None:
     validate_finite_scalar("clearance", config.clearance)
     validate_finite_scalar("radial_jitter", config.radial_jitter)
     validate_finite_scalar("min_anchor_separation", config.min_anchor_separation)
+    validate_finite_scalar("sdf_padding", config.sdf_padding)
+    validate_finite_scalar("min_object_clearance", config.min_object_clearance)
     if config.clearance < 0.0:
         raise ValueError(f"clearance must be >= 0, got {config.clearance}")
     if config.radial_jitter < 0.0:
@@ -157,12 +232,194 @@ def _validate_config(config: InitSamplingConfig) -> None:
         raise ValueError(
             f"min_anchor_separation must be >= 0, got {config.min_anchor_separation}"
         )
+    if config.sdf_resolution <= 1:
+        raise ValueError(f"sdf_resolution must be > 1, got {config.sdf_resolution}")
+    if config.sdf_padding < 0.0:
+        raise ValueError(f"sdf_padding must be >= 0, got {config.sdf_padding}")
+    if config.min_object_clearance < 0.0:
+        raise ValueError(
+            f"min_object_clearance must be >= 0, got {config.min_object_clearance}"
+        )
+    if config.max_object_clearance_refinement_steps <= 0:
+        raise ValueError(
+            "max_object_clearance_refinement_steps must be positive, got "
+            f"{config.max_object_clearance_refinement_steps}"
+        )
     if not config.tangential_rotation_deg:
         raise ValueError("tangential_rotation_deg must contain at least one angle")
     if config.device not in {"cpu", "cuda"}:
         raise ValueError(f"device must be 'cpu' or 'cuda', got {config.device}")
     if config.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("InitSamplingConfig requested device='cuda' but CUDA is not available")
+
+
+def _resolve_sdf_volume(
+    sample: CanonicalContactSample,
+    config: InitSamplingConfig,
+    *,
+    sdf_volume: SDFVolume | None,
+) -> SDFVolume:
+    if sdf_volume is not None:
+        return sdf_volume
+    mesh_path = resolve_grab_mesh_path(
+        sample.metadata["mesh_source"],
+        grab_root=config.grab_mesh_root,
+    )
+    return build_sdf_volume(
+        mesh_path,
+        resolution=config.sdf_resolution,
+        padding=config.sdf_padding,
+    )
+
+
+def _repeat_candidates_to_count(
+    count: int,
+    *tensors: torch.Tensor,
+) -> tuple[torch.Tensor, ...]:
+    if tensors[0].shape[0] >= count:
+        return tensors
+    repeat_count = math.ceil(count / tensors[0].shape[0])
+    return tuple(tensor.repeat((repeat_count,) + (1,) * (tensor.ndim - 1)) for tensor in tensors)
+
+
+def _take_first_n(
+    count: int,
+    *tensors: torch.Tensor,
+) -> tuple[torch.Tensor, ...]:
+    return tuple(tensor[:count] for tensor in tensors)
+
+
+def _build_anchor_outward_directions(
+    *,
+    anchor_normals: torch.Tensor,
+    object_center: torch.Tensor,
+    anchor_points: torch.Tensor,
+) -> torch.Tensor:
+    radial_dirs = torch.nn.functional.normalize(
+        anchor_points - object_center.unsqueeze(0),
+        dim=1,
+        eps=1e-8,
+    )
+    normal_dirs = torch.nn.functional.normalize(anchor_normals, dim=1, eps=1e-8)
+    normal_alignment = (normal_dirs * radial_dirs).sum(dim=1, keepdim=True)
+    normal_dirs = torch.where(normal_alignment >= 0.0, normal_dirs, -normal_dirs)
+    return torch.nn.functional.normalize(
+        0.75 * normal_dirs + 0.25 * radial_dirs,
+        dim=1,
+        eps=1e-8,
+    )
+
+
+def _build_roll_angle_tensor(
+    tangential_rotation_deg: tuple[float, ...],
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    roll_angles: list[float] = []
+    for angle_deg in tangential_rotation_deg:
+        roll_angles.append(float(angle_deg))
+        if abs(angle_deg) > 1e-6:
+            roll_angles.append(float(-angle_deg))
+    return torch.tensor(roll_angles, device=device, dtype=dtype)
+
+
+def _build_object_facing_rotations(
+    *,
+    local_grasp_direction: torch.Tensor,
+    target_grasp_directions: torch.Tensor,
+    roll_angles_deg: torch.Tensor,
+) -> torch.Tensor:
+    align_rotations = _batch_align_vectors(
+        source=local_grasp_direction.unsqueeze(0).expand(
+            target_grasp_directions.shape[0],
+            -1,
+        ),
+        target=target_grasp_directions,
+    )
+    roll_rotations = _axis_angle_rotation(
+        axes=target_grasp_directions,
+        angles=roll_angles_deg * math.pi / 180.0,
+    )
+    return torch.matmul(roll_rotations, align_rotations)
+
+
+def _validate_object_facing_rotations(
+    *,
+    rot6d: torch.Tensor,
+    trans: torch.Tensor,
+    anchor_points: torch.Tensor,
+    local_grasp_direction: torch.Tensor,
+) -> None:
+    rotations = pk.rotation_6d_to_matrix(rot6d)
+    world_grasp_direction = torch.matmul(
+        rotations,
+        local_grasp_direction.view(1, 3, 1).expand(rot6d.shape[0], -1, -1),
+    ).squeeze(-1)
+    target_direction = torch.nn.functional.normalize(
+        anchor_points - trans,
+        dim=1,
+        eps=1e-8,
+    )
+    alignment = (world_grasp_direction * target_direction).sum(dim=1)
+    if torch.any(alignment < 0.95):
+        raise RuntimeError(
+            "Initial pose sampler produced a hand orientation that does not face the object; "
+            f"minimum alignment is {alignment.min().item():.6f}"
+        )
+
+
+def _refine_translations_to_clear_object(
+    *,
+    hand_model: HandKinematics,
+    sdf_volume: SDFVolume,
+    trans: torch.Tensor,
+    rot6d: torch.Tensor,
+    joints: torch.Tensor,
+    directions: torch.Tensor,
+    min_object_clearance: float,
+    max_steps: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    trans = trans.clone()
+    accumulated_adjustment = torch.zeros(
+        (trans.shape[0],),
+        device=trans.device,
+        dtype=trans.dtype,
+    )
+    min_clearance = torch.tensor(
+        min_object_clearance,
+        device=trans.device,
+        dtype=trans.dtype,
+    )
+
+    with torch.no_grad():
+        for _ in range(max_steps):
+            hand_output = hand_model.forward(trans, rot6d, joints)
+            sampled_sdf = query_sdf(sdf_volume, hand_output.collision_points)
+            max_signed_distance = sampled_sdf.max(dim=1).values
+            violation = max_signed_distance + min_clearance
+            invalid = violation > 0.0
+            if not invalid.any():
+                break
+            push_distance = torch.clamp(
+                2.0 * violation[invalid] + 1e-4,
+                min=5e-3,
+            )
+            trans[invalid] = trans[invalid] + directions[invalid] * push_distance.unsqueeze(1)
+            accumulated_adjustment[invalid] += push_distance
+
+        hand_output = hand_model.forward(trans, rot6d, joints)
+        sampled_sdf = query_sdf(sdf_volume, hand_output.collision_points)
+        max_signed_distance = sampled_sdf.max(dim=1).values
+        if torch.any(max_signed_distance > -min_clearance):
+            worst_violation = torch.max(max_signed_distance + min_clearance).item()
+            raise RuntimeError(
+                "Failed to sample collision-free initial poses with the requested object "
+                f"clearance; worst residual violation is {worst_violation:.6f} m"
+            )
+        object_clearance = -max_signed_distance
+
+    return trans, object_clearance, accumulated_adjustment
 
 
 def _build_joint_seed_bank(
@@ -234,49 +491,6 @@ def _select_surface_anchors(
     )
 
 
-def _build_candidate_directions(
-    *,
-    anchor_normals: torch.Tensor,
-    object_center: torch.Tensor,
-    anchor_points: torch.Tensor,
-    tangential_rotation_deg: tuple[float, ...],
-    device: torch.device,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    approach_dirs = torch.nn.functional.normalize(anchor_normals, dim=1, eps=1e-8)
-    center_dirs = torch.nn.functional.normalize(
-        object_center.unsqueeze(0) - anchor_points,
-        dim=1,
-        eps=1e-8,
-    )
-    tangent_1 = center_dirs - (center_dirs * approach_dirs).sum(dim=1, keepdim=True) * approach_dirs
-    tangent_1_norm = torch.linalg.norm(tangent_1, dim=1, keepdim=True)
-    fallback_tangent = _orthogonal_unit_vector(approach_dirs)
-    tangent_1 = torch.where(
-        tangent_1_norm > 1e-6,
-        tangent_1 / torch.clamp(tangent_1_norm, min=1e-8),
-        fallback_tangent,
-    )
-    tangent_2 = torch.nn.functional.normalize(
-        torch.cross(approach_dirs, tangent_1, dim=1),
-        dim=1,
-        eps=1e-8,
-    )
-
-    candidate_dirs: list[torch.Tensor] = []
-    for angle_deg in tangential_rotation_deg:
-        angle_rad = angle_deg * np.pi / 180.0
-        angle_cos = torch.cos(torch.tensor(angle_rad, device=device, dtype=dtype))
-        angle_sin = torch.sin(torch.tensor(angle_rad, device=device, dtype=dtype))
-        rotated = angle_cos * approach_dirs + angle_sin * tangent_1
-        candidate_dirs.append(torch.nn.functional.normalize(rotated, dim=1, eps=1e-8))
-        if abs(angle_deg) > 1e-6:
-            mirrored = angle_cos * approach_dirs - angle_sin * tangent_1
-            candidate_dirs.append(torch.nn.functional.normalize(mirrored, dim=1, eps=1e-8))
-
-    return torch.cat(candidate_dirs, dim=0)
-
-
 def _batch_align_vectors(
     *,
     source: torch.Tensor,
@@ -307,6 +521,24 @@ def _batch_align_vectors(
     if torch.max(torch.linalg.norm(aligned - target, dim=1)) > 1e-3:
         raise RuntimeError("Vector alignment produced an invalid rotation batch")
     return rotation
+
+
+def _axis_angle_rotation(
+    *,
+    axes: torch.Tensor,
+    angles: torch.Tensor,
+) -> torch.Tensor:
+    axes = torch.nn.functional.normalize(axes, dim=1, eps=1e-8)
+    cos = torch.cos(angles).view(-1, 1, 1)
+    sin = torch.sin(angles).view(-1, 1, 1)
+    eye = torch.eye(3, dtype=axes.dtype, device=axes.device).unsqueeze(0).expand(
+        axes.shape[0],
+        -1,
+        -1,
+    )
+    outer = axes.unsqueeze(2) * axes.unsqueeze(1)
+    skew = _skew_symmetric(axes)
+    return cos * eye + (1.0 - cos) * outer + sin * skew
 
 
 def _skew_symmetric(vectors: torch.Tensor) -> torch.Tensor:

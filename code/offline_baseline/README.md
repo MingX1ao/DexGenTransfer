@@ -33,67 +33,52 @@ Use this Python interpreter:
 
 ## Directory Structure
 
-### Utility Modules
+### Core Modules
 
-- [utils/contact_math.py](./utils/contact_math.py)
-  Computes aligned distance from object points to hand points and converts the
-  result into an object-side contact heatmap with `exp(-D / tau)`.
+- [utils/contactmap_dataset.py](./utils/contactmap_dataset.py)
+  Loads GRAB samples from `data/contactmap/GRAB/data_extract` into the canonical
+  sample interface used by the rest of the baseline.
 
-- [utils/kinematics_module.py](./utils/kinematics_module.py)
+- [utils/init_sampling.py](./utils/init_sampling.py)
+  Samples geometry-only multi-start hand poses, enforces initial object
+  clearance, and tiles candidates across named joint seeds.
+
+- [utils/optimization.py](./utils/optimization.py)
+  Runs the single-sample multi-start optimization loop and selects the best
+  final candidate.
+
+### Supporting Modules
+
+- [utils/contact.py](./utils/contact.py)
+  Computes aligned distance, predicted object-side contact heatmaps, contact
+  loss weights, contact-quality metrics, and final candidate selection metrics.
+
+- [utils/kinematics.py](./utils/kinematics.py)
   Loads a hand URDF, parses visual meshes into per-link point clouds, reads
   joint limits, and runs differentiable forward kinematics to produce batched
   hand points.
 
-- [utils/loss_module.py](./utils/loss_module.py)
+- [utils/losses.py](./utils/losses.py)
   Defines contact loss, penetration loss, joint-limit loss, joint-prior loss,
   pose-prior loss, and the combined weighted total loss.
-
-- [utils/contact_objective.py](./utils/contact_objective.py)
-  Builds contact-loss weights that emphasize touched vertices, high-contact
-  vertices, and target top-k vertices.
-
-- [utils/contact_metrics.py](./utils/contact_metrics.py)
-  Computes per-candidate contact-quality metrics such as touched-MSE, top-k
-  overlap, high-contact recall, and heatmap correlation.
 
 - [utils/object_sdf.py](./utils/object_sdf.py)
   Builds a regular-grid signed-distance volume from an object mesh and provides
   differentiable SDF queries with `torch.nn.functional.grid_sample`.
 
-- [utils/optimizer_loop.py](./utils/optimizer_loop.py)
-  Connects the current modules into a single-sample multi-start optimization
-  loop for GRAB and selects the best final candidate. This is the current
-  end-to-end baseline entry for optimization logic.
-
-- [utils/optimizer_metrics.py](./utils/optimizer_metrics.py)
-  Combines contact metrics, penetration, self-collision, and joint-limit terms
-  into per-candidate evaluation summaries and selection scores.
-
-- [utils/init_sampling.py](./utils/init_sampling.py)
-  Samples geometry-only multi-start hand poses and tiles them across multiple
-  hand joint seeds.
-
 - [utils/hand_model_specs.py](./utils/hand_model_specs.py)
   Stores a registry of hand-model specifications, including contact-surface
   metadata, explicit per-link contact-point keep fractions, and named
-  joint-seed presets. Shadow Hand is the first registered implementation.
+  joint-seed presets. Keep this separate from kinematics so additional hands can
+  be registered without editing URDF/FK code.
 
-- [utils/optimization_export.py](./utils/optimization_export.py)
-  Exports optimization artifacts and metadata.
-
-- [utils/init_sampling_export.py](./utils/init_sampling_export.py)
-  Exports initialization candidates, preview scenes, and metadata.
-
-- [utils/export_utils.py](./utils/export_utils.py)
-  Shared point-cloud and heatmap-color helpers used by headless exporters.
+- [utils/export.py](./utils/export.py)
+  Exports initialization candidates, optimization artifacts, preview scenes, and
+  metadata.
 
 - [utils/cli_utils.py](./utils/cli_utils.py)
   Shared CLI helpers for run-directory creation, device resolution, and config
   parsing.
-
-- [utils/contactmap_dataset.py](./utils/contactmap_dataset.py)
-  Loads GRAB samples from `data/contactmap/GRAB/data_extract` and returns the
-  canonical sample interface used by the rest of the baseline.
 
 - [utils/validation.py](./utils/validation.py)
   Shared input-validation helpers for torch tensors, numpy arrays, devices,
@@ -104,6 +89,9 @@ Use this Python interpreter:
 - [run_single_grab_optimization.py](./run_single_grab_optimization.py)
   Runs single-sample GRAB optimization and exports `raw_data.npz`,
   `scene_points.ply`, and `metadata.json`.
+- [benchmark_grab_optimization.py](./benchmark_grab_optimization.py)
+  Runs the same optimizer over a configurable set of GRAB samples and writes
+  one `metrics.jsonl` row per sample plus aggregate `summary.json`.
 - [sample_initial_grab_poses.py](./sample_initial_grab_poses.py)
   Samples geometry-only initial hand poses for one GRAB object and exports
   candidate tensors plus a preview scene.
@@ -178,13 +166,14 @@ What is implemented:
 - Mesh-based object SDF construction and query
 - Loss computation
 - Geometry-only multi-start initialization with multiple joint-shape seeds
-- Best-candidate selection using contact-quality metrics in addition to total loss
+- Best-candidate selection using contact-quality metrics, collision terms,
+  joint-limit violation, and total loss
+- Headless benchmark runner over configurable GRAB sample indices
 - Headless export of optimization artifacts
 - Device selection with `--device auto|cpu|cuda`
 
 What is not implemented yet:
 
-- Benchmark runner over many GRAB samples
 - DexGraspNet adapter
 - Training/evaluation configuration system
 
@@ -228,6 +217,24 @@ python code/offline_baseline/run_single_grab_optimization.py \
   --topk-weight 4.0
 ```
 
+Run a headless benchmark over explicit GRAB sample indices:
+
+```bash
+python code/offline_baseline/benchmark_grab_optimization.py \
+  --grab-root data/contactmap/GRAB/data_extract \
+  --sample-indices 0,10,60 \
+  --benchmark-name smoke
+```
+
+Run a consecutive benchmark slice:
+
+```bash
+python code/offline_baseline/benchmark_grab_optimization.py \
+  --grab-root data/contactmap/GRAB/data_extract \
+  --start-index 0 \
+  --max-samples 8
+```
+
 Sample geometry-only initial poses:
 
 ```bash
@@ -238,8 +245,9 @@ python code/offline_baseline/sample_initial_grab_poses.py \
 
 This sampler does not use `target_heatmap`. It samples only global translation
 and rotation, and tiles candidates across explicit joint seeds. By default it
-applies a 180-degree flip of the local hand `z` axis before aligning the hand
-toward the object.
+places the hand outside selected object-surface anchors, aligns the hand's
+local grasp direction toward the anchor, and uses a small fixed set of wrist
+roll angles around that object-facing axis.
 
 ## Export Notes
 
@@ -261,6 +269,15 @@ The runnable optimization script exports:
   multi-start seed labels, per-candidate metrics, history, and the resolved
   execution device.
 
+The benchmark script creates a timestamped benchmark directory under
+`--output-root` with:
+
+- `metrics.jsonl`: one row per sample with final losses, final candidate
+  metrics, selected seed label, object/sample IDs, paths, and run config.
+- `summary.json`: mean, median, min, and max aggregates for contact fit,
+  penetration, self-collision, joint-limit, and selection metrics.
+- `run_config.json`: dataset, optimization, and output settings for the run.
+
 The initialization-sampling script exports a separate `scene_points.ply` where:
 
 - Object points are colored uniformly in gray.
@@ -277,5 +294,5 @@ Per-hand contact-surface policy now lives in
   cavity-facing subset after palm-side filtering and normal-based ranking.
 - The keep-fraction map must enumerate every link in `contact_link_names`
   exactly. Missing or extra entries are treated as hard errors.
-- `utils/kinematics_module.py` consumes these values directly and does not keep
+- `utils/kinematics.py` consumes these values directly and does not keep
   fallback defaults.

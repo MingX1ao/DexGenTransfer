@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-from utils.loss_module import LossWeights
+from utils.losses import LossWeights
 
 
 def make_timestamped_run_dir(output_root: Path, sample_id: str) -> Path:
@@ -23,14 +23,7 @@ def resolve_device(device_arg: str) -> str:
 
 def parse_loss_weights(loss_weights_arg: str | None) -> LossWeights:
     if loss_weights_arg is None:
-        return LossWeights(
-            contact=1.0,
-            penetration=1.0,
-            self_collision=1.0,
-            joint_limit=0.1,
-            joint_prior=0.01,
-            pose_prior=0.01,
-        )
+        return LossWeights()
 
     try:
         raw_values = json.loads(loss_weights_arg)
@@ -50,13 +43,17 @@ def parse_loss_weights(loss_weights_arg: str | None) -> LossWeights:
 
     values: list[float] = []
     for index, value in enumerate(raw_values):
-        if not isinstance(value, (int, float)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise TypeError(
                 f"--loss-weights[{index}] must be numeric, got {type(value).__name__}"
             )
         value = float(value)
         if not math.isfinite(value):
             raise ValueError(f"--loss-weights[{index}] must be finite, got {value}")
+        if value < 0.0:
+            raise ValueError(
+                f"--loss-weights[{index}] must be non-negative, got {value}"
+            )
         values.append(value)
 
     return LossWeights(

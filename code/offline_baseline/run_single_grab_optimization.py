@@ -4,29 +4,44 @@ import argparse
 import json
 from pathlib import Path
 
-from utils.cli_utils import make_timestamped_run_dir, parse_csv_tuple, parse_loss_weights, resolve_device
-from utils.optimization_export import (
+from utils.cli_utils import (
+    make_timestamped_run_dir,
+    parse_csv_tuple,
+    parse_loss_weights,
+    resolve_device,
+)
+from utils.contactmap_dataset import load_grab_sample
+from utils.export import (
     write_optimization_metadata,
     write_optimization_raw_data,
     write_optimization_scene_point_cloud,
 )
-from utils.optimizer_loop import (
+from utils.optimization import (
     ContactObjectiveConfig,
+    OptimizationResult,
     OptimizerConfig,
-    load_grab_sample,
     optimize_grab_sample,
 )
 
 
-def parse_args() -> argparse.Namespace:
+def build_arg_parser(
+    *,
+    description: str = "Run single-sample GRAB optimization and export headless inspection artifacts.",
+) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run single-sample GRAB optimization and export headless inspection artifacts."
+        description=description
     )
     parser.add_argument(
         "--grab-root",
         type=Path,
         default=Path("data/contactmap/GRAB/data_extract"),
         help="Path to GRAB contact-map exports.",
+    )
+    parser.add_argument(
+        "--grab-mesh-root",
+        type=Path,
+        default=None,
+        help="Path to the GRAB root that contains meshes referenced by mesh_source. Defaults to grab-root.parent.",
     )
     parser.add_argument(
         "--sample-index",
@@ -101,9 +116,28 @@ def parse_args() -> argparse.Namespace:
         help="Uniform radial jitter used by the geometry-only initializer.",
     )
     parser.add_argument(
-        "--disable-init-orientation-flip",
+        "--apply-init-orientation-flip",
         action="store_true",
-        help="Disable the default 180-degree local-hand flip used by the geometry-only initializer.",
+        help="Optionally reverse the local grasp direction before object-facing initialization alignment.",
+    )
+    parser.add_argument(
+        "--disable-init-orientation-flip",
+        dest="apply_init_orientation_flip",
+        action="store_false",
+        help=argparse.SUPPRESS,
+    )
+    parser.set_defaults(apply_init_orientation_flip=False)
+    parser.add_argument(
+        "--init-min-object-clearance",
+        type=float,
+        default=2e-3,
+        help="Required minimum signed-distance clearance between all initial hand points and the object.",
+    )
+    parser.add_argument(
+        "--init-max-object-clearance-refinement-steps",
+        type=int,
+        default=64,
+        help="Maximum number of outward refinement steps used to enforce initial object clearance.",
     )
     parser.add_argument(
         "--init-random-seed",
@@ -198,17 +232,17 @@ def parse_args() -> argparse.Namespace:
         default="auto",
         help="Execution device. 'auto' prefers CUDA when available.",
     )
-    return parser.parse_args()
+    return parser
 
 
-def main() -> None:
-    args = parse_args()
+def parse_args() -> argparse.Namespace:
+    return build_arg_parser().parse_args()
 
-    sample = load_grab_sample(args.grab_root, args.sample_index)
-    device = resolve_device(args.device)
-    loss_weights = parse_loss_weights(args.loss_weights)
-    config = OptimizerConfig(
+
+def build_config(args: argparse.Namespace, *, device: str) -> OptimizerConfig:
+    return OptimizerConfig(
         urdf_path=args.urdf_path,
+        grab_mesh_root=args.grab_mesh_root or args.grab_root.parent,
         device=device,
         steps=args.steps,
         learning_rate=args.learning_rate,
@@ -223,11 +257,15 @@ def main() -> None:
         init_num_surface_anchors=args.init_num_surface_anchors,
         init_min_anchor_separation=args.init_min_anchor_separation,
         init_radial_jitter=args.init_radial_jitter,
-        init_apply_orientation_flip=not args.disable_init_orientation_flip,
+        init_apply_orientation_flip=args.apply_init_orientation_flip,
+        init_min_object_clearance=args.init_min_object_clearance,
+        init_max_object_clearance_refinement_steps=(
+            args.init_max_object_clearance_refinement_steps
+        ),
         init_random_seed=args.init_random_seed,
         self_collision_margin=args.self_collision_margin,
         self_collision_max_points=args.self_collision_max_points,
-        loss_weights=loss_weights,
+        loss_weights=parse_loss_weights(args.loss_weights),
         contact_objective=ContactObjectiveConfig(
             touched_weight=args.touched_weight,
             high_contact_threshold=args.high_contact_threshold,
@@ -240,11 +278,44 @@ def main() -> None:
         contact_chunk_size=args.contact_chunk_size,
         sdf_resolution=args.sdf_resolution,
     )
+
+
+def main() -> None:
+    print(json.dumps(run(parse_args()), indent=2))
+
+
+def run(args: argparse.Namespace) -> dict[str, object]:
+    sample = load_grab_sample(args.grab_root, args.sample_index)
+    device = resolve_device(args.device)
+    config = build_config(args, device=device)
     result = optimize_grab_sample(sample, config)
 
     run_dir = make_timestamped_run_dir(args.output_root, sample.sample_id)
-    run_dir.mkdir(parents=True, exist_ok=False)
+    export_single_result(
+        run_dir,
+        sample=sample,
+        args=args,
+        config=config,
+        result=result,
+    )
+    return summarize_result(
+        run_dir,
+        sample=sample,
+        args=args,
+        device=device,
+        result=result,
+    )
 
+
+def export_single_result(
+    run_dir: Path,
+    *,
+    sample,
+    args: argparse.Namespace,
+    config: OptimizerConfig,
+    result,
+) -> None:
+    run_dir.mkdir(parents=True, exist_ok=False)
     write_optimization_raw_data(run_dir / "raw_data.npz", sample, result)
     write_optimization_scene_point_cloud(run_dir / "scene_points.ply", sample, result)
     write_optimization_metadata(
@@ -255,32 +326,55 @@ def main() -> None:
         result=result,
     )
 
+
+def summarize_result(
+    run_dir: Path,
+    *,
+    sample,
+    args: argparse.Namespace,
+    device: str,
+    result: OptimizationResult,
+) -> dict[str, object]:
     final_metrics = {
         key: values[result.best_candidate_index]
         for key, values in result.final_metrics_per_candidate.items()
     }
-
-    payload = {
+    final_losses = {
+        key: values[result.best_candidate_index]
+        for key, values in result.final_loss_per_candidate.items()
+    }
+    return {
         "run_dir": str(run_dir),
         "sample_id": sample.sample_id,
         "object_id": sample.object_id,
+        "sequence_path": sample.metadata["sequence_path"],
         "steps": args.steps,
         "num_candidates": args.num_candidates,
         "best_candidate_index": result.best_candidate_index,
         "best_joint_seed_label": result.best_joint_seed_label,
         "device": device,
+        "loss_total": float(final_losses["total"]),
+        "loss_contact": float(final_losses["contact"]),
+        "loss_penetration": float(final_losses["penetration"]),
+        "loss_self_collision": float(final_losses["self_collision"]),
+        "loss_joint_limit": float(final_losses["joint_limit"]),
+        "loss_joint_prior": float(final_losses["joint_prior"]),
+        "loss_pose_prior": float(final_losses["pose_prior"]),
         "final_total": float(final_metrics["total_loss"]),
         "final_contact_mse": float(final_metrics["contact_mse"]),
         "final_contact_mse_touched": float(final_metrics["contact_mse_touched"]),
         "final_topk_overlap": float(final_metrics["topk_overlap"]),
         "final_high_contact_recall": float(final_metrics["high_contact_recall"]),
+        "final_heatmap_correlation": float(final_metrics["heatmap_correlation"]),
         "final_penetration_mean": float(final_metrics["penetration_mean"]),
+        "final_penetration_ratio": float(final_metrics["penetration_ratio"]),
         "final_self_collision": float(final_metrics["self_collision_loss"]),
+        "final_joint_limit_violation": float(final_metrics["joint_limit_violation"]),
+        "final_selection_score": float(final_metrics["selection_score"]),
         "raw_data_path": str(run_dir / "raw_data.npz"),
         "scene_points_path": str(run_dir / "scene_points.ply"),
         "metadata_path": str(run_dir / "metadata.json"),
     }
-    print(json.dumps(payload, indent=2))
 
 
 if __name__ == "__main__":

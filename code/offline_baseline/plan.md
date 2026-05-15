@@ -22,7 +22,8 @@ Canonical optimization flow:
 3. Run differentiable hand forward kinematics.
 4. Predict object-side contact heatmap from hand contact points.
 5. Optimize contact, penetration, self-collision, joint-limit, joint-prior, and pose-prior losses.
-6. Select the best candidate using contact-quality metrics and collision terms.
+6. Select the best candidate using contact-quality metrics, collision terms,
+   joint-limit violation, and total loss.
 7. Export parameters, metrics, history, and a combined scene point cloud.
 
 ## Current Status
@@ -42,37 +43,58 @@ Implemented:
 - Multiple joint-shape seeds: `relaxed-open`, `half-closed`, `pinch-like`.
 - Contact objective weighting for touched, high-contact, and target top-k vertices.
 - Candidate metrics: `contact_mse`, `contact_mse_touched`, `topk_overlap`, `high_contact_recall`, `heatmap_correlation`, `penetration_mean`, `penetration_ratio`, `self_collision_loss`, `joint_limit_violation`, `total_loss`, and `selection_score`.
-- Candidate selection by contact-quality score plus collision terms.
+- Candidate selection by contact-quality score plus collision terms,
+  joint-limit violation, and total loss.
 - CLI overrides for loss weights, contact weighting, candidate count, device, SDF resolution, and initialization settings.
 - Headless exports: `raw_data.npz`, `scene_points.ply`, `metadata.json`.
-- Modularized helper files for contact objective, metrics, export, CLI, and hand-model specs.
+- Headless benchmark runner with `metrics.jsonl`, `run_config.json`, and
+  aggregate `summary.json` output.
+- Consolidated helper modules for contact prediction/evaluation, export, CLI, and hand-model specs.
 - Hand-specific contact-point keep fractions are centralized in `utils/hand_model_specs.py` with no fallback defaults in kinematics.
 - Contact-point selection now rejects points on the non-cavity side of each link before normal-based ranking, to avoid hand-back contact points leaking into distal contact surfaces.
 
 Partially implemented:
 
 - Multi-start search is implemented, but hand pose quality still depends strongly on initialization radius, orientation diversity, contact temperature, and the target heatmap distribution.
-- Evaluation metrics exist for single-sample runs, but there is no benchmark runner over multiple samples.
+- Evaluation metrics and a small benchmark runner exist, but benchmark coverage
+  and result interpretation still need ablation runs.
 - The hand-model spec registry is generic, but only Shadow Hand is registered.
 - SDF is built per run and is not cached.
 
 Not implemented:
 
-- Benchmark runner over many GRAB samples.
 - DexGraspNet adapter.
 - Cached SDF volumes.
 - Config file system for repeatable experiments.
 - Optimization-curve plots and richer result directory layout.
 - Additional hand-model specs beyond Shadow Hand.
 
+## Known Bugs / Review Findings
+
+- Fixed P0: Best-candidate selection now includes `total_loss` and
+  `joint_limit_violation` in `selection_score`.
+- Fixed P0: `--loss-weights` now rejects negative and boolean values.
+- P1: Pose prior defaults to world-origin translation and identity rotation
+  because optimization does not pass the sampled initial `trans` / `rot6d` as
+  priors. This can bias valid object-facing initial poses away from their
+  geometry-based initialization.
+- P1: Default initialization roll angles are duplicated. The default
+  `(-20, 0, 20)` expands to `[-20, 20, 0, 20, -20]`, reducing orientation
+  diversity and making candidate ordering less interpretable.
+- P1: Self-collision point subsampling can bias toward early URDF links. When
+  the point count is only slightly larger than `self_collision_max_points`, the
+  current integer-stride sampling keeps the first points instead of spreading
+  uniformly across the hand.
+
 ## Active TODO
 
 ### P0: Make Single-Sample Results Easier To Trust
 
-- Add a small benchmark runner for a configurable list of GRAB samples.
-- Write one `metrics.jsonl` row per sample with final losses, candidate metrics, selected seed label, object ID, sample ID, and run config.
-- Add aggregate summary output for mean / median contact fit, penetration, and self-collision metrics.
-- Keep the runner headless; do not add interactive visualization yet.
+- Done: Fixed the known P0 review findings before trusting aggregate benchmark metrics.
+- Done: Added a small benchmark runner for a configurable list of GRAB samples.
+- Done: Write one `metrics.jsonl` row per sample with final losses, candidate metrics, selected seed label, object ID, sample ID, and run config.
+- Done: Add aggregate summary output for mean / median contact fit, penetration, and self-collision metrics.
+- Done: Keep the runner headless; do not add interactive visualization yet.
 
 ### P1: Stabilize Multi-Start Search
 
