@@ -9,8 +9,36 @@ class HandModelSpec:
     palm_link_name: str
     cavity_point_in_palm: tuple[float, float, float]
     contact_link_names: tuple[str, ...]
-    contact_point_fractions: dict[str, float]
+    contact_point_keep_fractions: dict[str, float]
     joint_seeds: dict[str, dict[str, float]]
+
+    def __post_init__(self) -> None:
+        self._validate_fraction_map(
+            field_name="contact_point_keep_fractions",
+            fractions=self.contact_point_keep_fractions,
+        )
+
+    def _validate_fraction_map(
+        self,
+        *,
+        field_name: str,
+        fractions: dict[str, float],
+    ) -> None:
+        expected_links = set(self.contact_link_names)
+        actual_links = set(fractions.keys())
+        missing_links = sorted(expected_links.difference(actual_links))
+        extra_links = sorted(actual_links.difference(expected_links))
+        if missing_links or extra_links:
+            raise ValueError(
+                f"{self.urdf_name} {field_name} must match contact_link_names exactly. "
+                f"Missing: {missing_links}, extra: {extra_links}"
+            )
+        for link_name, fraction in fractions.items():
+            if fraction <= 0.0 or fraction > 1.0:
+                raise ValueError(
+                    f"{self.urdf_name} {field_name}[{link_name}] must be in (0, 1], "
+                    f"got {fraction}"
+                )
 
 
 SHADOW_HAND_SPEC = HandModelSpec(
@@ -18,17 +46,25 @@ SHADOW_HAND_SPEC = HandModelSpec(
     palm_link_name="palm",
     cavity_point_in_palm=(0.01, -0.03, 0.10),
     contact_link_names=(
-        "ffmiddle",
+        # "ffmiddle",
         "ffdistal",
-        "mfmiddle",
+        # "mfmiddle",
         "mfdistal",
-        "rfmiddle",
+        # "rfmiddle",
         "rfdistal",
-        "lfmiddle",
+        # "lfmiddle",
         "lfdistal",
         "thdistal",
     ),
-    contact_point_fractions={
+    contact_point_keep_fractions={
+        # "ffmiddle": 0.35,
+        "ffdistal": 0.35,
+        # "mfmiddle": 0.35,
+        "mfdistal": 0.35,
+        # "rfmiddle": 0.35,
+        "rfdistal": 0.35,
+        # "lfmiddle": 0.35,
+        "lfdistal": 0.35,
         "thdistal": 0.35,
     },
     joint_seeds={

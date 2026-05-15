@@ -31,7 +31,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--sample-index",
         type=int,
-        default=0,
+        default=60,
         help="Dataset sample index to optimize.",
     )
     parser.add_argument(
@@ -53,9 +53,21 @@ def parse_args() -> argparse.Namespace:
         help="Optimizer learning rate.",
     )
     parser.add_argument(
+        "--gamma",
+        type=float,
+        default=1.0,
+        help="Aligned-distance normal-alignment strength used in contact heatmap prediction.",
+    )
+    parser.add_argument(
+        "--tau",
+        type=float,
+        default=3e-2,
+        help="Heatmap temperature used to convert aligned distance into contact probability.",
+    )
+    parser.add_argument(
         "--num-candidates",
         type=int,
-        default=12,
+        default=20,
         help="Number of geometry-only initial candidates for multi-start optimization.",
     )
     parser.add_argument(
@@ -69,6 +81,18 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=0.02,
         help="Extra radial clearance used by the geometry-only initializer.",
+    )
+    parser.add_argument(
+        "--init-num-surface-anchors",
+        type=int,
+        default=6,
+        help="Number of object-surface anchor points used to generate initialization candidates.",
+    )
+    parser.add_argument(
+        "--init-min-anchor-separation",
+        type=float,
+        default=0.03,
+        help="Minimum Euclidean separation between retained initialization anchors.",
     )
     parser.add_argument(
         "--init-radial-jitter",
@@ -188,12 +212,16 @@ def main() -> None:
         device=device,
         steps=args.steps,
         learning_rate=args.learning_rate,
+        gamma=args.gamma,
+        tau=args.tau,
         num_candidates=args.num_candidates,
         init_joint_seed_labels=parse_csv_tuple(
             args.init_joint_seeds,
             default=("relaxed-open", "half-closed", "pinch-like"),
         ),
         init_clearance=args.init_clearance,
+        init_num_surface_anchors=args.init_num_surface_anchors,
+        init_min_anchor_separation=args.init_min_anchor_separation,
         init_radial_jitter=args.init_radial_jitter,
         init_apply_orientation_flip=not args.disable_init_orientation_flip,
         init_random_seed=args.init_random_seed,

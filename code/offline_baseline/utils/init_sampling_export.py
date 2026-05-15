@@ -76,6 +76,9 @@ def write_init_metadata(
         "urdf_path": str(args.urdf_path),
         "num_candidates": config.num_candidates,
         "joint_seed_labels": list(config.joint_seed_labels),
+        "num_surface_anchors": config.num_surface_anchors,
+        "min_anchor_separation": config.min_anchor_separation,
+        "tangential_rotation_deg": list(config.tangential_rotation_deg),
         "clearance": config.clearance,
         "radial_jitter": config.radial_jitter,
         "apply_orientation_flip": config.apply_orientation_flip,
@@ -84,6 +87,8 @@ def write_init_metadata(
         "object_radius": result.object_radius,
         "palm_length": result.palm_length,
         "sampling_radius": result.sampling_radius,
+        "candidate_anchor_scores": result.candidate_anchor_scores.cpu().tolist(),
+        "candidate_anchor_indices": result.candidate_anchor_indices.cpu().tolist(),
         "visualization_notes": {
             "object_points": "Gray points show object geometry only. No target heatmap is used in this sampler.",
             "hand_collision_points": "Blue points show collision-only hand surface points from sampled initial poses.",

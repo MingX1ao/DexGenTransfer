@@ -75,11 +75,11 @@ Use this Python interpreter:
 
 - [utils/hand_model_specs.py](./utils/hand_model_specs.py)
   Stores a registry of hand-model specifications, including contact-surface
-  metadata and named joint-seed presets. Shadow Hand is the first registered
-  implementation.
+  metadata, explicit per-link contact-point keep fractions, and named
+  joint-seed presets. Shadow Hand is the first registered implementation.
 
 - [utils/optimization_export.py](./utils/optimization_export.py)
-  Exports optimization artifacts, heatmap point clouds, and metadata.
+  Exports optimization artifacts and metadata.
 
 - [utils/init_sampling_export.py](./utils/init_sampling_export.py)
   Exports initialization candidates, preview scenes, and metadata.
@@ -180,7 +180,6 @@ What is implemented:
 - Geometry-only multi-start initialization with multiple joint-shape seeds
 - Best-candidate selection using contact-quality metrics in addition to total loss
 - Headless export of optimization artifacts
-- Predicted/target/error heatmap point-cloud export
 - Device selection with `--device auto|cpu|cuda`
 
 What is not implemented yet:
@@ -268,3 +267,15 @@ The initialization-sampling script exports a separate `scene_points.ply` where:
 - Green hand points are contact-capable hand surface points.
 - Blue hand points are collision-only hand surface points.
 - No target heatmap is used or visualized in this export.
+
+## Hand Spec Notes
+
+Per-hand contact-surface policy now lives in
+[utils/hand_model_specs.py](./utils/hand_model_specs.py).
+
+- `contact_point_keep_fractions` controls how aggressively each link keeps the
+  cavity-facing subset after palm-side filtering and normal-based ranking.
+- The keep-fraction map must enumerate every link in `contact_link_names`
+  exactly. Missing or extra entries are treated as hard errors.
+- `utils/kinematics_module.py` consumes these values directly and does not keep
+  fallback defaults.

@@ -28,7 +28,6 @@ class HandKinematicsOutput:
     collision_point_link_ids: torch.Tensor
     self_collision_exempt_mask: torch.Tensor
     link_point_counts: torch.Tensor
-    contact_link_point_counts: torch.Tensor
 
     @property
     def hand_points(self) -> torch.Tensor:
@@ -40,7 +39,7 @@ class ContactSurfaceSpec:
     palm_link_name: str
     cavity_point_in_palm: tuple[float, float, float]
     contact_link_names: tuple[str, ...]
-    contact_point_fractions: dict[str, float]
+    contact_point_keep_fractions: dict[str, float]
 
 
 @dataclass(frozen=True)
@@ -74,7 +73,6 @@ class HandKinematics:
         self.joint_limits = self._load_joint_limits()
         self.hand_model_spec = get_hand_model_spec(self.urdf_path.name)
         self.contact_surface_spec = self._build_contact_surface_spec()
-        self.contact_link_point_counts = self._build_contact_link_point_counts()
         self.self_collision_exempt_mask = self._build_self_collision_exempt_mask()
         self._device = torch.device("cpu")
         self._dtype = torch.float32
@@ -100,7 +98,6 @@ class HandKinematics:
             for name, normals in self.link_normals.items()
         }
         self.link_point_counts = self.link_point_counts.to(device=target_device)
-        self.contact_link_point_counts = self.contact_link_point_counts.to(device=target_device)
         self.collision_point_link_ids = self.collision_point_link_ids.to(device=target_device)
         self.self_collision_exempt_mask = self.self_collision_exempt_mask.to(
             device=target_device
@@ -150,7 +147,6 @@ class HandKinematics:
         )
 
         base_counts = self.link_point_counts.to(device=trans.device)
-        contact_counts = self.contact_link_point_counts.to(device=trans.device)
 
         collision_points = []
         contact_points = []
@@ -203,7 +199,6 @@ class HandKinematics:
             collision_point_link_ids=self.collision_point_link_ids.to(device=trans.device),
             self_collision_exempt_mask=self.self_collision_exempt_mask.to(device=trans.device),
             link_point_counts=base_counts,
-            contact_link_point_counts=contact_counts,
         )
 
     def get_joint_limits(
@@ -423,33 +418,18 @@ class HandKinematics:
 
     def _build_contact_surface_spec(self) -> ContactSurfaceSpec:
         spec = self.hand_model_spec
-        return ContactSurfaceSpec(
-            palm_link_name=spec.palm_link_name,
-            cavity_point_in_palm=spec.cavity_point_in_palm,
-            contact_link_names=spec.contact_link_names,
-            contact_point_fractions=spec.contact_point_fractions,
-        )
-
-    def _build_contact_link_point_counts(self) -> torch.Tensor:
-        missing = set(self.contact_surface_spec.contact_link_names).difference(self.link_points.keys())
+        missing = set(spec.contact_link_names).difference(self.link_points.keys())
         if missing:
             raise RuntimeError(
                 "Contact-surface specification references unknown links: "
                 f"{sorted(missing)} for {self.urdf_path}"
             )
-
-        counts: list[int] = []
-        for link_name in self.contact_surface_spec.contact_link_names:
-            num_points = self.link_points[link_name].shape[0]
-            fraction = self.contact_surface_spec.contact_point_fractions.get(link_name, 0.25)
-            validate_finite_scalar(f"{link_name}.contact_point_fraction", fraction, positive=True)
-            if fraction > 1.0:
-                raise ValueError(
-                    f"{link_name}.contact_point_fraction must be <= 1.0, got {fraction}"
-                )
-            count = max(1, int(round(fraction * num_points)))
-            counts.append(count)
-        return torch.tensor(counts, dtype=torch.int64)
+        return ContactSurfaceSpec(
+            palm_link_name=spec.palm_link_name,
+            cavity_point_in_palm=spec.cavity_point_in_palm,
+            contact_link_names=spec.contact_link_names,
+            contact_point_keep_fractions=spec.contact_point_keep_fractions,
+        )
 
     def _build_self_collision_exempt_mask(self) -> torch.Tensor:
         num_links = len(self.link_names)
@@ -544,10 +524,34 @@ class HandKinematics:
             eps=1e-8,
         )
         alignment = (link_world_normals * direction_to_cavity).sum(dim=-1)
+        link_center = link_world_points.mean(dim=1, keepdim=True)
+        cavity_side_direction = F.normalize(
+            cavity_center.unsqueeze(1) - link_center,
+            dim=-1,
+            eps=1e-8,
+        )
+        cavity_side_score = (
+            (link_world_points - link_center) * cavity_side_direction
+        ).sum(dim=-1)
+        valid_mask = (alignment > 0.0) & (cavity_side_score > 0.0)
 
-        fraction = self.contact_surface_spec.contact_point_fractions.get(link_name, 0.35)
-        num_keep = max(1, int(round(fraction * link_world_points.shape[1])))
-        topk_indices = torch.topk(alignment, k=num_keep, dim=1, largest=True, sorted=False).indices
+        fraction = self.contact_surface_spec.contact_point_keep_fractions[link_name]
+        requested_keep = max(1, int(round(fraction * link_world_points.shape[1])))
+        valid_counts = valid_mask.sum(dim=1)
+        max_keep = int(valid_counts.min().item())
+        if max_keep < 1:
+            raise RuntimeError(
+                f"No cavity-facing contact points remain for link {link_name} in {self.urdf_path}"
+            )
+        num_keep = min(requested_keep, max_keep)
+        masked_alignment = alignment.masked_fill(~valid_mask, float("-inf"))
+        topk_indices = torch.topk(
+            masked_alignment,
+            k=num_keep,
+            dim=1,
+            largest=True,
+            sorted=False,
+        ).indices
         gather_indices = topk_indices.unsqueeze(-1).expand(-1, -1, link_world_points.shape[-1])
         return torch.gather(link_world_points, dim=1, index=gather_indices)
 

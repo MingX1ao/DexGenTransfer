@@ -49,6 +49,18 @@ def parse_args() -> argparse.Namespace:
         help="Comma-separated joint-seed labels used to tile the sampled candidates.",
     )
     parser.add_argument(
+        "--num-surface-anchors",
+        type=int,
+        default=6,
+        help="Number of object-surface anchor points used to generate initial candidates.",
+    )
+    parser.add_argument(
+        "--min-anchor-separation",
+        type=float,
+        default=0.03,
+        help="Minimum Euclidean separation between retained surface anchors.",
+    )
+    parser.add_argument(
         "--clearance",
         type=float,
         default=0.02,
@@ -98,6 +110,8 @@ def main() -> None:
             args.joint_seeds,
             default=("relaxed-open", "half-closed", "pinch-like"),
         ),
+        num_surface_anchors=args.num_surface_anchors,
+        min_anchor_separation=args.min_anchor_separation,
         clearance=args.clearance,
         radial_jitter=args.radial_jitter,
         apply_orientation_flip=not args.disable_orientation_flip,

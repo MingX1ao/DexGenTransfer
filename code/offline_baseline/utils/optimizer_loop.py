@@ -53,6 +53,8 @@ class OptimizerConfig:
         "pinch-like",
     )
     init_clearance: float = 0.02
+    init_num_surface_anchors: int = 6
+    init_min_anchor_separation: float = 0.03
     init_radial_jitter: float = 0.01
     init_apply_orientation_flip: bool = True
     init_random_seed: int = 0
@@ -122,6 +124,8 @@ def optimize_grab_sample(
             num_candidates=config.num_candidates,
             joint_seed_labels=config.init_joint_seed_labels,
             clearance=config.init_clearance,
+            num_surface_anchors=config.init_num_surface_anchors,
+            min_anchor_separation=config.init_min_anchor_separation,
             radial_jitter=config.init_radial_jitter,
             apply_orientation_flip=config.init_apply_orientation_flip,
             random_seed=config.init_random_seed,
@@ -368,10 +372,16 @@ def _validate_config(config: OptimizerConfig) -> None:
         )
     if config.num_candidates <= 0:
         raise ValueError(f"num_candidates must be positive, got {config.num_candidates}")
+    if config.init_num_surface_anchors <= 0:
+        raise ValueError(
+            "init_num_surface_anchors must be positive, got "
+            f"{config.init_num_surface_anchors}"
+        )
     if not config.init_joint_seed_labels:
         raise ValueError("init_joint_seed_labels must contain at least one label")
     validate_finite_scalar("init_clearance", config.init_clearance)
     validate_finite_scalar("init_radial_jitter", config.init_radial_jitter)
+    validate_finite_scalar("init_min_anchor_separation", config.init_min_anchor_separation)
     validate_finite_scalar("self_collision_margin", config.self_collision_margin, positive=True)
     validate_finite_scalar(
         "contact_objective.touched_weight",
@@ -418,6 +428,11 @@ def _validate_config(config: OptimizerConfig) -> None:
     if config.init_radial_jitter < 0.0:
         raise ValueError(
             f"init_radial_jitter must be >= 0, got {config.init_radial_jitter}"
+        )
+    if config.init_min_anchor_separation < 0.0:
+        raise ValueError(
+            "init_min_anchor_separation must be >= 0, got "
+            f"{config.init_min_anchor_separation}"
         )
     if config.contact_objective.touched_weight < 1.0:
         raise ValueError(
