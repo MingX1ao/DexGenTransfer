@@ -64,7 +64,7 @@ def build_arg_parser(
     parser.add_argument(
         "--learning-rate",
         type=float,
-        default=1e-2,
+        default=3e-2,
         help="Optimizer learning rate.",
     )
     parser.add_argument(

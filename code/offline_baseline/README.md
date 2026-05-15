@@ -250,6 +250,59 @@ local grasp direction toward the anchor, and uses a small fixed set of wrist
 roll angles around that object-facing axis. Roll angles are de-duplicated while
 preserving order.
 
+## Best Pose Selection
+
+The optimizer keeps all initialization candidates in one batch and updates
+their translation, global rotation, and joint state in parallel. After the last
+optimization step, the exported pose is the candidate with the lowest
+`selection_score`, not necessarily the candidate with the lowest raw
+`total_loss`.
+
+The current selection score is:
+
+```text
+selection_score =
+  1.0  * contact_mse_touched
+- 1.0  * high_contact_recall
+- 1.0  * topk_overlap
++ 0.25 * penetration_mean
++ 0.25 * self_collision_loss
++ 1.0  * joint_limit_violation
++ 0.25 * total_loss
+```
+
+Lower `selection_score` is better. Terms with a plus sign are penalties; terms
+with a minus sign are rewards.
+
+Candidate metric meanings:
+
+- `contact_mse`: mean squared error between predicted and target object-side
+  contact heatmaps over all sampled object points. Lower is better.
+- `contact_mse_touched`: mean squared error restricted to target points with
+  nonzero GRAB contact. Lower is better.
+- `topk_overlap`: fraction of target top-k contact points that also appear in
+  the predicted top-k contact set. Higher is better.
+- `high_contact_recall`: fraction of high-contact target points recovered by
+  the predicted top-k contact set. Higher is better.
+- `heatmap_correlation`: Pearson correlation between predicted and target
+  heatmaps. Higher is better.
+- `penetration_mean`: mean positive SDF penetration depth over hand collision
+  points. Lower is better.
+- `penetration_ratio`: fraction of hand collision points with positive SDF
+  penetration. Lower is better.
+- `self_collision_loss`: pairwise hand self-collision penalty between
+  non-exempt collision-point link pairs. Lower is better.
+- `joint_limit_violation`: squared violation of URDF joint limits. Lower is
+  better.
+- `total_loss`: weighted training objective used during gradient-based
+  optimization. Lower is better.
+- `selection_score`: final scalar used to choose `best_candidate_index`.
+  Lower is better.
+
+The selected candidate index, selected joint seed, all per-candidate metrics,
+and all per-candidate loss values are written under `multi_start` in
+`metadata.json`.
+
 ## Export Notes
 
 The runnable optimization script exports:
