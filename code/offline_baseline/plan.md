@@ -40,7 +40,11 @@ Implemented:
 - Mesh-based object SDF construction and differentiable SDF query.
 - Contact, penetration, self-collision, joint-limit, joint-prior, and pose-prior losses.
 - Geometry-only multi-start initialization.
+- Pose prior is anchored to each sampled initial hand pose instead of the world origin.
 - Multiple joint-shape seeds: `relaxed-open`, `half-closed`, `pinch-like`.
+- Default initialization roll angles are de-duplicated while preserving order.
+- Self-collision point subsampling uses uniform linspace coverage across the
+  collision point array.
 - Contact objective weighting for touched, high-contact, and target top-k vertices.
 - Candidate metrics: `contact_mse`, `contact_mse_touched`, `topk_overlap`, `high_contact_recall`, `heatmap_correlation`, `penetration_mean`, `penetration_ratio`, `self_collision_loss`, `joint_limit_violation`, `total_loss`, and `selection_score`.
 - Candidate selection by contact-quality score plus collision terms,
@@ -74,17 +78,12 @@ Not implemented:
 - Fixed P0: Best-candidate selection now includes `total_loss` and
   `joint_limit_violation` in `selection_score`.
 - Fixed P0: `--loss-weights` now rejects negative and boolean values.
-- P1: Pose prior defaults to world-origin translation and identity rotation
-  because optimization does not pass the sampled initial `trans` / `rot6d` as
-  priors. This can bias valid object-facing initial poses away from their
-  geometry-based initialization.
-- P1: Default initialization roll angles are duplicated. The default
-  `(-20, 0, 20)` expands to `[-20, 20, 0, 20, -20]`, reducing orientation
-  diversity and making candidate ordering less interpretable.
-- P1: Self-collision point subsampling can bias toward early URDF links. When
-  the point count is only slightly larger than `self_collision_max_points`, the
-  current integer-stride sampling keeps the first points instead of spreading
-  uniformly across the hand.
+- Fixed P1: Pose prior now uses the sampled initial `trans` and `rot6d` as
+  per-candidate priors.
+- Fixed P1: Default initialization roll angles are de-duplicated. The default
+  `(-20, 0, 20)` now expands to `[-20, 20, 0]`.
+- Fixed P1: Self-collision point subsampling now uses linspace indices so the
+  selected points are spread across the hand point array.
 
 ## Active TODO
 
@@ -98,6 +97,9 @@ Not implemented:
 
 ### P1: Stabilize Multi-Start Search
 
+- Done: Anchor pose prior to sampled initial poses.
+- Done: De-duplicate default initialization roll angles.
+- Done: Spread self-collision point subsampling uniformly across the point array.
 - Run ablations for `num_candidates`, initialization radius, radial jitter, and orientation flip.
 - Compare the current joint seeds and decide whether `pinch-like` and `half-closed` need object-size-dependent scaling.
 - Add optional deterministic candidate ordering metadata so repeated runs can explain which seed and SE(3) sample won.

@@ -318,10 +318,15 @@ def _build_roll_angle_tensor(
 ) -> torch.Tensor:
     roll_angles: list[float] = []
     for angle_deg in tangential_rotation_deg:
-        roll_angles.append(float(angle_deg))
+        _append_unique_angle(roll_angles, float(angle_deg))
         if abs(angle_deg) > 1e-6:
-            roll_angles.append(float(-angle_deg))
+            _append_unique_angle(roll_angles, float(-angle_deg))
     return torch.tensor(roll_angles, device=device, dtype=dtype)
+
+
+def _append_unique_angle(roll_angles: list[float], angle_deg: float) -> None:
+    if not any(abs(existing - angle_deg) <= 1e-6 for existing in roll_angles):
+        roll_angles.append(angle_deg)
 
 
 def _build_object_facing_rotations(

@@ -247,7 +247,8 @@ This sampler does not use `target_heatmap`. It samples only global translation
 and rotation, and tiles candidates across explicit joint seeds. By default it
 places the hand outside selected object-surface anchors, aligns the hand's
 local grasp direction toward the anchor, and uses a small fixed set of wrist
-roll angles around that object-facing axis.
+roll angles around that object-facing axis. Roll angles are de-duplicated while
+preserving order.
 
 ## Export Notes
 
@@ -268,6 +269,9 @@ The runnable optimization script exports:
 - `metadata.json` records run arguments, contact-objective settings,
   multi-start seed labels, per-candidate metrics, history, and the resolved
   execution device.
+- The pose prior is centered on each sampled initial pose, so it regularizes
+  drift without pulling object-facing initializations back toward the world
+  origin.
 
 The benchmark script creates a timestamped benchmark directory under
 `--output-root` with:

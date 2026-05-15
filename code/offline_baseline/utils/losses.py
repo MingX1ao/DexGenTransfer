@@ -152,14 +152,12 @@ def compute_self_collision_loss_per_sample(
         raise ValueError(f"max_points must be > 1 when provided, got {max_points}")
 
     if max_points is not None and collision_points.shape[1] > max_points:
-        stride = max(1, collision_points.shape[1] // max_points)
-        sample_indices = torch.arange(
+        sample_indices = torch.linspace(
             0,
-            collision_points.shape[1],
-            stride,
+            collision_points.shape[1] - 1,
+            steps=max_points,
             device=collision_points.device,
-            dtype=torch.int64,
-        )[:max_points]
+        ).round().to(dtype=torch.int64)
         collision_points = collision_points.index_select(dim=1, index=sample_indices)
         collision_point_link_ids = collision_point_link_ids.index_select(dim=0, index=sample_indices)
 
@@ -264,15 +262,26 @@ def compute_pose_prior_loss_per_sample(
             device=rot6d.device,
         )
 
-    if trans_prior.shape != (3,):
-        raise ValueError(f"trans_prior must have shape (3,), got {tuple(trans_prior.shape)}")
-    if rot6d_prior.shape != (6,):
-        raise ValueError(f"rot6d_prior must have shape (6,), got {tuple(rot6d_prior.shape)}")
+    if trans_prior.shape not in {(3,), trans.shape}:
+        raise ValueError(
+            "trans_prior must have shape (3,) or match trans shape "
+            f"{tuple(trans.shape)}, got {tuple(trans_prior.shape)}"
+        )
+    if rot6d_prior.shape not in {(6,), rot6d.shape}:
+        raise ValueError(
+            "rot6d_prior must have shape (6,) or match rot6d shape "
+            f"{tuple(rot6d.shape)}, got {tuple(rot6d_prior.shape)}"
+        )
     validate_same_device(("trans", trans), ("trans_prior", trans_prior))
     validate_same_device(("rot6d", rot6d), ("rot6d_prior", rot6d_prior))
 
-    trans_loss = (trans - trans_prior.unsqueeze(0)).square().mean(dim=1)
-    rot_loss = (rot6d - rot6d_prior.unsqueeze(0)).square().mean(dim=1)
+    if trans_prior.ndim == 1:
+        trans_prior = trans_prior.unsqueeze(0)
+    if rot6d_prior.ndim == 1:
+        rot6d_prior = rot6d_prior.unsqueeze(0)
+
+    trans_loss = (trans - trans_prior).square().mean(dim=1)
+    rot_loss = (rot6d - rot6d_prior).square().mean(dim=1)
     return trans_loss + rot_loss
 
 

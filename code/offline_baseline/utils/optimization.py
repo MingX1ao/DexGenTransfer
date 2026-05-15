@@ -107,6 +107,8 @@ class _OptimizationContext:
     sdf_volume: SDFVolume
     joint_limits: JointLimits
     joints_prior: torch.Tensor
+    trans_prior: torch.Tensor
+    rot6d_prior: torch.Tensor
     object_batch: _ObjectBatch
 
 
@@ -188,6 +190,8 @@ def optimize_grab_sample(
         sdf_volume=sdf_volume,
         joint_limits=joint_limits,
         joints_prior=joints_prior,
+        trans_prior=init_result.trans.detach().clone(),
+        rot6d_prior=init_result.rot6d.detach().clone(),
         object_batch=object_batch,
     )
 
@@ -263,6 +267,8 @@ def _evaluate_candidates(
         joint_prior=context.joints_prior,
         trans=trans,
         rot6d=rot6d,
+        trans_prior=context.trans_prior,
+        rot6d_prior=context.rot6d_prior,
         collision_points=hand_output.collision_points,
         collision_point_link_ids=hand_output.collision_point_link_ids,
         self_collision_exempt_mask=hand_output.self_collision_exempt_mask,
