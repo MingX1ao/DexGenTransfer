@@ -3,8 +3,9 @@
 Status date: 2026-05-20.
 
 This directory tracks the next research direction after
-`code/offline_baseline`: learning dense object-surface contact priors from the
-current sparse GRAB contact-map dataset and the DexGraspNet raw-distance dump.
+`code/offline_baseline`: learning a transferable representation of sparse
+object-surface contact from the current GRAB contact-map dataset and the
+DexGraspNet raw-distance dump.
 
 ## Motivation
 
@@ -29,8 +30,9 @@ contact is coupled to local object surface geometry, task context, and hand feas
 ```
 
 The goal is to turn high-dimensional object-contact pairs into a lower
-dimensional surface-contact feasibility model, and eventually into an even
-lower dimensional latent contact representation.
+dimensional surface-contact representation that preserves where contact tends
+to occur, how confident that signal is, and which local regions are preferred
+relative to other regions on the same object.
 
 ## Target Output
 
@@ -38,18 +40,19 @@ Given an object mesh or dense object surface samples, produce a dense contact
 prior:
 
 ```text
-surface point / local patch -> contact score, confidence, optional contact mode
+surface point / local patch -> contact affinity, confidence, optional contact mode
 ```
 
 The output should be usable by the existing optimization baseline as a target
 or prior heatmap:
 
 ```text
-generated dense heatmap + hand feasibility losses -> optimized hand pose
+learned contact prior + hand feasibility losses -> optimized hand pose
 ```
 
-The first useful artifact should be a dense per-surface-point score field, not
-a full generative hand pose model.
+The first useful artifact should be a dense per-surface-point representation
+that can rank, smooth, and weight contact regions, not a full generative hand
+pose model.
 
 ## Data Sources
 
@@ -142,13 +145,13 @@ Each source should be interpreted with its own supervision semantics:
   be defined later by thresholding, soft weighting, or aggregation across
   grasps.
 
-## Stage 1: Local Surface Contact Prior
+## Stage 1: Local Surface Contact Representation
 
 First build a simple supervised model on surface patches and dense surface
 queries:
 
 ```text
-local surface patch -> touched probability and contact frequency
+local surface patch -> contact affinity and confidence
 ```
 
 Candidate input features:
@@ -166,12 +169,14 @@ Candidate model:
 - PointNet-style local patch encoder plus MLP decoder.
 - Keep the first version small and deterministic.
 - Avoid object-level heatmap diffusion at this stage.
+- Prefer representations that can score relative preference between regions,
+  not only absolute binary contact.
 
 Training targets:
 
-- Touched probability from `contact_frequency > 0` on GRAB.
-- Soft contact probability or distance-to-contact regression on DexGraspNet.
-- Contact frequency regression on positive or high-confidence vertices.
+- Positive contact regions from `contact_frequency > 0` on GRAB.
+- Soft contact affinity or distance-to-contact signal on DexGraspNet.
+- Relative preference between touched and untouched regions on the same object.
 - Optional top-k ranking loss inside each sample.
 - Optional surface smoothness regularization over mesh edges or kNN graph.
 - Optional multi-grasp aggregation loss for object-level affordance fields.
@@ -181,8 +186,8 @@ Loss design:
 - Treat positives as reliable.
 - Treat zero-contact vertices as unlabeled or weak negatives.
 - Use balanced positive/unlabeled sampling.
-- Prefer focal/BCE-style touched loss plus positive-only regression over plain
-  MSE on all vertices.
+- Prefer losses that encourage separation and ranking of contactable regions
+  over plain MSE on all vertices.
 - For DexGraspNet, prefer soft distance-to-contact weighting over a hard binary
   label when possible.
 
@@ -195,7 +200,7 @@ Evaluation splits:
 
 Metrics:
 
-- AUPRC for touched prediction.
+- AUPRC for touched-region separation.
 - Top-k recall against observed contacts.
 - Top-k overlap with target heatmaps.
 - Heatmap correlation.
@@ -211,14 +216,14 @@ Baseline comparisons:
 Decision criterion:
 
 - If leave-object-out performance is meaningful, local geometry carries useful
-  contact information.
-- If same-object works but leave-object-out fails, the next model needs stronger
-  global context, object category, or task conditioning.
+  and transferable contact structure.
+- If same-object works but leave-object-out fails, the representation is likely
+  encoding object-specific memorization rather than reusable contact structure.
 
 ## Stage 2: Latent Contact Field
 
-After Stage 1 establishes signal, learn a lower dimensional generative contact
-representation.
+After Stage 1 establishes a usable representation, learn a lower dimensional
+generative contact representation.
 
 Target factorization:
 
@@ -259,7 +264,7 @@ Use the learned dense contact prior inside `code/offline_baseline`.
 
 Possible integration modes:
 
-1. Replace the sparse GRAB target heatmap with the generated dense heatmap.
+1. Replace the sparse GRAB target heatmap with the learned dense contact prior.
 2. Fuse observed sparse heatmap and learned dense prior:
 
    ```text
@@ -298,7 +303,8 @@ Build a standalone Stage 1 prototype in this directory:
 1. Load GRAB contact-map samples through the existing canonical dataset format.
 2. Build a sample-level query dataset for surface points.
 3. Construct local patches on GPU from object vertices and normals.
-4. Train a small local patch contact regressor on GRAB `contact_frequency`.
+4. Train a small local patch contact representation model on GRAB contact
+   regions.
 5. Evaluate same-object and leave-object-out top-k contact recovery.
 6. Export dense predicted heatmaps for a few samples for visual inspection.
 7. Add DexGraspNet distance supervision only after the GRAB training loop is
