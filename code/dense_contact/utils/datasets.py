@@ -76,6 +76,12 @@ class GrabContactMapDataset:
     def sample_ids(self) -> list[str]:
         return [sample_dir.name for sample_dir in self._sample_dirs]
 
+    def object_id(self, index: int) -> str:
+        return self._sample_dirs[index].parent.name
+
+    def sample_dir(self, index: int) -> Path:
+        return self._sample_dirs[index]
+
     def _discover_sample_dirs(self) -> list[Path]:
         sample_dirs: list[Path] = []
         for object_dir in sorted(self.root.iterdir()):
@@ -223,4 +229,3 @@ def load_grab_sample(dataset_root: str | Path, index: int) -> CanonicalSurfaceCo
 
 def load_dex_sample(dataset_root: str | Path, index: int) -> CanonicalSurfaceContactSample:
     return DexGraspNetContactDistanceDataset(dataset_root)[index]
-

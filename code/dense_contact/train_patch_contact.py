@@ -11,11 +11,12 @@ import numpy as np
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 from utils.datasets import GrabContactMapDataset
-from utils.evaluation import evaluate_surface_sample
+from utils.metrics import binary_auprc, pearson_correlation, topk_recall
 from utils.models import LocalPatchContactRegressor
-from utils.patch_dataset import GrabPatchDataset
+from utils.patch_dataset import GrabQueryDataset
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -32,13 +33,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=Path("outputs/dense_contact/train_patch_contact"),
         help="Directory used for checkpoints and metrics.",
     )
-    parser.add_argument("--epochs", type=int, default=5, help="Training epochs.")
-    parser.add_argument("--batch-size", type=int, default=1024, help="Batch size.")
-    parser.add_argument("--queries-per-sample", type=int, default=256, help="Patch queries per sample.")
+    parser.add_argument("--epochs", type=int, default=50, help="Training epochs.")
+    parser.add_argument("--queries-per-sample", type=int, default=2048, help="Patch queries per sample.")
     parser.add_argument("--patch-size", type=int, default=32, help="Local patch size.")
     parser.add_argument("--positive-ratio", type=float, default=0.5, help="Probability of sampling a positive query.")
-    parser.add_argument("--jitter-scale", type=float, default=0.0, help="Optional Gaussian jitter applied to patch points.")
-    parser.add_argument("--learning-rate", type=float, default=1e-3, help="Optimizer learning rate.")
+    parser.add_argument("--learning-rate", type=float, default=1e-2, help="Optimizer learning rate.")
     parser.add_argument("--weight-decay", type=float, default=1e-4, help="Weight decay.")
     parser.add_argument("--hidden-dim", type=int, default=128, help="Hidden width for the patch regressor.")
     parser.add_argument("--val-fraction", type=float, default=0.1, help="Validation split fraction by object id.")
@@ -52,8 +51,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto", help="Execution device.")
     parser.add_argument("--num-workers", type=int, default=8, help="DataLoader workers.")
     parser.add_argument("--max-train-samples", type=int, default=None, help="Optional cap on train samples.")
-    parser.add_argument("--max-val-samples", type=int, default=32, help="Number of validation samples to evaluate densely.")
-    parser.add_argument("--val-point-limit", type=int, default=4096, help="Optional cap on validation surface points per sample.")
+    parser.add_argument("--max-val-samples", type=int, default=32, help="Fixed validation sample count per epoch.")
+    parser.add_argument("--val-queries-per-sample", type=int, default=256, help="Validation queries sampled per validation sample.")
     parser.add_argument("--topk-ratio", type=float, default=0.05, help="Top-k ratio for evaluation.")
     parser.add_argument("--topk-min-count", type=int, default=32, help="Minimum top-k count for evaluation.")
     parser.add_argument("--use-compile", action="store_true", help="Use torch.compile when available.")
@@ -78,19 +77,33 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     train_indices, val_indices = _split_indices(dataset, args=args)
     device = resolve_device(args.device)
 
-    train_dataset = GrabPatchDataset(
+    train_dataset = GrabQueryDataset(
         str(args.grab_root),
         sample_indices=train_indices,
         queries_per_sample=args.queries_per_sample,
-        patch_size=args.patch_size,
         positive_ratio=args.positive_ratio,
-        jitter_scale=args.jitter_scale,
         seed=args.seed,
     )
     train_loader = DataLoader(
         train_dataset,
-        batch_size=args.batch_size,
-        shuffle=True,
+        batch_size=1,
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=device.type == "cuda",
+        persistent_workers=args.num_workers > 0,
+        drop_last=True,
+    )
+    val_dataset = GrabQueryDataset(
+        str(args.grab_root),
+        sample_indices=val_indices,
+        queries_per_sample=args.val_queries_per_sample,
+        positive_ratio=args.positive_ratio,
+        seed=args.seed + 10_000,
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=1,
+        shuffle=False,
         num_workers=args.num_workers,
         pin_memory=device.type == "cuda",
         persistent_workers=args.num_workers > 0,
@@ -110,17 +123,26 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     run_dir.mkdir(parents=True, exist_ok=False)
 
     history: list[dict[str, Any]] = []
-    for epoch in range(args.epochs):
-        train_metrics = _train_one_epoch(model, train_loader, optimizer, device=device)
+    geometry_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    for epoch in tqdm(range(args.epochs), desc="epochs"):
+        train_metrics = _train_one_epoch(
+            model,
+            train_loader,
+            optimizer,
+            dataset=dataset,
+            geometry_cache=geometry_cache,
+            patch_size=args.patch_size,
+            device=device,
+            epoch=epoch + 1,
+        )
         val_metrics = _evaluate_split(
             model,
-            dataset,
-            val_indices,
+            val_loader,
+            dataset=dataset,
+            geometry_cache=geometry_cache,
             patch_size=args.patch_size,
-            batch_size=args.batch_size,
             device=device,
-            max_samples=args.max_val_samples,
-            point_limit=args.val_point_limit,
+            max_val_samples=args.max_val_samples,
             topk_ratio=args.topk_ratio,
             topk_min_count=args.topk_min_count,
         )
@@ -149,61 +171,123 @@ def _train_one_epoch(
     loader: DataLoader,
     optimizer: torch.optim.Optimizer,
     *,
+    dataset: GrabContactMapDataset,
+    geometry_cache: dict[str, tuple[torch.Tensor, torch.Tensor]],
+    patch_size: int,
     device: torch.device,
+    epoch: int,
 ) -> dict[str, float]:
     model.train()
     losses: list[float] = []
-    for batch in loader:
-        patch = batch["patch"].to(device)
-        target = batch["target"].to(device)
+    progress = tqdm(loader, desc=f"train epoch {epoch}", leave=False)
+    for batch in progress:
+        patch = _build_gpu_patches(
+            batch,
+            dataset=dataset,
+            geometry_cache=geometry_cache,
+            patch_size=patch_size,
+            device=device,
+        )
+        target = batch["target"].reshape(-1).to(device)
         logits = model(patch)
         loss = torch.nn.functional.binary_cross_entropy_with_logits(logits, target)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
-        losses.append(float(loss.detach().cpu()))
+        loss_value = float(loss.detach().cpu())
+        losses.append(loss_value)
+        progress.set_postfix(loss=f"{loss_value:.4f}")
     return {"train_loss": float(mean(losses)) if losses else 0.0}
+
+
+def _build_gpu_patches(
+    batch: dict[str, torch.Tensor],
+    *,
+    dataset: GrabContactMapDataset,
+    geometry_cache: dict[str, tuple[torch.Tensor, torch.Tensor]],
+    patch_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    sample_index = int(batch["sample_index"].reshape(-1)[0].item())
+    object_id = dataset.object_id(sample_index)
+    if object_id not in geometry_cache:
+        sample = dataset[sample_index]
+        geometry_cache[object_id] = (
+            torch.as_tensor(sample.obj_points, dtype=torch.float32, device=device),
+            torch.as_tensor(sample.obj_normals, dtype=torch.float32, device=device),
+        )
+    points, normals = geometry_cache[object_id]
+    queries = batch["query_index"].reshape(-1).to(device=device, dtype=torch.long)
+    query_points = points[queries]
+    distances = torch.cdist(query_points.unsqueeze(0), points.unsqueeze(0)).squeeze(0)
+    patch_indices = torch.topk(
+        distances,
+        k=min(patch_size, points.shape[0]),
+        largest=False,
+        dim=1,
+    ).indices
+    patch_points = points[patch_indices] - query_points[:, None, :]
+    patch_normals = normals[patch_indices]
+    return torch.cat([patch_points, patch_normals], dim=-1)
 
 
 def _evaluate_split(
     model: nn.Module,
-    dataset: GrabContactMapDataset,
-    sample_indices: list[int],
+    loader: DataLoader,
     *,
+    dataset: GrabContactMapDataset,
+    geometry_cache: dict[str, tuple[torch.Tensor, torch.Tensor]],
     patch_size: int,
-    batch_size: int,
     device: torch.device,
-    max_samples: int,
-    point_limit: int | None,
+    max_val_samples: int,
     topk_ratio: float,
     topk_min_count: int,
 ) -> dict[str, Any]:
-    if not sample_indices:
+    if max_val_samples <= 0:
         return {
             "val_loss": 0.0,
             "val_auprc": 0.0,
             "val_topk_recall": 0.0,
             "val_heatmap_correlation": 0.0,
         }
-    indices = sample_indices[:max_samples] if max_samples is not None else sample_indices
-    rows = [
-        evaluate_surface_sample(
-            model,
-            dataset[index],
-            patch_size=patch_size,
-            batch_size=batch_size,
-            device=device,
-            point_limit=point_limit,
-            topk_ratio=topk_ratio,
-            topk_min_count=topk_min_count,
-        )
-        for index in indices
-    ]
+    model.eval()
+    losses: list[float] = []
+    labels: list[np.ndarray] = []
+    scores: list[np.ndarray] = []
+    progress = tqdm(loader, desc="validation", leave=False)
+    with torch.no_grad():
+        for step, batch in enumerate(progress):
+            if step >= max_val_samples:
+                break
+            patch = _build_gpu_patches(
+                batch,
+                dataset=dataset,
+                geometry_cache=geometry_cache,
+                patch_size=patch_size,
+                device=device,
+            )
+            target = batch["target"].reshape(-1).to(device)
+            logits = model(patch)
+            loss = torch.nn.functional.binary_cross_entropy_with_logits(logits, target)
+            prediction = torch.sigmoid(logits)
+            losses.append(float(loss.detach().cpu()))
+            labels.append((target.detach().cpu().numpy() > 0.0).astype(np.float32))
+            scores.append(prediction.detach().cpu().numpy().astype(np.float32))
+    if not losses:
+        return {
+            "val_loss": 0.0,
+            "val_auprc": 0.0,
+            "val_topk_recall": 0.0,
+            "val_heatmap_correlation": 0.0,
+        }
+    label_array = np.concatenate(labels)
+    score_array = np.concatenate(scores)
+    k = max(topk_min_count, int(round(topk_ratio * score_array.shape[0])))
     return {
-        "val_loss": float(mean(row["mse"] for row in rows)),
-        "val_auprc": float(mean(row["auprc"] for row in rows)),
-        "val_topk_recall": float(mean(row["topk_recall"] for row in rows)),
-        "val_heatmap_correlation": float(mean(row["heatmap_correlation"] for row in rows)),
+        "val_loss": float(mean(losses)),
+        "val_auprc": binary_auprc(label_array, score_array),
+        "val_topk_recall": topk_recall(label_array, score_array, k=k),
+        "val_heatmap_correlation": pearson_correlation(label_array, score_array),
     }
 
 
@@ -218,13 +302,15 @@ def _split_indices(dataset: GrabContactMapDataset, *, args: argparse.Namespace) 
     else:
         object_to_indices: dict[str, list[int]] = {}
         for index in sample_indices:
-            object_to_indices.setdefault(dataset[index].object_id, []).append(index)
+            object_to_indices.setdefault(dataset.object_id(index), []).append(index)
         object_ids = sorted(object_to_indices)
         rng.shuffle(object_ids)
         val_object_count = max(1, int(round(len(object_ids) * args.val_fraction)))
         val_objects = set(object_ids[:val_object_count])
-        val_indices = [index for index in sample_indices if dataset[index].object_id in val_objects]
-        train_indices = [index for index in sample_indices if dataset[index].object_id not in val_objects]
+        val_indices = [index for index in sample_indices if dataset.object_id(index) in val_objects]
+        train_indices = [
+            index for index in sample_indices if dataset.object_id(index) not in val_objects
+        ]
 
     if args.max_train_samples is not None:
         train_indices = train_indices[: args.max_train_samples]

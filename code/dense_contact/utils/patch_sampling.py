@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 
 def sample_surface_queries(
@@ -49,3 +50,25 @@ def sample_local_patch(
     patch_normals = normals[patch_indices]
     return np.concatenate([patch_points, patch_normals], axis=1).astype(np.float32, copy=False)
 
+
+class LocalPatchIndex:
+    def __init__(self, points: np.ndarray, normals: np.ndarray) -> None:
+        if points.shape != normals.shape:
+            raise ValueError("points and normals must have matching shape")
+        if points.ndim != 2 or points.shape[1] != 3:
+            raise ValueError("points must have shape (N, 3)")
+        self.points = points
+        self.normals = normals
+        self.tree = cKDTree(points)
+
+    def sample(self, query_index: int, *, k: int) -> np.ndarray:
+        if not (0 <= query_index < self.points.shape[0]):
+            raise IndexError("query_index out of range")
+        if k <= 0:
+            raise ValueError("k must be positive")
+        k = min(k, self.points.shape[0])
+        _, patch_indices = self.tree.query(self.points[query_index], k=k)
+        patch_indices = np.atleast_1d(patch_indices)
+        patch_points = self.points[patch_indices] - self.points[query_index][None, :]
+        patch_normals = self.normals[patch_indices]
+        return np.concatenate([patch_points, patch_normals], axis=1).astype(np.float32, copy=False)

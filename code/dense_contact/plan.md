@@ -142,33 +142,6 @@ Each source should be interpreted with its own supervision semantics:
   be defined later by thresholding, soft weighting, or aggregation across
   grasps.
 
-## Stage 0: Dataset Audit
-
-Before modeling, quantify the available supervision.
-
-Planned diagnostics:
-
-- GRAB samples per object and per motion intent.
-- GRAB positive vertex ratio per sample.
-- GRAB max, mean, and touched-only mean contact frequency.
-- GRAB heatmap sharpness and top-k contact coverage.
-- DexGraspNet grasps per object instance and per category.
-- DexGraspNet distance stats per grasp: min, mean, max, and thresholded contact
-  rate under several candidate thresholds.
-- DexGraspNet surface coverage after thresholding and after grasp aggregation.
-- Contact body-part distribution from GRAB metadata.
-- Same-object variation across subject and motion intent in GRAB.
-- Cross-object variation for simple shapes and object categories in both
-  datasets.
-- Check whether the local DexGraspNet dump behaves like a partial subset or a
-  repeatable sample of the full corpus.
-
-Purpose:
-
-- Decide whether the model should be conditioned on `motion_intent`.
-- Decide whether object identity leakage is a serious risk.
-- Choose positive/unlabeled sampling ratios for training.
-
 ## Stage 1: Local Surface Contact Prior
 
 First build a simple supervised model on surface patches and dense surface
@@ -320,18 +293,16 @@ Evaluation:
 
 ## First Implementation Milestone
 
-Build a standalone Stage 0/1 prototype in this directory:
+Build a standalone Stage 1 prototype in this directory:
 
 1. Load GRAB contact-map samples through the existing canonical dataset format.
-2. Load DexGraspNet raw distance dumps and validate the generation script
-   against stored `.npz` outputs.
-3. Export dataset audit summaries for both sources.
-4. Build a patch-sampling dataset for surface query points.
-5. Train a small local patch contact regressor or distance-to-contact scorer.
-6. Evaluate same-object and leave-object-out top-k contact recovery.
-7. Export dense predicted heatmaps for a few samples for visual inspection.
-8. For DexGraspNet, visualize hand candidate points and closest surface points;
-   do not trust the PLY alone as a dense target.
+2. Build a sample-level query dataset for surface points.
+3. Construct local patches on GPU from object vertices and normals.
+4. Train a small local patch contact regressor on GRAB `contact_frequency`.
+5. Evaluate same-object and leave-object-out top-k contact recovery.
+6. Export dense predicted heatmaps for a few samples for visual inspection.
+7. Add DexGraspNet distance supervision only after the GRAB training loop is
+   stable and useful.
 
 Do not modify `code/offline_baseline` until the dense prior is demonstrably
 useful on held-out samples.

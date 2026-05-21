@@ -7,92 +7,71 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .datasets import CanonicalSurfaceContactSample, GrabContactMapDataset
-from .patch_sampling import sample_local_patch
+from .datasets import GrabContactMapDataset
 
 
-class GrabPatchDataset(Dataset[dict[str, Any]]):
-    """Samples local surface patches from GRAB contact maps."""
+class GrabQueryDataset(Dataset[dict[str, Any]]):
+    """Samples query vertices and targets without constructing CPU patches."""
 
     def __init__(
         self,
         grab_root: str,
         *,
-        sample_indices: list[int] | None = None,
-        queries_per_sample: int = 128,
-        patch_size: int = 64,
-        positive_ratio: float = 0.5,
-        jitter_scale: float = 0.0,
-        seed: int = 0,
+        sample_indices: list[int],
+        queries_per_sample: int,
+        positive_ratio: float,
+        seed: int,
     ) -> None:
         self.dataset = GrabContactMapDataset(grab_root)
-        self.sample_indices = sample_indices or list(range(len(self.dataset)))
+        self.sample_indices = sample_indices
         if not self.sample_indices:
             raise ValueError("sample_indices must not be empty")
         if queries_per_sample <= 0:
             raise ValueError("queries_per_sample must be positive")
-        if patch_size <= 0:
-            raise ValueError("patch_size must be positive")
         if not 0.0 <= positive_ratio <= 1.0:
             raise ValueError("positive_ratio must be in [0, 1]")
-        if jitter_scale < 0.0:
-            raise ValueError("jitter_scale must be non-negative")
-
         self.queries_per_sample = queries_per_sample
-        self.patch_size = patch_size
         self.positive_ratio = positive_ratio
-        self.jitter_scale = jitter_scale
         self.seed = seed
 
     def __len__(self) -> int:
-        return len(self.sample_indices) * self.queries_per_sample
+        return len(self.sample_indices)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        sample_slot = index // self.queries_per_sample
-        query_slot = index % self.queries_per_sample
-        sample_index = self.sample_indices[sample_slot]
-        sample = self._load_sample(sample_index)
-
-        rng = np.random.default_rng(self.seed + sample_index * 1_000_003 + query_slot)
-        query_index = self._sample_query_index(sample, rng)
-        patch = sample_local_patch(
-            sample.obj_points,
-            sample.obj_normals,
-            query_index,
-            k=self.patch_size,
-        )
-        if self.jitter_scale > 0.0:
-            noise = rng.normal(scale=self.jitter_scale, size=patch[:, :3].shape).astype(np.float32)
-            patch = patch.copy()
-            patch[:, :3] = patch[:, :3] + noise
-
-        target = float(sample.target_heatmap[query_index])
-        label = float(target > 0.0)
+        sample_index = self.sample_indices[index]
+        target_heatmap = self._load_target_heatmap(sample_index)
+        rng = np.random.default_rng(self.seed + sample_index * 1_000_003)
+        query_indices = self._sample_query_indices(target_heatmap, rng)
+        targets = target_heatmap[query_indices]
         return {
-            "patch": torch.from_numpy(patch.astype(np.float32, copy=False)),
-            "target": torch.tensor(target, dtype=torch.float32),
-            "label": torch.tensor(label, dtype=torch.float32),
-            "object_id": sample.object_id,
-            "sample_id": sample.sample_id,
-            "sample_index": sample_index,
-            "query_index": query_index,
+            "sample_index": torch.tensor(sample_index, dtype=torch.long),
+            "query_index": torch.from_numpy(query_indices.astype(np.int64, copy=False)),
+            "target": torch.from_numpy(targets.astype(np.float32, copy=False)),
         }
 
-    def samples(self) -> list[CanonicalSurfaceContactSample]:
-        return [self._load_sample(index) for index in self.sample_indices]
+    @lru_cache(maxsize=64)
+    def _load_target_heatmap(self, sample_index: int) -> np.ndarray:
+        stats_path = self.dataset.sample_dir(sample_index) / "contact_stats.npz"
+        with np.load(stats_path, allow_pickle=True) as stats:
+            return np.asarray(stats["contact_frequency"], dtype=np.float32)
 
-    @lru_cache(maxsize=16)
-    def _load_sample(self, sample_index: int) -> CanonicalSurfaceContactSample:
-        return self.dataset[sample_index]
-
-    def _sample_query_index(
+    def _sample_query_indices(
         self,
-        sample: CanonicalSurfaceContactSample,
+        target_heatmap: np.ndarray,
         rng: np.random.Generator,
-    ) -> int:
-        positive_indices = np.flatnonzero(sample.target_heatmap > 0.0)
-        use_positive = positive_indices.size > 0 and rng.random() < self.positive_ratio
-        if use_positive:
-            return int(rng.choice(positive_indices))
-        return int(rng.integers(0, sample.obj_points.shape[0]))
-
+    ) -> np.ndarray:
+        positive_indices = np.flatnonzero(target_heatmap > 0.0)
+        num_positive = int(round(self.queries_per_sample * self.positive_ratio))
+        num_positive = min(num_positive, self.queries_per_sample)
+        if positive_indices.size == 0:
+            num_positive = 0
+        num_uniform = self.queries_per_sample - num_positive
+        positive_queries = (
+            rng.choice(positive_indices, size=num_positive, replace=True)
+            if num_positive > 0
+            else np.empty((0,), dtype=np.int64)
+        )
+        uniform_queries = rng.integers(0, target_heatmap.shape[0], size=num_uniform)
+        query_indices = np.concatenate([positive_queries, uniform_queries]).astype(np.int64)
+        rng.shuffle(query_indices)
+        return query_indices
