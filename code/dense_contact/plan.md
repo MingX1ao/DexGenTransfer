@@ -468,74 +468,28 @@ Current next research milestone:
 
 ## Near-Term Work
 
-Completed data-layer milestone:
-
-```text
-GRAB contact_frequency -> high-contact connected components -> region samples
-```
-
-Done:
-
-- Added strict mesh-connected region extraction in `utils/region_extraction.py`.
-- Added `GrabContactRegionDataset` in `utils/region_dataset.py` for
-  object/region/query point sampling.
-- Added `extract_grab_contact_regions.py` for JSON statistics.
-- Added `export_grab_contact_regions.py` for qualitative PLY inspection.
-- User acceptance: passed for the first data-layer milestone.
-
-Current development target:
-
-```text
-fixed-size object / region point clouds -> reusable PointNet++ style features
-```
-
-The goal is to validate the feature extraction and batching interface before
-building the CVAE. This stage should produce deterministic tensor contracts and
-a small encoder module, not a full generative model.
-
-### Encoder Interface Tasks
-
-1. Add point-cloud encoder module.
-   - Create `utils/pointnet_encoders.py`.
-   - Implement a lightweight PointNet-style placeholder for fixed-size point
-     sets returned by `GrabContactRegionDataset`.
-   - Inputs should support at least `xyz + normal`; optional scalar channels
-     such as region heatmap weight can be added explicitly.
-   - Output contract:
+1. Add the first CVAE-ready model skeleton.
+   - Use `ObjectRegionEncoder` outputs as `c_global` and `r_region`.
+   - Define posterior `q(z | r_region, c_global)` and prior `p(z | c_global)`.
+   - Define a query decoder
 
      ```text
-     object_points, object_normals -> c_global: (B, D)
-     region_points, region_normals, optional weights -> r_region: (B, D)
+     f(query_xyz, query_normal, c_global, z) -> point affordance logit
      ```
 
-2. Keep the first encoder implementation simple.
-   - Prefer a clear PointNet baseline first: per-point MLP, symmetric pooling,
-     MLP projection.
-   - Do not hand-roll complex neighborhood / ball-query kernels. The future
-     standard PointNet++ backend will replace this placeholder later without
-     changing the dataset contract or CVAE-facing tensor shapes.
-
-3. Add batch collation validation.
-   - Verify `GrabContactRegionDataset` works with `DataLoader(batch_size > 1)`.
-   - Ensure tensor keys have stable shapes for object points, region points,
-     query points, query targets, and metadata.
-   - Keep variable-length `region_vertex_indices` out of default batched model
-     input or collate it explicitly as metadata.
-
-4. Update docs after implementation.
-   - Mark completed items in this plan.
-   - Add README usage for the new inspection entry point.
-   - Document important parameters such as point counts, batch size, feature
-     dimension, and device.
+2. Keep training losses minimal for the first pass.
+   - Start with point-level positive calibration on sampled query points and
+     region-aware ranking hooks.
+   - Leave region matching / smoothness losses as explicit extension points.
+   - Do not integrate with `offline_baseline` yet.
 
 Acceptance criteria:
 
-- A batch from `GrabContactRegionDataset` can pass through object and region
+- Done: A batch from `GrabContactRegionDataset` can pass through object and region
   encoders on CPU and CUDA when available.
-- Encoder outputs have stable shape `(B, D)` and finite values.
-- The default collate path does not break on variable-length region metadata.
-- The script reports enough information to decide whether the data interface is
-  ready for the CVAE stage.
+- Done: Encoder outputs have stable shape `(B, D)` and finite values.
+- Done: The explicit collate path keeps variable-length region metadata out of
+  the model tensor stack.
 
 Note: the current encoder is a placeholder; the plan keeps a clean path for a
 later standard PointNet++ backend without changing the dataset contract.

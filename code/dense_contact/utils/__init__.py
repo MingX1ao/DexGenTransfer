@@ -14,7 +14,11 @@ from .patch_sampling import (
     sample_local_patch,
     sample_surface_queries,
 )
-from .region_dataset import GrabContactRegionDataset, GrabRegionIndex
+from .region_dataset import (
+    GrabContactRegionDataset,
+    GrabRegionIndex,
+    collate_grab_contact_region_batch,
+)
 from .region_extraction import (
     ContactRegion,
     RegionExtractionResult,

@@ -158,6 +158,29 @@ class GrabContactRegionDataset(Dataset[dict[str, Any]]):
         return query_indices
 
 
+def collate_grab_contact_region_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
+    if not batch:
+        raise ValueError("batch must not be empty")
+    collated: dict[str, Any] = {
+        "sample_index": torch.stack([item["sample_index"] for item in batch], dim=0),
+        "region_index": torch.stack([item["region_index"] for item in batch], dim=0),
+        "object_id": [item["object_id"] for item in batch],
+        "sample_id": [item["sample_id"] for item in batch],
+        "object_points": torch.stack([item["object_points"] for item in batch], dim=0),
+        "object_normals": torch.stack([item["object_normals"] for item in batch], dim=0),
+        "region_points": torch.stack([item["region_points"] for item in batch], dim=0),
+        "region_normals": torch.stack([item["region_normals"] for item in batch], dim=0),
+        "region_weights": torch.stack([item["region_weights"] for item in batch], dim=0),
+        "query_points": torch.stack([item["query_points"] for item in batch], dim=0),
+        "query_normals": torch.stack([item["query_normals"] for item in batch], dim=0),
+        "query_indices": torch.stack([item["query_indices"] for item in batch], dim=0),
+        "query_targets": torch.stack([item["query_targets"] for item in batch], dim=0),
+        "region_vertex_indices": [item["region_vertex_indices"] for item in batch],
+        "region_metadata": [item["region_metadata"] for item in batch],
+    }
+    return collated
+
+
 def _sample_indices(
     population_size: int,
     sample_count: int,
