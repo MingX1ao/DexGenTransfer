@@ -497,7 +497,7 @@ a small encoder module, not a full generative model.
 
 1. Add point-cloud encoder module.
    - Create `utils/pointnet_encoders.py`.
-   - Implement a lightweight PointNet++ style interface for fixed-size point
+   - Implement a lightweight PointNet-style placeholder for fixed-size point
      sets returned by `GrabContactRegionDataset`.
    - Inputs should support at least `xyz + normal`; optional scalar channels
      such as region heatmap weight can be added explicitly.
@@ -511,10 +511,9 @@ a small encoder module, not a full generative model.
 2. Keep the first encoder implementation simple.
    - Prefer a clear PointNet baseline first: per-point MLP, symmetric pooling,
      MLP projection.
-   - Name the interface so a real PointNet++ set-abstraction backend can
-     replace it later without changing datasets or CVAE code.
-   - Do not hand-roll complex neighborhood / ball-query kernels. If a real
-     PointNet++ dependency is needed, install and use it explicitly.
+   - Do not hand-roll complex neighborhood / ball-query kernels. The future
+     standard PointNet++ backend will replace this placeholder later without
+     changing the dataset contract or CVAE-facing tensor shapes.
 
 3. Add batch collation validation.
    - Verify `GrabContactRegionDataset` works with `DataLoader(batch_size > 1)`.
@@ -523,15 +522,7 @@ a small encoder module, not a full generative model.
    - Keep variable-length `region_vertex_indices` out of default batched model
      input or collate it explicitly as metadata.
 
-4. Add an encoder inspection script.
-   - Proposed entry point: `inspect_region_encoder_batches.py`.
-   - Load a small region dataset split.
-   - Run one or more batches through the object and region encoders.
-   - Print JSON statistics for tensor shapes, feature norms, finite checks,
-     and batch metadata.
-   - This script validates the feature interface only; it should not train.
-
-5. Update docs after implementation.
+4. Update docs after implementation.
    - Mark completed items in this plan.
    - Add README usage for the new inspection entry point.
    - Document important parameters such as point counts, batch size, feature
@@ -545,6 +536,9 @@ Acceptance criteria:
 - The default collate path does not break on variable-length region metadata.
 - The script reports enough information to decide whether the data interface is
   ready for the CVAE stage.
+
+Note: the current encoder is a placeholder; the plan keeps a clean path for a
+later standard PointNet++ backend without changing the dataset contract.
 
 Do not modify `code/offline_baseline` until the dense prior is demonstrably
 useful on held-out samples.

@@ -8,6 +8,7 @@ from .datasets import (
 from .evaluation import evaluate_surface_sample, predict_surface_scores
 from .metrics import binary_auprc, pearson_correlation, topk_recall
 from .models import LocalPatchContactRegressor, SurfacePatchEncoder
+from .pointnet_encoders import ObjectRegionEncoder, PointNetEncoder
 from .patch_dataset import GrabQueryDataset
 from .patch_sampling import (
     sample_local_patch,
