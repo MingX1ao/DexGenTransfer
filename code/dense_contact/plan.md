@@ -468,30 +468,49 @@ Current next research milestone:
 
 ## Near-Term Work
 
-1. Add the first CVAE-ready model skeleton.
-   - Use `ObjectRegionEncoder` outputs as `c_global` and `r_region`.
-   - Define posterior `q(z | r_region, c_global)` and prior `p(z | c_global)`.
-   - Define a query decoder
+Completed:
 
-     ```text
-     f(query_xyz, query_normal, c_global, z) -> point affordance logit
-     ```
+- Done: Added strict high-contact region extraction and visualization tools.
+- Done: Added `GrabContactRegionDataset` and explicit region batch collation.
+- Done: Added placeholder PointNet-style object / region encoders.
+- Done: Added the first CVAE-ready model skeleton:
 
-2. Keep training losses minimal for the first pass.
-   - Start with point-level positive calibration on sampled query points and
-     region-aware ranking hooks.
-   - Leave region matching / smoothness losses as explicit extension points.
-   - Do not integrate with `offline_baseline` yet.
+  ```text
+  q(z | r_region, c_global)
+  p(z | c_global)
+  f(query_xyz, query_normal, c_global, z) -> point affordance logit
+  ```
 
-Acceptance criteria:
-
-- Done: A batch from `GrabContactRegionDataset` can pass through object and region
-  encoders on CPU and CUDA when available.
-- Done: Encoder outputs have stable shape `(B, D)` and finite values.
-- Done: The explicit collate path keeps variable-length region metadata out of
-  the model tensor stack.
 - Done: Organized utility modules into `utils/datasets/`, `utils/models/`,
   `utils/analysis/`, and `utils/common/`.
+
+Current development target:
+
+```text
+CVAE skeleton + region dataset -> minimal trainable region-conditioned affordance model
+```
+
+Next implementation tasks:
+
+1. Add minimal CVAE losses.
+   - Point-level affordance calibration on sampled query points.
+   - KL divergence between `q(z | r_region, c_global)` and `p(z | c_global)`.
+   - Optional ranking hook for observed high-contact query points vs weak
+     unlabeled query points.
+   - Keep region matching and smoothness losses as explicit later extensions.
+2. Add the first training entry point.
+   - Proposed script: `train_region_cvae.py`.
+   - Use `GrabContactRegionDataset` with explicit collate.
+   - Train only the region-conditioned dense affordance CVAE.
+   - Save `metrics.jsonl`, `model.pt`, and `summary.json`.
+3. Add lightweight validation.
+   - Track reconstruction / affordance loss, KL loss, and basic top-k recovery
+     on sampled validation queries.
+   - Keep validation sampled and cheap; dense export can be a later tool.
+4. Update docs after implementation.
+   - Mark completed tasks in this plan.
+   - Add README usage only for the new training entry point and important
+     parameters.
 
 Note: the current encoder is a placeholder; the plan keeps a clean path for a
 later standard PointNet++ backend without changing the dataset contract.
