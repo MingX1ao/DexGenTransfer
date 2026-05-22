@@ -13,3 +13,10 @@ from .patch_sampling import (
     sample_local_patch,
     sample_surface_queries,
 )
+from .region_dataset import GrabContactRegionDataset, GrabRegionIndex
+from .region_extraction import (
+    ContactRegion,
+    RegionExtractionResult,
+    extract_high_contact_regions,
+    select_high_contact_vertices,
+)

@@ -1,6 +1,6 @@
 # Dense Contact Plan
 
-Status date: 2026-05-20.
+Status date: 2026-05-22.
 
 This directory tracks the next research direction after
 `code/offline_baseline`: learning a transferable representation of sparse
@@ -224,6 +224,138 @@ Decision criterion:
 - If same-object works but leave-object-out fails, the representation is likely
   encoding object-specific memorization rather than reusable contact structure.
 
+## Region-Supervised Dense Affordance Field
+
+The next modeling target is not a hard point-level contact classifier and not
+only a region classifier. The target is a dense object-surface affordance field
+whose supervision is organized around observed high-contact regions:
+
+```text
+given object geometry O and latent contact mode z:
+  f(surface point p, local geometry, O, z) -> point-level contact affordance
+```
+
+High-contact regions are used to define positive evidence, latent modes, and
+training losses. The final artifact must still be a per-surface-point dense
+contact affordance map that can be consumed by downstream hand optimization.
+
+This distinction matters because the available heatmaps are sparse observations
+of contact, not dense labels of contactability:
+
+- `contact_frequency > 0` is positive evidence that a region was contacted.
+- `contact_frequency == 0` means unobserved or weakly supervised, not
+  physically ungraspable.
+- A single dense-contact region may be only one part of a grasp; true
+  graspability often depends on multiple opposing or complementary regions.
+- Human-contact data and robot-grasp data carry different embodiment and task
+  biases, so the representation should avoid treating either dataset as
+  complete ground truth.
+
+Preferred two-level training and prediction structure:
+
+```text
+region-level supervision:
+  observed high-contact components define positive contact evidence and modes
+
+point-level prediction:
+  every queried surface point receives affordance, confidence, and optional mode
+```
+
+The first useful version can extract high-contact regions from sparse heatmaps
+and learn how those regions relate to the full object shape. The decoder should
+then predict a dense affordance field over arbitrary surface queries. In short:
+
+```text
+learn from regions, predict points
+```
+
+### High-Contact Region Extraction
+
+Construct observed region samples from each object contact heatmap:
+
+- Select top-k or thresholded high-contact vertices from `contact_frequency`.
+- Group them into local surface regions with mesh adjacency or kNN connected
+  components.
+- For each region, collect a fixed-size region point cloud with positions,
+  normals, relative coordinates, and optional heatmap weights.
+- Keep region metadata such as object id, sample id, region size, heatmap mass,
+  centroid, normal statistics, and component connectivity.
+- Treat extracted regions as observed positive regions, not as exhaustive
+  annotations of all graspable regions.
+
+The extraction should produce region samples suitable for PointNet++ style
+encoding while preserving the point-level heatmap target for dense-field
+decoding:
+
+```text
+global object point cloud -> global shape feature c
+high-contact region point cloud -> observed region feature r
+surface query points -> dense affordance targets / ranking candidates
+```
+
+### CVAE Direction
+
+A conditional VAE is a plausible next model for dense contact affordance because
+the same object can support multiple contact regions or grasp modes. The
+intended factorization is:
+
+```text
+condition encoder:
+  PointNet++(whole object point cloud) -> c_global
+
+region encoder:
+  PointNet++(high-contact region point cloud) -> r_region
+
+posterior:
+  q(z | r_region, c_global)
+
+conditional prior:
+  p(z | c_global)
+
+decoder:
+  f(query point, query normal, c_global, z) -> point affordance, confidence
+```
+
+The latent variable `z` should represent a contact region or contact mode under
+the given object shape, not object identity alone. The decoder should remain
+queryable on arbitrary surface points so that generated regions can be exported
+as dense object-side affordance priors.
+
+Training should avoid a decoder that only reconstructs a sparse binary mask.
+Better supervision options:
+
+- Region reconstruction: generated high-affinity points should match observed
+  high-contact regions using Chamfer, soft nearest-neighbor matching, or an
+  EMD-style set loss.
+- Positive-unlabeled ranking: observed high-contact regions should score higher
+  than sampled unobserved regions from the same object by a margin.
+- Top-k region recovery: the generated field's top-k surface points should
+  overlap or lie near observed high-contact components.
+- Point-level affordance calibration: points inside observed high-contact
+  regions should receive high scores, while unlabeled points are weak or
+  relative constraints rather than hard negatives.
+- Smoothness: neighboring mesh or kNN vertices should not receive incoherent
+  scores unless the geometry changes sharply.
+- Weak negatives: regions far from every observed contact can be down-weighted
+  weak negatives, but zero-contact vertices should not be treated as hard
+  negatives.
+- KL regularization with annealing or free-bits to reduce posterior collapse.
+
+Plain binary cross-entropy over all vertices is a poor default for this stage
+because it over-penalizes unobserved but plausible regions and can encourage the
+model to reproduce dataset bias instead of learning transferable graspability.
+
+Evaluation should include:
+
+- Same-object and leave-object-out generated-region recovery.
+- Coverage of held-out observed high-contact regions by samples from `p(z | O)`.
+- Diversity across sampled `z` values on the same object.
+- Region-level top-k recall and neighborhood IoU.
+- Dense affordance quality on held-out surface points, especially top-k
+  recovery of observed contact regions.
+- Whether generated priors improve or at least do not degrade the downstream
+  hand optimization baseline once integration is attempted.
+
 ## Stage 2: Latent Contact Field
 
 After Stage 1 establishes a usable representation, learn a lower dimensional
@@ -240,13 +372,15 @@ decoder(surface point, z_surface, z_contact) -> dense contact field
 Candidate models:
 
 - Conditional VAE over contact fields.
+- Conditional VAE over extracted high-contact regions.
 - Latent diffusion over `z_contact`, not over raw mesh vertices.
 - Occupancy-field style decoder queried at arbitrary surface points.
 
 Preferred direction:
 
-- Encode object geometry and optional motion intent.
-- Generate one or more plausible dense contact fields.
+- Encode object geometry and optional motion intent as the condition.
+- Encode extracted dense-contact regions as observed contact modes.
+- Generate one or more plausible region-conditioned dense contact fields.
 - Decode continuously on sampled surface points, independent of mesh vertex
   count.
 
@@ -254,6 +388,8 @@ Outputs:
 
 - Mean contact prior.
 - Multiple sampled contact modes.
+- Point-level contact affordance and confidence.
+- Region-level aggregation for evaluating generated modes.
 - Uncertainty or variance field.
 
 Why latent generation instead of raw heatmap generation:
@@ -261,6 +397,9 @@ Why latent generation instead of raw heatmap generation:
 - Raw heatmaps have variable vertex counts and topology.
 - Direct diffusion on object vertices risks memorizing object identity.
 - A latent contact field can be queried densely and transferred across meshes.
+- A latent region model can represent multiple plausible contact modes instead
+  of collapsing them into one averaged heatmap, while still decoding to dense
+  point-level affordance.
 
 ## Stage 3: Integration With Offline Optimization
 
@@ -313,6 +452,99 @@ Build a standalone Stage 1 prototype in this directory:
 6. Export dense predicted heatmaps for a few samples for visual inspection.
 7. Add DexGraspNet distance supervision only after the GRAB training loop is
    stable and useful.
+
+Current next research milestone:
+
+1. Done: Extract high-contact region components from GRAB heatmaps.
+2. Encode whole-object point clouds and high-contact region point clouds with a
+   PointNet++ style backbone.
+3. Train a CVAE-style region-conditioned dense affordance model conditioned on
+   the whole object.
+4. Use region matching, positive-unlabeled ranking, top-k recovery, smoothness,
+   and KL losses instead of plain all-vertex BCE.
+5. Evaluate generated region coverage, dense point-level affordance quality,
+   diversity, and leave-object-out transfer before integrating with
+   `code/offline_baseline`.
+
+## Near-Term Work
+
+Completed data-layer milestone:
+
+```text
+GRAB contact_frequency -> high-contact connected components -> region samples
+```
+
+Done:
+
+- Added strict mesh-connected region extraction in `utils/region_extraction.py`.
+- Added `GrabContactRegionDataset` in `utils/region_dataset.py` for
+  object/region/query point sampling.
+- Added `extract_grab_contact_regions.py` for JSON statistics.
+- Added `export_grab_contact_regions.py` for qualitative PLY inspection.
+- User acceptance: passed for the first data-layer milestone.
+
+Current development target:
+
+```text
+fixed-size object / region point clouds -> reusable PointNet++ style features
+```
+
+The goal is to validate the feature extraction and batching interface before
+building the CVAE. This stage should produce deterministic tensor contracts and
+a small encoder module, not a full generative model.
+
+### Encoder Interface Tasks
+
+1. Add point-cloud encoder module.
+   - Create `utils/pointnet_encoders.py`.
+   - Implement a lightweight PointNet++ style interface for fixed-size point
+     sets returned by `GrabContactRegionDataset`.
+   - Inputs should support at least `xyz + normal`; optional scalar channels
+     such as region heatmap weight can be added explicitly.
+   - Output contract:
+
+     ```text
+     object_points, object_normals -> c_global: (B, D)
+     region_points, region_normals, optional weights -> r_region: (B, D)
+     ```
+
+2. Keep the first encoder implementation simple.
+   - Prefer a clear PointNet baseline first: per-point MLP, symmetric pooling,
+     MLP projection.
+   - Name the interface so a real PointNet++ set-abstraction backend can
+     replace it later without changing datasets or CVAE code.
+   - Do not hand-roll complex neighborhood / ball-query kernels. If a real
+     PointNet++ dependency is needed, install and use it explicitly.
+
+3. Add batch collation validation.
+   - Verify `GrabContactRegionDataset` works with `DataLoader(batch_size > 1)`.
+   - Ensure tensor keys have stable shapes for object points, region points,
+     query points, query targets, and metadata.
+   - Keep variable-length `region_vertex_indices` out of default batched model
+     input or collate it explicitly as metadata.
+
+4. Add an encoder inspection script.
+   - Proposed entry point: `inspect_region_encoder_batches.py`.
+   - Load a small region dataset split.
+   - Run one or more batches through the object and region encoders.
+   - Print JSON statistics for tensor shapes, feature norms, finite checks,
+     and batch metadata.
+   - This script validates the feature interface only; it should not train.
+
+5. Update docs after implementation.
+   - Mark completed items in this plan.
+   - Add README usage for the new inspection entry point.
+   - Document important parameters such as point counts, batch size, feature
+     dimension, and device.
+
+Acceptance criteria:
+
+- A batch from `GrabContactRegionDataset` can pass through object and region
+  encoders on CPU and CUDA when available.
+- Encoder outputs have stable shape `(B, D)` and finite values.
+- The default collate path does not break on variable-length region metadata.
+- The script reports enough information to decide whether the data interface is
+  ready for the CVAE stage.
 
 Do not modify `code/offline_baseline` until the dense prior is demonstrably
 useful on held-out samples.
