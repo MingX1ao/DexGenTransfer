@@ -1,22 +1,23 @@
 # Dense Contact
 
-This directory contains the Stage 1 prototype for learning local dense object-surface contact priors.
+This directory contains the Stage 1 prototype for learning region-supervised
+dense object-surface contact affordance priors.
 
-The current implementation focuses on GRAB contact-map supervision and trains a small local patch scorer:
+The current implementation focuses on GRAB contact-map supervision and trains a
+region-conditioned CVAE:
 
 ```text
-local object surface patch -> contact score
+whole object + high-contact region + surface queries -> dense affordance logits
 ```
 
 The model does not generate hand poses and does not run hand optimization. Its output is intended to become a dense per-surface-point contact prior for later integration.
 
 ## Current Structure
 
-- `train_patch_contact.py`: GRAB local patch training entry point.
-- `extract_grab_contact_regions.py`: high-contact region extraction inspection entry point.
-- `export_grab_contact_regions.py`: high-contact region qualitative PLY export entry point.
+- `train_region_cvae.py`: region-conditioned dense affordance CVAE training entry point.
+- `export_grab_contact_regions.py`: qualitative PLY export for checking extracted high-contact regions.
 - `utils/datasets/`: GRAB/DexGraspNet loaders and dataset wrappers.
-- `utils/models/`: patch scorer, PointNet-style encoders, and CVAE skeletons.
+- `utils/models/`: PointNet-style encoders and CVAE skeletons.
 - `utils/analysis/`: dense evaluation and high-contact region extraction.
 - `utils/common/`: metrics, sampling helpers, and validation utilities.
 
@@ -25,47 +26,44 @@ The model does not generate hand poses and does not run hand optimization. Its o
 - GRAB exports: `data/contactmap/GRAB/data_extract`
 - DexGraspNet raw distances: `data/contactmap/DexGraspNet/contact_distance_npz`
 
-Only GRAB is currently used by `train_patch_contact.py`. DexGraspNet loaders are kept for later distance-supervision training.
+Only GRAB is currently used by the training scripts. DexGraspNet loaders are
+kept for later distance-supervision training.
 
-## Region Extraction Inspection
+## Training
 
 Run commands from the repository root.
 
-```bash
-python code/dense_contact/extract_grab_contact_regions.py \
-  --grab-root data/contactmap/GRAB/data_extract \
-  --max-samples 32 \
-  --topk-ratio 0.05 \
-  --min-region-vertices 8 \
-  --output-json outputs/dense_contact/region_inspection/summary.json
-```
+Current region-conditioned CVAE entry point:
 
-This script validates the region-supervised dense-affordance data abstraction.
-It does not train a model.
+```bash
+python code/dense_contact/train_region_cvae.py \
+  --device cuda \
+  --epochs 20 \
+  --batch-size 8 \
+  --object-point-count 2048 \
+  --region-point-count 256 \
+  --query-point-count 2048 \
+  --topk-ratio 0.05 \
+  --min-region-vertices 8
+```
 
 Important parameters:
 
-- `--grab-root`: GRAB contact-map export root.
-- `--topk-ratio`: fraction of object vertices considered high-contact. Only
-  vertices with `contact_frequency > 0` are eligible.
-- `--threshold`: optional absolute `contact_frequency` threshold. When set, it
-  replaces top-k selection.
-- `--min-region-vertices`: connected components smaller than this are counted
-  as dropped tiny regions.
-- `--max-samples`: optional number of GRAB samples to inspect.
-- `--start-index`: first GRAB sample index for inspection slices.
-- `--output-json`: optional path for the full JSON summary.
+- `--topk-ratio`: fraction of object vertices selected from positive
+  `contact_frequency > 0` vertices when extracting high-contact regions.
+- `--min-region-vertices`: minimum mesh-connected high-contact component size.
+- `--object-point-count`: sampled whole-object points per region example.
+- `--region-point-count`: sampled points from the high-contact region.
+- `--query-point-count`: sampled surface points decoded into dense affordance
+  logits.
+- `--kl-weight`: KL weight between posterior and object-conditioned prior.
+- `--positive-weight`: BCE weight applied to positive query points.
+- `--ranking-weight`: optional positive-unlabeled ranking loss weight.
 
-The script reports sample count, extracted region count, dropped tiny
-components, vertices per region, heatmap mass per region, per-object region
-counts, and per-sample region details. 
+## Region Export
 
-The script does not materialize a training dataset; training datasets call the
-region extraction utilities online through `GrabContactRegionDataset`.
-
-## Region Visualization Export
-
-Run commands from the repository root.
+Use this only to inspect whether the current high-contact region rule is
+reasonable for a GRAB sample.
 
 ```bash
 python code/dense_contact/export_grab_contact_regions.py \
@@ -77,79 +75,34 @@ python code/dense_contact/export_grab_contact_regions.py \
   --output-dir outputs/dense_contact/region_exports
 ```
 
-This script exports PLY files for qualitative inspection of the region
-extraction rule. It uses the same extraction logic as
-`GrabContactRegionDataset`, but it does not materialize a training dataset.
+The export folder contains `regions_combined.ply`, `heatmap_reference.ply`,
+one `region_XX.ply` per selected region, and `metadata.json`.
 
 Important parameters:
 
-- `--sample-index`: GRAB sample index to visualize.
-- `--topk-ratio`: fraction of all object vertices selected from the positive
-  `contact_frequency > 0` set by descending contact frequency.
-- `--threshold`: optional absolute `contact_frequency` threshold. When set, it
-  replaces top-k selection and still excludes zero-contact vertices.
-- `--min-region-vertices`: connected components smaller than this are omitted.
+- `--sample-index`: GRAB sample index to export.
+- `--topk-ratio`: fraction of positive `contact_frequency > 0` vertices
+  selected by descending contact frequency.
+- `--threshold`: optional absolute contact-frequency cutoff; when set it
+  replaces top-k selection while still excluding zero-contact vertices.
+- `--min-region-vertices`: minimum mesh-connected high-contact component size.
 - `--max-regions`: optional cap after sorting regions by heatmap mass.
 - `--output-dir`: root directory for the sample export folder.
 
-Each export folder contains:
-
-- `regions_combined.ply`: gray object points plus colored high-contact
-  connected components.
-- `heatmap_reference.ply`: all object points colored by raw GRAB
-  `contact_frequency`.
-- `region_XX.ply`: one PLY per extracted region.
-- `metadata.json`: extraction parameters, region counts, colors, and region
-  statistics.
-
-## Training
-
-Run commands from the repository root.
-
-```bash
-python code/dense_contact/train_patch_contact.py \
-  --device cuda \
-  --epochs 50 \
-  --queries-per-sample 4096 \
-  --val-queries-per-sample 1024 \
-  --max-val-samples 32 \
-  --patch-size 32 \
-  --num-workers 8
-```
-
-Per epoch semantics:
-
-- One training step corresponds to one GRAB sample.
-- Each training step samples `--queries-per-sample` surface query vertices from that sample.
-- Each query builds a local patch of `--patch-size` nearest surface vertices on GPU.
-- One validation step corresponds to one held-out GRAB sample.
-- Each validation step samples `--val-queries-per-sample` query vertices.
-- Each epoch validates at most `--max-val-samples` held-out samples.
-
-The local patch feature is:
-
-```text
-relative_xyz + normal_xyz
-```
-
-so the model input shape per training step is:
-
-```text
-(queries_per_sample, patch_size, 6)
-```
-
 ## Model
 
-`LocalPatchContactRegressor` uses a PointNet-style encoder:
+`RegionConditionedAffordanceCVAE` uses:
 
-1. Apply an MLP to each patch point.
-2. Max-pool over patch points.
-3. Decode one scalar contact logit for the query surface point.
+1. A placeholder PointNet-style encoder for whole-object points.
+2. A placeholder PointNet-style encoder for high-contact region points.
+3. A posterior `q(z | r_region, c_global)`.
+4. An object-conditioned prior `p(z | c_global)`.
+5. A query decoder for dense point-level affordance logits.
 
-The training target is GRAB `contact_frequency` at the sampled query vertex. The loss is:
+The first training loss is intentionally minimal:
 
 ```text
-binary_cross_entropy_with_logits(logit, contact_frequency)
+weighted BCE on sampled query targets + KL(q || p) + optional ranking hook
 ```
 
 `contact_frequency > 0` is treated as positive evidence of observed contact. Zero-frequency vertices are weak/unlabeled negatives, not guaranteed true negatives.
@@ -165,13 +118,13 @@ Each run writes:
 The default output root is:
 
 ```text
-outputs/dense_contact/train_patch_contact
+outputs/dense_contact/train_region_cvae
 ```
 
 ## Performance Notes
 
-- Local patch construction is GPU-only in the training script.
-- GRAB object geometry is cached on GPU by `object_id` after first use.
-- Mixed precision is intentionally not used.
-- `--use-compile` enables `torch.compile` if available.
-- Increasing `--queries-per-sample` increases GPU work per training sample.
+- Region extraction happens when `GrabContactRegionDataset` builds its region
+  index.
+- Use `--max-train-samples` and `--max-val-samples` for small debugging runs.
+- The current encoder is a placeholder and is expected to be replaced by a
+  standard PointNet++ backend later.

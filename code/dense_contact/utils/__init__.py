@@ -28,11 +28,9 @@ from .datasets import (
     load_grab_sample,
 )
 from .models import (
-    LocalPatchContactRegressor,
     ObjectRegionEncoder,
     PointNetEncoder,
     RegionConditionedAffordanceCVAE,
     RegionConditionedAffordanceCVAEOutput,
-    SurfacePatchEncoder,
 )
-
+from .training import RegionCVAELoss, compute_region_cvae_loss, gaussian_kl_divergence

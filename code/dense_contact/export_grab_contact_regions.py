@@ -29,34 +29,18 @@ REGION_COLORS = np.asarray(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Export high-contact GRAB regions as PLY files.")
-    parser.add_argument(
-        "--grab-root",
-        type=Path,
-        default=Path("data/contactmap/GRAB/data_extract"),
-        help="Path to canonical GRAB contact-map exports.",
-    )
-    parser.add_argument("--sample-index", type=int, default=0, help="GRAB sample index to export.")
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=Path("outputs/dense_contact/region_exports"),
-        help="Directory for PLY and metadata outputs.",
-    )
+    parser.add_argument("--grab-root", type=Path, default=Path("data/contactmap/GRAB/data_extract"))
+    parser.add_argument("--sample-index", type=int, default=0)
+    parser.add_argument("--output-dir", type=Path, default=Path("outputs/dense_contact/region_exports"))
     parser.add_argument("--topk-ratio", type=float, default=0.05)
     parser.add_argument("--threshold", type=float, default=None)
     parser.add_argument("--min-region-vertices", type=int, default=8)
-    parser.add_argument(
-        "--max-regions",
-        type=int,
-        default=None,
-        help="Optional cap after sorting regions by heatmap mass.",
-    )
+    parser.add_argument("--max-regions", type=int, default=None)
     return parser
 
 
 def main() -> None:
-    summary = run(build_arg_parser().parse_args())
-    print(json.dumps(summary, indent=2))
+    print(json.dumps(run(build_arg_parser().parse_args()), indent=2))
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
@@ -87,6 +71,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     metadata_path = export_dir / "metadata.json"
     _write_combined_region_cloud(combined_path, sample.obj_points, regions)
     _write_heatmap_reference_cloud(heatmap_path, sample.obj_points, sample.target_heatmap)
+
     region_files = []
     for region_index, region in enumerate(regions):
         region_path = export_dir / f"region_{region_index:02d}.ply"
@@ -111,11 +96,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "heatmap_reference": heatmap_path.name,
             "region_files": region_files,
         },
-        "visualization_notes": {
-            "regions_combined": "Gray points are object vertices; colored points are exported high-contact regions.",
-            "heatmap_reference": "Object vertices colored by raw GRAB contact_frequency.",
-            "region_files": "Each file contains one high-contact connected component.",
-        },
         "regions": [_region_metadata(region_index, region) for region_index, region in enumerate(regions)],
     }
     metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
@@ -127,14 +107,16 @@ def _write_combined_region_cloud(
     object_points: np.ndarray,
     regions: list[ContactRegion],
 ) -> None:
-    object_colors = np.tile(np.array([[155, 155, 155, 255]], dtype=np.uint8), (object_points.shape[0], 1))
     vertices = [object_points.astype(np.float32, copy=False)]
-    colors = [object_colors]
+    colors = [
+        np.tile(
+            np.array([[155, 155, 155, 255]], dtype=np.uint8),
+            (object_points.shape[0], 1),
+        )
+    ]
     for region_index, region in enumerate(regions):
         vertices.append(object_points[region.vertex_indices].astype(np.float32, copy=False))
-        colors.append(
-            np.tile(_region_color(region_index), (region.vertex_count, 1))
-        )
+        colors.append(np.tile(_region_color(region_index), (region.vertex_count, 1)))
     _write_point_cloud(path, np.concatenate(vertices, axis=0), np.concatenate(colors, axis=0))
 
 
@@ -153,16 +135,11 @@ def _write_heatmap_reference_cloud(
     object_points: np.ndarray,
     contact_frequency: np.ndarray,
 ) -> None:
-    _write_point_cloud(
-        path,
-        object_points.astype(np.float32, copy=False),
-        _heatmap_to_rgba(contact_frequency),
-    )
+    _write_point_cloud(path, object_points.astype(np.float32, copy=False), _heatmap_to_rgba(contact_frequency))
 
 
 def _write_point_cloud(path: Path, vertices: np.ndarray, colors: np.ndarray) -> None:
-    cloud = trimesh.points.PointCloud(vertices=vertices, colors=colors)
-    cloud.export(path)
+    trimesh.points.PointCloud(vertices=vertices, colors=colors).export(path)
 
 
 def _heatmap_to_rgba(heatmap: np.ndarray) -> np.ndarray:

@@ -483,6 +483,9 @@ Completed:
 
 - Done: Organized utility modules into `utils/datasets/`, `utils/models/`,
   `utils/analysis/`, and `utils/common/`.
+- Done: Removed the non-primary JSON inspection entry script after acceptance.
+- Done: Kept `export_grab_contact_regions.py` for qualitative PLY checks of
+  extracted high-contact regions.
 
 Current development target:
 
@@ -492,25 +495,46 @@ CVAE skeleton + region dataset -> minimal trainable region-conditioned affordanc
 
 Next implementation tasks:
 
-1. Add minimal CVAE losses.
+1. Done: Add minimal CVAE losses.
    - Point-level affordance calibration on sampled query points.
    - KL divergence between `q(z | r_region, c_global)` and `p(z | c_global)`.
    - Optional ranking hook for observed high-contact query points vs weak
      unlabeled query points.
    - Keep region matching and smoothness losses as explicit later extensions.
-2. Add the first training entry point.
-   - Proposed script: `train_region_cvae.py`.
+2. Done: Add the first training entry point.
+   - Script: `train_region_cvae.py`.
    - Use `GrabContactRegionDataset` with explicit collate.
    - Train only the region-conditioned dense affordance CVAE.
    - Save `metrics.jsonl`, `model.pt`, and `summary.json`.
-3. Add lightweight validation.
+3. Done: Add lightweight validation.
    - Track reconstruction / affordance loss, KL loss, and basic top-k recovery
      on sampled validation queries.
    - Keep validation sampled and cheap; dense export can be a later tool.
-4. Update docs after implementation.
+4. Done: Update docs after implementation.
    - Mark completed tasks in this plan.
-   - Add README usage only for the new training entry point and important
+   - Added README usage only for the new training entry point and important
      parameters.
+
+Next development target:
+
+```text
+short controlled CVAE runs -> decide whether the current supervision is useful
+```
+
+Next implementation / experiment tasks:
+
+1. Run short CPU/GPU smoke tests and one small CUDA training run.
+   - Confirm `train_region_cvae.py` runs with the intended interpreter and GPU.
+   - Record whether training loss, KL, AUPRC, and top-k recall are finite and
+     non-degenerate.
+2. Inspect whether the model collapses.
+   - Watch for near-zero KL, constant logits, or unchanged top-k recall.
+   - If collapse appears, adjust KL weight, positive weighting, and ranking
+     weight before adding more model complexity.
+3. Add only necessary diagnostics to the training output.
+   - Prefer metrics already written to `metrics.jsonl`.
+   - Do not add extra standalone inspection scripts unless they become the main
+     workflow.
 
 Note: the current encoder is a placeholder; the plan keeps a clean path for a
 later standard PointNet++ backend without changing the dataset contract.
