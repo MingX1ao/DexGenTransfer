@@ -9,8 +9,8 @@ from typing import Any
 
 from tqdm import tqdm
 
+from utils.analysis import extract_high_contact_regions
 from utils.datasets import GrabContactMapDataset
-from utils.region_extraction import extract_high_contact_regions
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

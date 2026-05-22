@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 import trimesh
 
-from .validation import validate_finite_scalar, validate_numpy_array
+from ..common.validation import validate_finite_scalar, validate_numpy_array
 
 
 @dataclass(frozen=True)

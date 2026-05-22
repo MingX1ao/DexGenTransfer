@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import trimesh
 
-from .validation import validate_numpy_array
+from ..common.validation import validate_numpy_array
 
 
 @dataclass(frozen=True)

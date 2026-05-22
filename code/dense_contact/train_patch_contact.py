@@ -13,10 +13,9 @@ from torch import nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from utils.datasets import GrabContactMapDataset
-from utils.metrics import binary_auprc, pearson_correlation, topk_recall
+from utils.datasets import GrabContactMapDataset, GrabQueryDataset
+from utils.common import binary_auprc, pearson_correlation, topk_recall
 from utils.models import LocalPatchContactRegressor
-from utils.patch_dataset import GrabQueryDataset
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

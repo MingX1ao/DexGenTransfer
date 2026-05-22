@@ -490,6 +490,8 @@ Acceptance criteria:
 - Done: Encoder outputs have stable shape `(B, D)` and finite values.
 - Done: The explicit collate path keeps variable-length region metadata out of
   the model tensor stack.
+- Done: Organized utility modules into `utils/datasets/`, `utils/models/`,
+  `utils/analysis/`, and `utils/common/`.
 
 Note: the current encoder is a placeholder; the plan keeps a clean path for a
 later standard PointNet++ backend without changing the dataset contract.

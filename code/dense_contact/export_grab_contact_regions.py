@@ -8,8 +8,8 @@ from typing import Any
 import numpy as np
 import trimesh
 
+from utils.analysis import ContactRegion, extract_high_contact_regions
 from utils.datasets import GrabContactMapDataset
-from utils.region_extraction import ContactRegion, extract_high_contact_regions
 
 
 REGION_COLORS = np.asarray(

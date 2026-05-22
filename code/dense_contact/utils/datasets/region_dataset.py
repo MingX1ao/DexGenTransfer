@@ -8,7 +8,7 @@ import torch
 from torch.utils.data import Dataset
 
 from .datasets import GrabContactMapDataset
-from .region_extraction import ContactRegion, extract_high_contact_regions
+from ..analysis.region_extraction import ContactRegion, extract_high_contact_regions
 
 
 @dataclass(frozen=True)

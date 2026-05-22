@@ -1,27 +1,38 @@
+from .analysis import (
+    ContactRegion,
+    RegionExtractionResult,
+    evaluate_surface_sample,
+    extract_high_contact_regions,
+    predict_surface_scores,
+    select_high_contact_vertices,
+)
+from .common import (
+    binary_auprc,
+    pearson_correlation,
+    sample_local_patch,
+    sample_surface_queries,
+    topk_recall,
+    validate_finite_scalar,
+    validate_numpy_array,
+    validate_torch_tensor,
+)
 from .datasets import (
     CanonicalSurfaceContactSample,
     DexGraspNetContactDistanceDataset,
     GrabContactMapDataset,
+    GrabContactRegionDataset,
+    GrabQueryDataset,
+    GrabRegionIndex,
+    collate_grab_contact_region_batch,
     load_dex_sample,
     load_grab_sample,
 )
-from .evaluation import evaluate_surface_sample, predict_surface_scores
-from .metrics import binary_auprc, pearson_correlation, topk_recall
-from .models import LocalPatchContactRegressor, SurfacePatchEncoder
-from .pointnet_encoders import ObjectRegionEncoder, PointNetEncoder
-from .patch_dataset import GrabQueryDataset
-from .patch_sampling import (
-    sample_local_patch,
-    sample_surface_queries,
+from .models import (
+    LocalPatchContactRegressor,
+    ObjectRegionEncoder,
+    PointNetEncoder,
+    RegionConditionedAffordanceCVAE,
+    RegionConditionedAffordanceCVAEOutput,
+    SurfacePatchEncoder,
 )
-from .region_dataset import (
-    GrabContactRegionDataset,
-    GrabRegionIndex,
-    collate_grab_contact_region_batch,
-)
-from .region_extraction import (
-    ContactRegion,
-    RegionExtractionResult,
-    extract_high_contact_regions,
-    select_high_contact_vertices,
-)
+

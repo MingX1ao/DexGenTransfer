@@ -5,9 +5,9 @@ from typing import Any
 import numpy as np
 import torch
 
-from .datasets import CanonicalSurfaceContactSample
-from .metrics import binary_auprc, pearson_correlation, topk_recall
-from .patch_sampling import sample_local_patch
+from ..datasets.datasets import CanonicalSurfaceContactSample
+from ..common.metrics import binary_auprc, pearson_correlation, topk_recall
+from ..common.patch_sampling import sample_local_patch
 
 
 @torch.no_grad()

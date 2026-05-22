@@ -15,16 +15,10 @@ The model does not generate hand poses and does not run hand optimization. Its o
 - `train_patch_contact.py`: GRAB local patch training entry point.
 - `extract_grab_contact_regions.py`: high-contact region extraction inspection entry point.
 - `export_grab_contact_regions.py`: high-contact region qualitative PLY export entry point.
-- `utils/datasets.py`: canonical loaders for GRAB and DexGraspNet files.
-- `utils/patch_dataset.py`: sample-level GRAB query dataset.
-- `utils/region_extraction.py`: mesh-connected high-contact region extraction.
-- `utils/region_dataset.py`: GRAB region-supervised dense-affordance dataset.
-- `utils/pointnet_encoders.py`: lightweight PointNet-style object and region encoders.
-- `utils/models.py`: PointNet-style local patch contact regressor.
-- `utils/evaluation.py`: dense surface prediction helpers.
-- `utils/metrics.py`: AUPRC, top-k recall, and correlation metrics.
-- `utils/patch_sampling.py`: surface query and local patch helpers.
-- `utils/validation.py`: lightweight validation helpers.
+- `utils/datasets/`: GRAB/DexGraspNet loaders and dataset wrappers.
+- `utils/models/`: patch scorer, PointNet-style encoders, and CVAE skeletons.
+- `utils/analysis/`: dense evaluation and high-contact region extraction.
+- `utils/common/`: metrics, sampling helpers, and validation utilities.
 
 ## Data Paths
 
@@ -66,8 +60,8 @@ The script reports sample count, extracted region count, dropped tiny
 components, vertices per region, heatmap mass per region, per-object region
 counts, and per-sample region details. 
 
-The script does not materialize a training dataset; training datasets call
-utils.region_extraction online through GrabContactRegionDataset.
+The script does not materialize a training dataset; training datasets call the
+region extraction utilities online through `GrabContactRegionDataset`.
 
 ## Region Visualization Export
 
