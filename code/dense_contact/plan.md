@@ -145,6 +145,10 @@ Each source should be interpreted with its own supervision semantics:
   be defined later by thresholding, soft weighting, or aggregation across
   grasps.
 
+## More Dataset
+
+Download DexYCB, OakInk and OakInKv2. Make an GRAB-like conatct dataset of both of them. Waiting to be downloaded.
+
 ## Stage 1: Local Surface Contact Representation
 
 First build a simple supervised model on surface patches and dense surface
