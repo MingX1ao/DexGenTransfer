@@ -35,6 +35,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--feature-dim", type=int, default=None)
     parser.add_argument("--latent-dim", type=int, default=None)
     parser.add_argument("--hidden-dim", type=int, default=None)
+    parser.add_argument("--local-neighbor-count", type=int, default=None)
+    parser.add_argument("--local-feature-dim", type=int, default=None)
     parser.add_argument("--decode-mode", choices=("posterior", "prior"), default="posterior")
     parser.add_argument("--batch-size", type=int, default=8192)
     parser.add_argument("--topk-min-count", type=int, default=32)
@@ -82,6 +84,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         feature_dim=config["feature_dim"],
         latent_dim=config["latent_dim"],
         hidden_dim=config["hidden_dim"],
+        local_neighbor_count=config["local_neighbor_count"],
+        local_feature_dim=config["local_feature_dim"],
     ).to(device)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
@@ -109,6 +113,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         affordance=scores.astype(np.float32, copy=False),
         target_heatmap=sample.target_heatmap.astype(np.float32, copy=False),
         region_vertex_indices=condition["region_vertex_indices"].numpy().astype(np.int64, copy=False),
+        normalization_center=condition["normalization_center"].numpy().astype(np.float32, copy=False),
+        normalization_scale=np.asarray(condition["normalization_scale"].item(), dtype=np.float32),
     )
     metrics = _compute_metrics(sample.target_heatmap, scores, config["topk_ratio"], args.topk_min_count)
     metadata = {
@@ -148,11 +154,14 @@ def _predict_full_surface_scores(
     region_points = condition["region_points"].unsqueeze(0).to(device)
     region_normals = condition["region_normals"].unsqueeze(0).to(device)
     region_mask = condition["region_mask"].unsqueeze(0).to(device)
+    center = condition["normalization_center"].numpy()
+    scale = float(condition["normalization_scale"])
+    normalized_points = ((points - center[None, :]) / scale).astype(np.float32)
     all_scores: list[np.ndarray] = []
     use_posterior = decode_mode == "posterior"
     for start in tqdm(range(0, points.shape[0], batch_size), desc="decode surface"):
         stop = min(points.shape[0], start + batch_size)
-        query_points = torch.from_numpy(points[start:stop]).unsqueeze(0).to(device)
+        query_points = torch.from_numpy(normalized_points[start:stop]).unsqueeze(0).to(device)
         query_normals = torch.from_numpy(normals[start:stop]).unsqueeze(0).to(device)
         output = model(
             object_points,
@@ -188,6 +197,16 @@ def _resolve_config(args: argparse.Namespace, train_args: dict[str, Any]) -> dic
         "feature_dim": _arg_or_checkpoint(args.feature_dim, train_args, "feature_dim"),
         "latent_dim": _arg_or_checkpoint(args.latent_dim, train_args, "latent_dim"),
         "hidden_dim": _arg_or_checkpoint(args.hidden_dim, train_args, "hidden_dim"),
+        "local_neighbor_count": _arg_or_checkpoint(
+            args.local_neighbor_count,
+            train_args,
+            "local_neighbor_count",
+        ),
+        "local_feature_dim": _arg_or_checkpoint(
+            args.local_feature_dim,
+            train_args,
+            "local_feature_dim",
+        ),
     }
 
 

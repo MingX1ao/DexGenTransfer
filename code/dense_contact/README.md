@@ -47,6 +47,7 @@ python code/dense_contact/train_region_cvae.py \
   --max-regions-per-sample 8 \
   --region-point-count 256 \
   --query-point-count 2048 \
+  --local-neighbor-count 32 \
   --topk-ratio 0.05 \
   --min-region-vertices 8
 ```
@@ -66,6 +67,8 @@ Important parameters:
 - `--region-point-count`: sampled points per high-contact region.
 - `--query-point-count`: sampled surface points decoded into dense affordance
   logits.
+- `--local-neighbor-count`: number of sampled object points used by the
+  query-local PointNet++ style geometry encoder.
 - `--kl-weight`: KL weight between posterior and object-conditioned prior.
 - `--positive-weight`: BCE weight applied to positive query points.
 - `--ranking-weight`: optional positive-unlabeled ranking loss weight.
@@ -129,7 +132,9 @@ Important parameters:
    followed by masked pooling over the region set from the same contact map.
 3. A posterior `q(z | r_region_set, c_global)`.
 4. An object-conditioned prior `p(z | c_global)`.
-5. A query decoder for dense point-level affordance logits.
+5. A query-local PointNet++ style encoder that gathers nearest sampled object
+   points around each query and encodes relative coordinates plus normals.
+6. A query decoder for dense point-level affordance logits.
 
 The first training loss is intentionally minimal:
 
@@ -160,6 +165,8 @@ outputs/dense_contact/train_region_cvae
 
 ## Performance Notes
 
+- Model inputs use per-object bbox center/scale normalization; exported PLY/NPZ
+  files keep original object coordinates and record normalization parameters.
 - Region extraction happens when `GrabContactRegionSetDataset` builds one
   region-set example per contact map. The dataset shows a build progress bar
   and caches extracted region vertex indices under `--region-cache-dir`.

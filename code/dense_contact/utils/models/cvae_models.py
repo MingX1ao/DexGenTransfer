@@ -29,12 +29,23 @@ class RegionConditionedAffordanceCVAE(nn.Module):
         feature_dim: int = 128,
         latent_dim: int = 32,
         hidden_dim: int = 128,
+        local_neighbor_count: int = 32,
+        local_feature_dim: int = 64,
     ) -> None:
         super().__init__()
+        if local_neighbor_count <= 0:
+            raise ValueError("local_neighbor_count must be positive")
+        self.local_neighbor_count = local_neighbor_count
         self.encoder = ObjectRegionEncoder(
             point_dim=point_dim,
             hidden_dim=hidden_dim,
             out_dim=feature_dim,
+        )
+        self.local_encoder = nn.Sequential(
+            nn.Linear(6, hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim, local_feature_dim),
+            nn.ReLU(inplace=True),
         )
         self.posterior_head = nn.Sequential(
             nn.Linear(feature_dim * 2, hidden_dim),
@@ -47,7 +58,7 @@ class RegionConditionedAffordanceCVAE(nn.Module):
             nn.Linear(hidden_dim, latent_dim * 2),
         )
         self.query_decoder = nn.Sequential(
-            nn.Linear(feature_dim + latent_dim + 6, hidden_dim),
+            nn.Linear(feature_dim + latent_dim + local_feature_dim + 6, hidden_dim),
             nn.ReLU(inplace=True),
             nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU(inplace=True),
@@ -97,7 +108,14 @@ class RegionConditionedAffordanceCVAE(nn.Module):
         else:
             latent = self._sample_latent(prior_mu, prior_logvar, sample_latent)
 
-        query_logits = self.decode_query(query_points, query_normals, c_global, latent)
+        query_logits = self.decode_query(
+            query_points,
+            query_normals,
+            object_points,
+            object_normals,
+            c_global,
+            latent,
+        )
         return RegionConditionedAffordanceCVAEOutput(
             query_logits=query_logits,
             posterior_mu=posterior_mu,
@@ -113,24 +131,64 @@ class RegionConditionedAffordanceCVAE(nn.Module):
         self,
         query_points: torch.Tensor,
         query_normals: torch.Tensor,
+        object_points: torch.Tensor,
+        object_normals: torch.Tensor,
         c_global: torch.Tensor,
         latent: torch.Tensor,
     ) -> torch.Tensor:
         validate_torch_tensor("query_points", query_points, ndim=3, last_dim=3)
         validate_torch_tensor("query_normals", query_normals, ndim=3, last_dim=3)
+        validate_torch_tensor("object_points", object_points, ndim=3, last_dim=3)
+        validate_torch_tensor("object_normals", object_normals, ndim=3, last_dim=3)
         validate_torch_tensor("c_global", c_global, ndim=2)
         validate_torch_tensor("latent", latent, ndim=2)
         if query_points.shape != query_normals.shape:
             raise ValueError("query_points and query_normals must have matching shape")
+        if object_points.shape != object_normals.shape:
+            raise ValueError("object_points and object_normals must have matching shape")
         if c_global.shape[0] != query_points.shape[0] or latent.shape[0] != query_points.shape[0]:
             raise ValueError("batch size mismatch between query tensors and latent features")
 
         query_input = torch.cat([query_points, query_normals], dim=-1)
+        local_features = self._encode_query_local_geometry(
+            query_points,
+            object_points,
+            object_normals,
+        )
         query_count = query_input.shape[1]
         global_expanded = c_global.unsqueeze(1).expand(-1, query_count, -1)
         latent_expanded = latent.unsqueeze(1).expand(-1, query_count, -1)
-        decoder_input = torch.cat([query_input, global_expanded, latent_expanded], dim=-1)
+        decoder_input = torch.cat(
+            [query_input, local_features, global_expanded, latent_expanded],
+            dim=-1,
+        )
         return self.query_decoder(decoder_input).squeeze(-1)
+
+    def _encode_query_local_geometry(
+        self,
+        query_points: torch.Tensor,
+        object_points: torch.Tensor,
+        object_normals: torch.Tensor,
+    ) -> torch.Tensor:
+        neighbor_count = min(self.local_neighbor_count, object_points.shape[1])
+        distances = torch.cdist(query_points, object_points)
+        neighbor_indices = torch.topk(
+            distances,
+            k=neighbor_count,
+            dim=-1,
+            largest=False,
+        ).indices
+        gather_indices = neighbor_indices.unsqueeze(-1).expand(-1, -1, -1, 3)
+        object_points_expanded = object_points.unsqueeze(1).expand(
+            -1, query_points.shape[1], -1, -1,
+        )
+        object_normals_expanded = object_normals.unsqueeze(1).expand_as(object_points_expanded)
+        neighbor_points = torch.gather(object_points_expanded, dim=2, index=gather_indices)
+        neighbor_normals = torch.gather(object_normals_expanded, dim=2, index=gather_indices)
+        relative_points = neighbor_points - query_points.unsqueeze(2)
+        local_input = torch.cat([relative_points, neighbor_normals], dim=-1)
+        local_point_features = self.local_encoder(local_input)
+        return local_point_features.max(dim=2).values
 
     @staticmethod
     def _split_params(params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

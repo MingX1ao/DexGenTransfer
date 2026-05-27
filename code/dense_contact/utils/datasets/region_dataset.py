@@ -81,10 +81,12 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
         entry = self.entries[index]
         sample = self.dataset[entry.sample_index]
         rng = np.random.default_rng(self.seed + index * 1_000_003)
+        center, scale = _normalization_params(sample.obj_points)
+        normalized_points = _normalize_points(sample.obj_points, center, scale)
 
         object_indices = _sample_indices(sample.obj_points.shape[0], self.object_point_count, rng)
         region_points, region_normals, region_weights, region_mask = self._sample_regions(
-            sample.obj_points,
+            normalized_points,
             sample.obj_normals,
             sample.target_heatmap,
             entry.regions,
@@ -97,13 +99,15 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
             "region_count": torch.tensor(len(entry.regions), dtype=torch.long),
             "object_id": sample.object_id,
             "sample_id": sample.sample_id,
-            "object_points": torch.from_numpy(sample.obj_points[object_indices]),
+            "normalization_center": torch.from_numpy(center),
+            "normalization_scale": torch.tensor(scale, dtype=torch.float32),
+            "object_points": torch.from_numpy(normalized_points[object_indices]),
             "object_normals": torch.from_numpy(sample.obj_normals[object_indices]),
             "region_points": torch.from_numpy(region_points),
             "region_normals": torch.from_numpy(region_normals),
             "region_weights": torch.from_numpy(region_weights),
             "region_mask": torch.from_numpy(region_mask),
-            "query_points": torch.from_numpy(sample.obj_points[query_indices]),
+            "query_points": torch.from_numpy(normalized_points[query_indices]),
             "query_normals": torch.from_numpy(sample.obj_normals[query_indices]),
             "query_indices": torch.from_numpy(query_indices.astype(np.int64, copy=False)),
             "query_targets": torch.from_numpy(
@@ -259,6 +263,14 @@ def collate_grab_contact_region_set_batch(batch: list[dict[str, Any]]) -> dict[s
         "region_count": torch.stack([item["region_count"] for item in batch], dim=0),
         "object_id": [item["object_id"] for item in batch],
         "sample_id": [item["sample_id"] for item in batch],
+        "normalization_center": torch.stack(
+            [item["normalization_center"] for item in batch],
+            dim=0,
+        ),
+        "normalization_scale": torch.stack(
+            [item["normalization_scale"] for item in batch],
+            dim=0,
+        ),
         "object_points": torch.stack([item["object_points"] for item in batch], dim=0),
         "object_normals": torch.stack([item["object_normals"] for item in batch], dim=0),
         "region_points": torch.stack([item["region_points"] for item in batch], dim=0),
@@ -284,6 +296,20 @@ def _region_metadata(region: ContactRegion) -> dict[str, Any]:
         "centroid": region.centroid.tolist(),
         "radius": region.radius,
     }
+
+
+def _normalization_params(points: np.ndarray) -> tuple[np.ndarray, float]:
+    bbox_min = np.min(points, axis=0)
+    bbox_max = np.max(points, axis=0)
+    center = ((bbox_min + bbox_max) * 0.5).astype(np.float32, copy=False)
+    scale = float(np.max(bbox_max - bbox_min))
+    if scale <= 0.0:
+        raise ValueError("Cannot normalize a degenerate point cloud")
+    return center, scale
+
+
+def _normalize_points(points: np.ndarray, center: np.ndarray, scale: float) -> np.ndarray:
+    return ((points - center[None, :]) / scale).astype(np.float32, copy=False)
 
 
 def _save_cached_regions(path: Path, regions: tuple[ContactRegion, ...]) -> None:
