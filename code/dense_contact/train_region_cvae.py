@@ -15,8 +15,8 @@ from tqdm import tqdm
 from utils.common import binary_auprc, topk_recall
 from utils.datasets import (
     GrabContactMapDataset,
-    GrabContactRegionDataset,
-    collate_grab_contact_region_batch,
+    GrabContactRegionSetDataset,
+    collate_grab_contact_region_set_batch,
 )
 from utils.models import RegionConditionedAffordanceCVAE
 from utils.training import compute_region_cvae_loss
@@ -37,6 +37,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--region-point-count", type=int, default=256)
     parser.add_argument("--query-point-count", type=int, default=2048)
     parser.add_argument("--positive-query-ratio", type=float, default=0.5)
+    parser.add_argument("--max-regions-per-sample", type=int, default=8)
     parser.add_argument("--topk-ratio", type=float, default=0.05)
     parser.add_argument("--threshold", type=float, default=None)
     parser.add_argument("--min-region-vertices", type=int, default=8)
@@ -55,8 +56,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("random-sample", "leave-object-out"),
         default="leave-object-out",
     )
-    parser.add_argument("--max-train-regions", type=int, default=None)
-    parser.add_argument("--max-val-regions", type=int, default=128)
+    parser.add_argument("--max-val-samples-eval", type=int, default=128)
     parser.add_argument("--max-train-samples", type=int, default=None)
     parser.add_argument("--max-val-samples", type=int, default=None)
     parser.add_argument("--topk-min-count", type=int, default=32)
@@ -90,8 +90,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         raise RuntimeError("Validation split is empty after max_val_samples")
     train_dataset = _make_region_dataset(args, train_indices, seed=args.seed)
     val_dataset = _make_region_dataset(args, val_indices, seed=args.seed + 10_000)
-    if args.max_train_regions is not None:
-        train_dataset.region_index = train_dataset.region_index[: args.max_train_regions]
 
     train_loader = DataLoader(
         train_dataset,
@@ -100,7 +98,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         num_workers=args.num_workers,
         pin_memory=device.type == "cuda",
         persistent_workers=args.num_workers > 0,
-        collate_fn=collate_grab_contact_region_batch,
+        collate_fn=collate_grab_contact_region_set_batch,
         drop_last=True,
     )
     val_loader = DataLoader(
@@ -110,7 +108,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         num_workers=args.num_workers,
         pin_memory=device.type == "cuda",
         persistent_workers=args.num_workers > 0,
-        collate_fn=collate_grab_contact_region_batch,
+        collate_fn=collate_grab_contact_region_set_batch,
         drop_last=False,
     )
 
@@ -145,8 +143,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "checkpoint_path": str(checkpoint_path),
         "train_sample_count": len(train_indices),
         "val_sample_count": len(val_indices),
-        "train_region_count": len(train_dataset),
-        "val_region_count": len(val_dataset),
+        "train_region_set_count": len(train_dataset),
+        "val_region_set_count": len(val_dataset),
         "history": history,
         "final": history[-1] if history else {},
     }
@@ -159,13 +157,14 @@ def _make_region_dataset(
     sample_indices: list[int],
     *,
     seed: int,
-) -> GrabContactRegionDataset:
-    return GrabContactRegionDataset(
+) -> GrabContactRegionSetDataset:
+    return GrabContactRegionSetDataset(
         str(args.grab_root),
         sample_indices=sample_indices,
         topk_ratio=args.topk_ratio,
         threshold=args.threshold,
         min_region_vertices=args.min_region_vertices,
+        max_regions_per_sample=args.max_regions_per_sample,
         object_point_count=args.object_point_count,
         region_point_count=args.region_point_count,
         query_point_count=args.query_point_count,
@@ -193,6 +192,7 @@ def _train_one_epoch(
             batch["object_normals"].to(device),
             batch["region_points"].to(device),
             batch["region_normals"].to(device),
+            batch["region_mask"].to(device),
             batch["query_points"].to(device),
             batch["query_normals"].to(device),
             sample_latent=True,
@@ -237,8 +237,8 @@ def _evaluate(
     labels: list[np.ndarray] = []
     scores: list[np.ndarray] = []
     max_batches = None
-    if args.max_val_regions is not None:
-        max_batches = max(1, int(np.ceil(args.max_val_regions / args.batch_size)))
+    if args.max_val_samples_eval is not None:
+        max_batches = max(1, int(np.ceil(args.max_val_samples_eval / args.batch_size)))
     for step, batch in enumerate(tqdm(loader, desc="validation", leave=False)):
         if max_batches is not None and step >= max_batches:
             break
@@ -247,6 +247,7 @@ def _evaluate(
             batch["object_normals"].to(device),
             batch["region_points"].to(device),
             batch["region_normals"].to(device),
+            batch["region_mask"].to(device),
             batch["query_points"].to(device),
             batch["query_normals"].to(device),
             sample_latent=False,

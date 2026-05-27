@@ -12,14 +12,13 @@ from ..analysis.region_extraction import ContactRegion, extract_high_contact_reg
 
 
 @dataclass(frozen=True)
-class GrabRegionIndex:
+class GrabRegionSetEntry:
     sample_index: int
-    region_index: int
-    region: ContactRegion
+    regions: tuple[ContactRegion, ...]
 
 
-class GrabContactRegionDataset(Dataset[dict[str, Any]]):
-    """Returns region-supervised dense-affordance samples from GRAB heatmaps."""
+class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
+    """Returns one region-set conditioned dense-affordance sample per contact map."""
 
     def __init__(
         self,
@@ -29,6 +28,7 @@ class GrabContactRegionDataset(Dataset[dict[str, Any]]):
         topk_ratio: float = 0.05,
         threshold: float | None = None,
         min_region_vertices: int = 8,
+        max_regions_per_sample: int = 8,
         object_point_count: int = 2048,
         region_point_count: int = 256,
         query_point_count: int = 2048,
@@ -41,6 +41,8 @@ class GrabContactRegionDataset(Dataset[dict[str, Any]]):
         )
         if not self.sample_indices:
             raise ValueError("sample_indices must not be empty")
+        if max_regions_per_sample <= 0:
+            raise ValueError("max_regions_per_sample must be positive")
         if object_point_count <= 0:
             raise ValueError("object_point_count must be positive")
         if region_point_count <= 0:
@@ -50,49 +52,49 @@ class GrabContactRegionDataset(Dataset[dict[str, Any]]):
         if not 0.0 <= positive_query_ratio <= 1.0:
             raise ValueError("positive_query_ratio must be in [0, 1]")
 
+        self.max_regions_per_sample = max_regions_per_sample
         self.object_point_count = object_point_count
         self.region_point_count = region_point_count
         self.query_point_count = query_point_count
         self.positive_query_ratio = positive_query_ratio
         self.seed = seed
-        self.region_index = self._build_region_index(
+        self.entries = self._build_entries(
             topk_ratio=topk_ratio,
             threshold=threshold,
             min_region_vertices=min_region_vertices,
         )
-        if not self.region_index:
-            raise RuntimeError("No high-contact regions extracted from the requested samples")
+        if not self.entries:
+            raise RuntimeError("No high-contact region sets extracted from the requested samples")
 
     def __len__(self) -> int:
-        return len(self.region_index)
+        return len(self.entries)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        entry = self.region_index[index]
+        entry = self.entries[index]
         sample = self.dataset[entry.sample_index]
         rng = np.random.default_rng(self.seed + index * 1_000_003)
 
         object_indices = _sample_indices(sample.obj_points.shape[0], self.object_point_count, rng)
-        region_local_indices = _sample_indices(
-            entry.region.vertex_count,
-            self.region_point_count,
+        region_points, region_normals, region_weights, region_mask = self._sample_regions(
+            sample.obj_points,
+            sample.obj_normals,
+            sample.target_heatmap,
+            entry.regions,
             rng,
-            weights=sample.target_heatmap[entry.region.vertex_indices],
         )
-        region_indices = entry.region.vertex_indices[region_local_indices]
         query_indices = self._sample_query_indices(sample.target_heatmap, rng)
 
         return {
             "sample_index": torch.tensor(entry.sample_index, dtype=torch.long),
-            "region_index": torch.tensor(entry.region_index, dtype=torch.long),
+            "region_count": torch.tensor(len(entry.regions), dtype=torch.long),
             "object_id": sample.object_id,
             "sample_id": sample.sample_id,
             "object_points": torch.from_numpy(sample.obj_points[object_indices]),
             "object_normals": torch.from_numpy(sample.obj_normals[object_indices]),
-            "region_points": torch.from_numpy(sample.obj_points[region_indices]),
-            "region_normals": torch.from_numpy(sample.obj_normals[region_indices]),
-            "region_weights": torch.from_numpy(
-                sample.target_heatmap[region_indices].astype(np.float32, copy=False)
-            ),
+            "region_points": torch.from_numpy(region_points),
+            "region_normals": torch.from_numpy(region_normals),
+            "region_weights": torch.from_numpy(region_weights),
+            "region_mask": torch.from_numpy(region_mask),
             "query_points": torch.from_numpy(sample.obj_points[query_indices]),
             "query_normals": torch.from_numpy(sample.obj_normals[query_indices]),
             "query_indices": torch.from_numpy(query_indices.astype(np.int64, copy=False)),
@@ -100,26 +102,22 @@ class GrabContactRegionDataset(Dataset[dict[str, Any]]):
                 sample.target_heatmap[query_indices].astype(np.float32, copy=False)
             ),
             "region_vertex_indices": torch.from_numpy(
-                entry.region.vertex_indices.astype(np.int64, copy=False)
+                np.concatenate([region.vertex_indices for region in entry.regions]).astype(
+                    np.int64,
+                    copy=False,
+                )
             ),
-            "region_metadata": {
-                "vertex_count": entry.region.vertex_count,
-                "heatmap_mass": entry.region.heatmap_mass,
-                "heatmap_mean": entry.region.heatmap_mean,
-                "heatmap_peak": entry.region.heatmap_peak,
-                "centroid": entry.region.centroid.tolist(),
-                "radius": entry.region.radius,
-            },
+            "region_metadata": [_region_metadata(region) for region in entry.regions],
         }
 
-    def _build_region_index(
+    def _build_entries(
         self,
         *,
         topk_ratio: float,
         threshold: float | None,
         min_region_vertices: int,
-    ) -> list[GrabRegionIndex]:
-        region_index: list[GrabRegionIndex] = []
+    ) -> list[GrabRegionSetEntry]:
+        entries: list[GrabRegionSetEntry] = []
         for sample_index in self.sample_indices:
             sample = self.dataset[sample_index]
             result = extract_high_contact_regions(
@@ -130,15 +128,49 @@ class GrabContactRegionDataset(Dataset[dict[str, Any]]):
                 threshold=threshold,
                 min_region_vertices=min_region_vertices,
             )
-            for region_index_in_sample, region in enumerate(result.regions):
-                region_index.append(
-                    GrabRegionIndex(
+            if result.regions:
+                entries.append(
+                    GrabRegionSetEntry(
                         sample_index=sample_index,
-                        region_index=region_index_in_sample,
-                        region=region,
+                        regions=result.regions[: self.max_regions_per_sample],
                     )
                 )
-        return region_index
+        return entries
+
+    def _sample_regions(
+        self,
+        points: np.ndarray,
+        normals: np.ndarray,
+        target_heatmap: np.ndarray,
+        regions: tuple[ContactRegion, ...],
+        rng: np.random.Generator,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        region_points = np.zeros(
+            (self.max_regions_per_sample, self.region_point_count, 3),
+            dtype=np.float32,
+        )
+        region_normals = np.zeros_like(region_points)
+        region_weights = np.zeros(
+            (self.max_regions_per_sample, self.region_point_count),
+            dtype=np.float32,
+        )
+        region_mask = np.zeros((self.max_regions_per_sample,), dtype=bool)
+        for region_index, region in enumerate(regions):
+            local_indices = _sample_indices(
+                region.vertex_count,
+                self.region_point_count,
+                rng,
+                weights=target_heatmap[region.vertex_indices],
+            )
+            vertex_indices = region.vertex_indices[local_indices]
+            region_points[region_index] = points[vertex_indices]
+            region_normals[region_index] = normals[vertex_indices]
+            region_weights[region_index] = target_heatmap[vertex_indices].astype(
+                np.float32,
+                copy=False,
+            )
+            region_mask[region_index] = True
+        return region_points, region_normals, region_weights, region_mask
 
     def _sample_query_indices(
         self,
@@ -158,12 +190,12 @@ class GrabContactRegionDataset(Dataset[dict[str, Any]]):
         return query_indices
 
 
-def collate_grab_contact_region_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
+def collate_grab_contact_region_set_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
     if not batch:
         raise ValueError("batch must not be empty")
     collated: dict[str, Any] = {
         "sample_index": torch.stack([item["sample_index"] for item in batch], dim=0),
-        "region_index": torch.stack([item["region_index"] for item in batch], dim=0),
+        "region_count": torch.stack([item["region_count"] for item in batch], dim=0),
         "object_id": [item["object_id"] for item in batch],
         "sample_id": [item["sample_id"] for item in batch],
         "object_points": torch.stack([item["object_points"] for item in batch], dim=0),
@@ -171,6 +203,7 @@ def collate_grab_contact_region_batch(batch: list[dict[str, Any]]) -> dict[str, 
         "region_points": torch.stack([item["region_points"] for item in batch], dim=0),
         "region_normals": torch.stack([item["region_normals"] for item in batch], dim=0),
         "region_weights": torch.stack([item["region_weights"] for item in batch], dim=0),
+        "region_mask": torch.stack([item["region_mask"] for item in batch], dim=0),
         "query_points": torch.stack([item["query_points"] for item in batch], dim=0),
         "query_normals": torch.stack([item["query_normals"] for item in batch], dim=0),
         "query_indices": torch.stack([item["query_indices"] for item in batch], dim=0),
@@ -179,6 +212,17 @@ def collate_grab_contact_region_batch(batch: list[dict[str, Any]]) -> dict[str, 
         "region_metadata": [item["region_metadata"] for item in batch],
     }
     return collated
+
+
+def _region_metadata(region: ContactRegion) -> dict[str, Any]:
+    return {
+        "vertex_count": region.vertex_count,
+        "heatmap_mass": region.heatmap_mass,
+        "heatmap_mean": region.heatmap_mean,
+        "heatmap_peak": region.heatmap_peak,
+        "centroid": region.centroid.tolist(),
+        "radius": region.radius,
+    }
 
 
 def _sample_indices(

@@ -20,10 +20,10 @@ from .datasets import (
     CanonicalSurfaceContactSample,
     DexGraspNetContactDistanceDataset,
     GrabContactMapDataset,
-    GrabContactRegionDataset,
+    GrabContactRegionSetDataset,
     GrabQueryDataset,
-    GrabRegionIndex,
-    collate_grab_contact_region_batch,
+    GrabRegionSetEntry,
+    collate_grab_contact_region_set_batch,
     load_dex_sample,
     load_grab_sample,
 )

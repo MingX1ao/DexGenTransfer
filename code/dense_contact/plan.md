@@ -304,10 +304,11 @@ condition encoder:
   PointNet++(whole object point cloud) -> c_global
 
 region encoder:
-  PointNet++(high-contact region point cloud) -> r_region
+  PointNet++(each high-contact region point cloud) -> {r_region_j}
+  SetEncoder({r_region_j}) -> r_region_set
 
 posterior:
-  q(z | r_region, c_global)
+  q(z | r_region_set, c_global)
 
 conditional prior:
   p(z | c_global)
@@ -468,52 +469,41 @@ Current next research milestone:
 
 ## Near-Term Work
 
-Completed:
+Current implemented state:
 
-- Done: Added strict high-contact region extraction and visualization tools.
-- Done: Added `GrabContactRegionDataset` and explicit region batch collation.
-- Done: Added placeholder PointNet-style object / region encoders.
-- Done: Added the first CVAE-ready model skeleton:
+- GRAB contact-map samples load through the canonical surface-contact dataset
+  interface, while DexGraspNet remains a raw distance / closest-point loader for
+  later supervision work.
+- High-contact GRAB vertices can be selected by top-k ratio or absolute
+  threshold, grouped into mesh-connected components, sampled as fixed-size
+  region point clouds, and exported as qualitative PLY files.
+- `GrabContactRegionSetDataset` builds one training example per contact map
+  with whole-object points, all retained observed region point clouds, a region
+  mask, sampled surface queries, heatmap targets, and explicit batch collation.
+- The current CVAE prototype is trainable end to end:
 
   ```text
-  q(z | r_region, c_global)
+  q(z | r_region_set, c_global)
   p(z | c_global)
   f(query_xyz, query_normal, c_global, z) -> point affordance logit
   ```
 
-- Done: Organized utility modules into `utils/datasets/`, `utils/models/`,
-  `utils/analysis/`, and `utils/common/`.
-- Done: Removed the non-primary JSON inspection entry script after acceptance.
-- Done: Kept `export_grab_contact_regions.py` for qualitative PLY checks of
-  extracted high-contact regions.
+- The training entry point `train_region_cvae.py` saves `metrics.jsonl`,
+  `model.pt`, and `summary.json`; validation tracks sampled affordance loss, KL,
+  optional ranking loss, AUPRC, and top-k recall.
+- Utility code is organized under `utils/datasets/`, `utils/models/`,
+  `utils/analysis/`, `utils/common/`, and `utils/training/`.
 
-Current development target:
+Known prototype limits:
 
-```text
-CVAE skeleton + region dataset -> minimal trainable region-conditioned affordance model
-```
-
-Next implementation tasks:
-
-1. Done: Add minimal CVAE losses.
-   - Point-level affordance calibration on sampled query points.
-   - KL divergence between `q(z | r_region, c_global)` and `p(z | c_global)`.
-   - Optional ranking hook for observed high-contact query points vs weak
-     unlabeled query points.
-   - Keep region matching and smoothness losses as explicit later extensions.
-2. Done: Add the first training entry point.
-   - Script: `train_region_cvae.py`.
-   - Use `GrabContactRegionDataset` with explicit collate.
-   - Train only the region-conditioned dense affordance CVAE.
-   - Save `metrics.jsonl`, `model.pt`, and `summary.json`.
-3. Done: Add lightweight validation.
-   - Track reconstruction / affordance loss, KL loss, and basic top-k recovery
-     on sampled validation queries.
-   - Keep validation sampled and cheap; dense export can be a later tool.
-4. Done: Update docs after implementation.
-   - Mark completed tasks in this plan.
-   - Added README usage only for the new training entry point and important
-     parameters.
+- The object and region encoders are simple PointNet-style max-pool encoders,
+  not PointNet++ yet.
+- The current objective is weighted BCE + KL + optional mean-score ranking.
+  Region matching, smoothness, top-k set recovery losses, KL annealing, and
+  free-bits are still future extensions.
+- Validation is sampled and cheap; it does not yet evaluate dense generated
+  region coverage, latent diversity, or downstream hand-optimization impact.
+- DexGraspNet is not part of the active training path.
 
 Next development target:
 
@@ -523,18 +513,25 @@ short controlled CVAE runs -> decide whether the current supervision is useful
 
 Next implementation / experiment tasks:
 
-1. Run short CPU/GPU smoke tests and one small CUDA training run.
-   - Confirm `train_region_cvae.py` runs with the intended interpreter and GPU.
-   - Record whether training loss, KL, AUPRC, and top-k recall are finite and
-     non-degenerate.
-2. Inspect whether the model collapses.
-   - Watch for near-zero KL, constant logits, or unchanged top-k recall.
-   - If collapse appears, adjust KL weight, positive weighting, and ranking
-     weight before adding more model complexity.
-3. Add only necessary diagnostics to the training output.
-   - Prefer metrics already written to `metrics.jsonl`.
-   - Do not add extra standalone inspection scripts unless they become the main
-     workflow.
+1. Run controlled CPU/GPU training sweeps on small but repeatable splits.
+   - Record whether loss, KL, AUPRC, and top-k recall are finite,
+     non-degenerate, and stable across seeds.
+   - Compare `random-sample` and `leave-object-out` splits before drawing
+     conclusions about transfer.
+2. Inspect collapse and calibration failure modes.
+   - Watch for near-zero KL, constant logits, all-positive predictions, or
+     unchanged top-k recall.
+   - Tune KL weight, positive weighting, query sampling ratio, and ranking
+     weight before adding model capacity.
+3. Add diagnostics only when they answer a concrete failure mode.
+   - Prefer extending `metrics.jsonl` and `summary.json` over adding standalone
+     inspection scripts.
+   - Useful next diagnostics are prediction mean/std, positive-vs-unlabeled
+     score gap, per-sample top-k recall, and prior-vs-posterior decoding scores.
+4. Add the next loss/evaluation layer after the baseline behavior is understood.
+   - Candidate additions: KL annealing or free-bits, top-k region recovery,
+     region-neighborhood IoU, smoothness over mesh/kNN edges, and dense PLY
+     prediction export for qualitative checks.
 
 Note: the current encoder is a placeholder; the plan keeps a clean path for a
 later standard PointNet++ backend without changing the dataset contract.

@@ -7,7 +7,8 @@ The current implementation focuses on GRAB contact-map supervision and trains a
 region-conditioned CVAE:
 
 ```text
-whole object + high-contact region + surface queries -> dense affordance logits
+whole object + all high-contact regions from one contact map + surface queries
+  -> dense affordance logits
 ```
 
 The model does not generate hand poses and does not run hand optimization. Its output is intended to become a dense per-surface-point contact prior for later integration.
@@ -41,6 +42,7 @@ python code/dense_contact/train_region_cvae.py \
   --epochs 20 \
   --batch-size 8 \
   --object-point-count 2048 \
+  --max-regions-per-sample 8 \
   --region-point-count 256 \
   --query-point-count 2048 \
   --topk-ratio 0.05 \
@@ -52,8 +54,10 @@ Important parameters:
 - `--topk-ratio`: fraction of object vertices selected from positive
   `contact_frequency > 0` vertices when extracting high-contact regions.
 - `--min-region-vertices`: minimum mesh-connected high-contact component size.
-- `--object-point-count`: sampled whole-object points per region example.
-- `--region-point-count`: sampled points from the high-contact region.
+- `--object-point-count`: sampled whole-object points per contact-map example.
+- `--max-regions-per-sample`: maximum high-contact components kept from one
+  contact map after sorting by heatmap mass.
+- `--region-point-count`: sampled points per high-contact region.
 - `--query-point-count`: sampled surface points decoded into dense affordance
   logits.
 - `--kl-weight`: KL weight between posterior and object-conditioned prior.
@@ -94,8 +98,9 @@ Important parameters:
 `RegionConditionedAffordanceCVAE` uses:
 
 1. A placeholder PointNet-style encoder for whole-object points.
-2. A placeholder PointNet-style encoder for high-contact region points.
-3. A posterior `q(z | r_region, c_global)`.
+2. A placeholder PointNet-style encoder applied to each high-contact region,
+   followed by masked pooling over the region set from the same contact map.
+3. A posterior `q(z | r_region_set, c_global)`.
 4. An object-conditioned prior `p(z | c_global)`.
 5. A query decoder for dense point-level affordance logits.
 
@@ -123,8 +128,8 @@ outputs/dense_contact/train_region_cvae
 
 ## Performance Notes
 
-- Region extraction happens when `GrabContactRegionDataset` builds its region
-  index.
+- Region extraction happens when `GrabContactRegionSetDataset` builds one
+  region-set example per contact map.
 - Use `--max-train-samples` and `--max-val-samples` for small debugging runs.
 - The current encoder is a placeholder and is expected to be replaced by a
   standard PointNet++ backend later.

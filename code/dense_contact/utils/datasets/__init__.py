@@ -7,8 +7,7 @@ from .datasets import (
 )
 from .patch_dataset import GrabQueryDataset
 from .region_dataset import (
-    GrabContactRegionDataset,
-    GrabRegionIndex,
-    collate_grab_contact_region_batch,
+    GrabContactRegionSetDataset,
+    GrabRegionSetEntry,
+    collate_grab_contact_region_set_batch,
 )
-

@@ -18,7 +18,7 @@ class RegionConditionedAffordanceCVAEOutput:
     prior_logvar: torch.Tensor
     latent: torch.Tensor
     c_global: torch.Tensor
-    r_region: torch.Tensor
+    r_region_set: torch.Tensor
 
 
 class RegionConditionedAffordanceCVAE(nn.Module):
@@ -60,6 +60,7 @@ class RegionConditionedAffordanceCVAE(nn.Module):
         object_normals: torch.Tensor,
         region_points: torch.Tensor,
         region_normals: torch.Tensor,
+        region_mask: torch.Tensor,
         query_points: torch.Tensor,
         query_normals: torch.Tensor,
         *,
@@ -68,17 +69,26 @@ class RegionConditionedAffordanceCVAE(nn.Module):
     ) -> RegionConditionedAffordanceCVAEOutput:
         validate_torch_tensor("object_points", object_points, ndim=3, last_dim=3)
         validate_torch_tensor("object_normals", object_normals, ndim=3, last_dim=3)
-        validate_torch_tensor("region_points", region_points, ndim=3, last_dim=3)
-        validate_torch_tensor("region_normals", region_normals, ndim=3, last_dim=3)
+        validate_torch_tensor("region_points", region_points, ndim=4, last_dim=3)
+        validate_torch_tensor("region_normals", region_normals, ndim=4, last_dim=3)
         validate_torch_tensor("query_points", query_points, ndim=3, last_dim=3)
         validate_torch_tensor("query_normals", query_normals, ndim=3, last_dim=3)
+        if region_mask.ndim != 2:
+            raise ValueError(f"region_mask must have shape (B, R), got {tuple(region_mask.shape)}")
+        if region_points.shape != region_normals.shape:
+            raise ValueError("region_points and region_normals must have matching shape")
+        if region_points.shape[:2] != region_mask.shape:
+            raise ValueError("region_mask must match region_points batch and region dimensions")
+        if not torch.any(region_mask):
+            raise ValueError("region_mask must contain at least one valid region")
 
         object_input = torch.cat([object_points, object_normals], dim=-1)
         region_input = torch.cat([region_points, region_normals], dim=-1)
-        c_global, r_region = self.encoder(object_input, region_input)
+        c_global = self.encoder.encode_object(object_input)
+        r_region_set = self._encode_region_set(region_input, region_mask)
 
         posterior_mu, posterior_logvar = self._split_params(
-            self.posterior_head(torch.cat([c_global, r_region], dim=-1))
+            self.posterior_head(torch.cat([c_global, r_region_set], dim=-1))
         )
         prior_mu, prior_logvar = self._split_params(self.prior_head(c_global))
 
@@ -96,7 +106,7 @@ class RegionConditionedAffordanceCVAE(nn.Module):
             prior_logvar=prior_logvar,
             latent=latent,
             c_global=c_global,
-            r_region=r_region,
+            r_region_set=r_region_set,
         )
 
     def decode_query(
@@ -130,6 +140,21 @@ class RegionConditionedAffordanceCVAE(nn.Module):
             raise ValueError(f"params last dimension must be even, got {params.shape[-1]}")
         mu, logvar = torch.chunk(params, 2, dim=-1)
         return mu, logvar
+
+    def _encode_region_set(
+        self,
+        region_input: torch.Tensor,
+        region_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        batch_size, region_count, point_count, feature_dim = region_input.shape
+        flat_regions = region_input.reshape(batch_size * region_count, point_count, feature_dim)
+        flat_features = self.encoder.encode_region(flat_regions)
+        region_features = flat_features.reshape(batch_size, region_count, -1)
+        mask = region_mask.to(device=region_features.device, dtype=region_features.dtype)
+        valid_counts = mask.sum(dim=1, keepdim=True)
+        if torch.any(valid_counts <= 0.0):
+            raise ValueError("Each sample must contain at least one valid region")
+        return (region_features * mask.unsqueeze(-1)).sum(dim=1) / valid_counts
 
     @staticmethod
     def _sample_latent(
