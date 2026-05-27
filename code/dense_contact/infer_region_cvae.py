@@ -39,12 +39,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--batch-size", type=int, default=8192)
     parser.add_argument("--topk-min-count", type=int, default=32)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--device", type=str, default="auto")
     return parser
 
 
 def main() -> None:
-    print(json.dumps(run(build_arg_parser().parse_args()), indent=2))
+    run(build_arg_parser().parse_args())
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
