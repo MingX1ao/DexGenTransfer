@@ -75,7 +75,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         region_point_count=config["region_point_count"],
         query_point_count=1,
         positive_query_ratio=1.0,
-        far_query_ratio=0.0,
         region_cache_dir=args.region_cache_dir,
         seed=args.seed,
     )

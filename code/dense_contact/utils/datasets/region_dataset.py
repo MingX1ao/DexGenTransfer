@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.spatial import cKDTree
 import torch
 from torch.utils.data import Dataset
 from tqdm import tqdm
@@ -38,7 +37,6 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
         region_point_count: int = 256,
         query_point_count: int = 2048,
         positive_query_ratio: float = 0.5,
-        far_query_ratio: float = 0.25,
         region_cache_dir: str | Path | None = None,
         seed: int = 0,
     ) -> None:
@@ -58,17 +56,12 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
             raise ValueError("query_point_count must be positive")
         if not 0.0 <= positive_query_ratio <= 1.0:
             raise ValueError("positive_query_ratio must be in [0, 1]")
-        if not 0.0 <= far_query_ratio <= 1.0:
-            raise ValueError("far_query_ratio must be in [0, 1]")
-        if positive_query_ratio + far_query_ratio > 1.0:
-            raise ValueError("positive_query_ratio + far_query_ratio must be <= 1")
 
         self.max_regions_per_sample = max_regions_per_sample
         self.object_point_count = object_point_count
         self.region_point_count = region_point_count
         self.query_point_count = query_point_count
         self.positive_query_ratio = positive_query_ratio
-        self.far_query_ratio = far_query_ratio
         self.region_cache_dir = Path(region_cache_dir) if region_cache_dir is not None else None
         if self.region_cache_dir is not None:
             self.region_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -99,12 +92,7 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
             entry.regions,
             rng,
         )
-        query_indices, query_roles = self._sample_query_indices(
-            sample.obj_points,
-            sample.target_heatmap,
-            entry.regions,
-            rng,
-        )
+        query_indices = self._sample_query_indices(sample.target_heatmap, rng)
 
         return {
             "sample_index": torch.tensor(entry.sample_index, dtype=torch.long),
@@ -122,7 +110,6 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
             "query_points": torch.from_numpy(normalized_points[query_indices]),
             "query_normals": torch.from_numpy(sample.obj_normals[query_indices]),
             "query_indices": torch.from_numpy(query_indices.astype(np.int64, copy=False)),
-            "query_roles": torch.from_numpy(query_roles.astype(np.int64, copy=False)),
             "query_targets": torch.from_numpy(
                 sample.target_heatmap[query_indices].astype(np.float32, copy=False)
             ),
@@ -252,52 +239,20 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
 
     def _sample_query_indices(
         self,
-        points: np.ndarray,
         target_heatmap: np.ndarray,
-        regions: tuple[ContactRegion, ...],
         rng: np.random.Generator,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        positive_indices = np.concatenate([region.vertex_indices for region in regions])
-        positive_indices = np.unique(positive_indices.astype(np.int64, copy=False))
+    ) -> np.ndarray:
+        positive_indices = np.flatnonzero(target_heatmap > 0.0)
         num_positive = int(round(self.query_point_count * self.positive_query_ratio))
-        num_far = int(round(self.query_point_count * self.far_query_ratio))
         num_positive = min(num_positive, self.query_point_count)
-        num_far = min(num_far, self.query_point_count - num_positive)
         if positive_indices.size == 0:
             raise RuntimeError("Cannot sample positive queries from a sample with no contacts")
-        far_indices = _far_unlabeled_indices(points, regions, target_heatmap)
-        if far_indices.size == 0:
-            num_far = 0
-        num_uniform = self.query_point_count - num_positive - num_far
-        positive_mask = np.zeros(target_heatmap.shape[0], dtype=bool)
-        positive_mask[positive_indices] = True
-        uniform_indices = np.flatnonzero(~positive_mask)
-        if num_uniform > 0 and uniform_indices.size == 0:
-            raise RuntimeError("Cannot sample unlabeled queries outside high-contact regions")
+        num_uniform = self.query_point_count - num_positive
         positive_queries = rng.choice(positive_indices, size=num_positive, replace=True)
-        far_queries = (
-            rng.choice(far_indices, size=num_far, replace=True)
-            if num_far > 0 and far_indices.size > 0
-            else np.empty((0,), dtype=np.int64)
-        )
-        uniform_queries = (
-            rng.choice(uniform_indices, size=num_uniform, replace=True)
-            if num_uniform > 0
-            else np.empty((0,), dtype=np.int64)
-        )
-        query_roles = np.concatenate(
-            [
-                np.full(num_positive, 1, dtype=np.int64),
-                np.full(num_far, 2, dtype=np.int64),
-                np.full(num_uniform, 3, dtype=np.int64),
-            ]
-        )
-        query_indices = np.concatenate([positive_queries, far_queries, uniform_queries]).astype(
-            np.int64,
-            copy=False,
-        )
-        order = rng.permutation(query_indices.shape[0])
-        return query_indices[order], query_roles[order]
+        uniform_queries = rng.integers(0, target_heatmap.shape[0], size=num_uniform)
+        query_indices = np.concatenate([positive_queries, uniform_queries]).astype(np.int64)
+        rng.shuffle(query_indices)
+        return query_indices
 
 
 def collate_grab_contact_region_set_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
@@ -325,7 +280,6 @@ def collate_grab_contact_region_set_batch(batch: list[dict[str, Any]]) -> dict[s
         "query_points": torch.stack([item["query_points"] for item in batch], dim=0),
         "query_normals": torch.stack([item["query_normals"] for item in batch], dim=0),
         "query_indices": torch.stack([item["query_indices"] for item in batch], dim=0),
-        "query_roles": torch.stack([item["query_roles"] for item in batch], dim=0),
         "query_targets": torch.stack([item["query_targets"] for item in batch], dim=0),
         "region_vertex_indices": [item["region_vertex_indices"] for item in batch],
         "region_metadata": [item["region_metadata"] for item in batch],
@@ -356,21 +310,6 @@ def _normalization_params(points: np.ndarray) -> tuple[np.ndarray, float]:
 
 def _normalize_points(points: np.ndarray, center: np.ndarray, scale: float) -> np.ndarray:
     return ((points - center[None, :]) / scale).astype(np.float32, copy=False)
-
-
-def _far_unlabeled_indices(
-    points: np.ndarray,
-    regions: tuple[ContactRegion, ...],
-    target_heatmap: np.ndarray,
-) -> np.ndarray:
-    region_indices = np.concatenate([region.vertex_indices for region in regions])
-    positive_mask = target_heatmap > 0.0
-    candidate_indices = np.flatnonzero(~positive_mask)
-    if candidate_indices.size == 0:
-        return np.empty((0,), dtype=np.int64)
-    distances, _ = cKDTree(points[region_indices]).query(points[candidate_indices], k=1)
-    threshold = np.quantile(distances, 0.75)
-    return candidate_indices[distances >= threshold].astype(np.int64, copy=False)
 
 
 def _save_cached_regions(path: Path, regions: tuple[ContactRegion, ...]) -> None:

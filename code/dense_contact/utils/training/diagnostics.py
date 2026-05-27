@@ -14,9 +14,9 @@ class ScoreDiagnostics:
         self.unlabeled_score_sum = 0.0
         self.unlabeled_count = 0.0
 
-    def update(self, logits: torch.Tensor, query_roles: torch.Tensor) -> None:
+    def update(self, logits: torch.Tensor, targets: torch.Tensor) -> None:
         scores = torch.sigmoid(logits.detach()).reshape(-1)
-        labels = query_roles.detach().reshape(-1) == 1
+        labels = targets.detach().reshape(-1) > 0.0
         self.count += float(scores.numel())
         self.score_sum += float(scores.sum().cpu())
         self.score_sq_sum += float(scores.square().sum().cpu())

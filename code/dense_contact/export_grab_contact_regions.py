@@ -40,7 +40,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    print(json.dumps(run(build_arg_parser().parse_args()), indent=2))
+    run(build_arg_parser().parse_args())
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:

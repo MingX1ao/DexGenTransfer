@@ -505,49 +505,33 @@ Current implemented state:
   region point clouds, cached on disk, and exported as qualitative PLY files.
 - `GrabContactRegionSetDataset` builds one training example per contact map
   with whole-object points, all retained observed region point clouds, a region
-  mask, sampled surface queries, heatmap targets, query supervision roles, and
-  explicit batch collation.
-- Query supervision is now positive-unlabeled:
-  - role `1`: strong positives sampled from extracted high-contact region
-    vertices.
-  - role `2`: weak negatives sampled from zero-contact vertices far from the
-    observed regions.
-  - role `3`: very weak unlabeled uniform surface samples.
+  mask, sampled surface queries, heatmap targets, and explicit batch collation.
 - The current CVAE prototype is trainable end to end:
 
   ```text
   q(z | r_region_set, c_global)
   p(z | c_global)
-  f(query_xyz, query_normal, q_local, c_global, z) -> point affordance logit
+  f(query_xyz, query_normal, c_global, z) -> point affordance logit
   ```
 
 - The training entry point `train_region_cvae.py` saves `metrics.jsonl`,
   `latest.pt`, `best.pt`, and `summary.json`; validation tracks sampled
-  affordance loss, KL, optional ranking loss, role-aware AUPRC, role-aware
-  top-k recall, prediction score statistics, positive-vs-unlabeled score gap,
-  and posterior-vs-prior decoding difference.
+  affordance loss, KL, optional ranking loss, AUPRC, top-k recall, prediction
+  score statistics, positive-vs-unlabeled score gap, and posterior-vs-prior
+  decoding difference.
 - Region-set extraction now shows build progress and uses a parameter-keyed
   disk cache so repeated training runs do not recompute mesh-connected
   components.
-- Model inputs use per-object bbox center/scale normalization, while inference
-  exports keep original object coordinates and record the normalization
-  parameters.
-- The decoder has a query-local PointNet++ style geometry branch: each query
-  gathers nearest sampled object points, encodes relative coordinates plus
-  normals, and feeds the resulting local feature into the dense affordance
-  decoder.
-- `infer_region_cvae.py` exports full-surface dense affordance scores as a PLY
-  heatmap, `affordance.npz`, and metadata without printing a large CLI
-  summary.
 - Utility code is organized under `utils/datasets/`, `utils/models/`,
   `utils/analysis/`, `utils/common/`, and `utils/training/`.
 
 Known prototype limits:
 
-- The object and region encoders are still simple PointNet-style max-pool
-  encoders, not full PointNet++ set abstraction / feature propagation backbones.
-- The current objective is role-weighted BCE + KL + optional mean-score
-  positive-unlabeled ranking.
+- The object and region encoders are simple PointNet-style max-pool encoders,
+  not PointNet++ yet.
+- The query decoder currently receives only absolute query xyz and normal; it
+  does not encode query-centered local neighborhoods or local surface geometry.
+- The current objective is weighted BCE + KL + optional mean-score ranking.
   Region matching, smoothness, top-k set recovery losses, KL annealing, and
   free-bits are still future extensions.
 - Validation is sampled and cheap; it does not yet evaluate dense generated
@@ -557,35 +541,37 @@ Known prototype limits:
 Next development target:
 
 ```text
-stronger PointNet++-style encoding + PU/ranking losses -> useful dense affordance fields
+PointNet++-style local geometry -> non-constant dense affordance fields
 ```
 
 Next implementation / experiment tasks:
 
-1. Replace region-set mean pooling with a stronger set encoder.
+1. Add per-object coordinate normalization before model input.
+   - Use one center/scale per sample and apply it consistently to object,
+     region, and query coordinates.
+   - Keep original coordinates in exports; only model inputs should be
+     normalized.
+2. Add a query-local PointNet++ style geometry encoder.
+   - Gather kNN or radius neighborhoods around each query point from the sampled
+     object surface.
+   - Encode relative neighbor coordinates and normals into `q_local`.
+   - Feed `q_local` into the dense affordance decoder.
+3. Replace region-set mean pooling with a stronger set encoder.
    - Include region metadata such as centroid, radius, heatmap mass, and peak.
    - Prefer a small attention or DeepSets block before considering heavier
      transformer-style encoders.
-2. Strengthen supervision beyond role-weighted BCE.
-   - Tune `--far-unlabeled-weight`, `--unlabeled-weight`, and
-     `--ranking-weight` after the new role sampler is trained for enough
-     epochs.
-   - Add top-k region recovery or region-neighborhood IoU loss if role-aware
-     top-k recall remains poor.
-   - Consider KL annealing or free-bits if posterior/prior difference remains
-     near zero.
-3. Re-run controlled CPU/GPU training sweeps on small but repeatable splits.
+4. Re-run controlled CPU/GPU training sweeps on small but repeatable splits.
    - Record whether loss, KL, AUPRC, top-k recall, score std, and
      positive-vs-unlabeled gap are finite, non-degenerate, and stable across
      seeds.
    - Compare `random-sample` and `leave-object-out` splits before drawing
      conclusions about transfer.
-4. Inspect collapse and calibration failure modes.
+5. Inspect collapse and calibration failure modes.
    - Watch for near-zero KL, constant logits, all-positive predictions, or
      unchanged top-k recall.
    - Tune KL weight, positive weighting, query sampling ratio, and ranking
      weight before adding model capacity.
-5. Add diagnostics only when they answer a concrete failure mode.
+6. Add diagnostics only when they answer a concrete failure mode.
    - Done: extended `metrics.jsonl` with prediction mean/std,
      positive-vs-unlabeled score gap, and posterior-vs-prior decoding
      difference.
@@ -593,16 +579,16 @@ Next implementation / experiment tasks:
      `infer_region_cvae.py`.
    - Useful next diagnostics are per-sample top-k recall and batch export over
      held-out validation samples.
-6. Add the next loss/evaluation layer after the geometry-aware baseline is
+7. Add the next loss/evaluation layer after the geometry-aware baseline is
    understood.
    - Candidate additions: KL annealing or free-bits, top-k region recovery,
      region-neighborhood IoU, smoothness over mesh/kNN edges, and dense PLY
      prediction export for qualitative checks.
 
-Note: the current encoder has only the first query-local PointNet++ style step.
-If the simplified version remains weak after PU supervision and ranking are
-tuned, the next model change should be standard set abstraction / feature
-propagation for the object and region encoders.
+Note: the current encoder is a placeholder. The next implementation should move
+toward PointNet++ behavior by adding query-centered local neighborhoods first,
+then consider standard set abstraction / feature propagation if the simplified
+version is insufficient.
 
 Do not modify `code/offline_baseline` until the dense prior is demonstrably
 useful on held-out samples.

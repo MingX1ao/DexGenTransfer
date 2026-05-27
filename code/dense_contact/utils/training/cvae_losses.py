@@ -20,11 +20,8 @@ def compute_region_cvae_loss(
     output: RegionConditionedAffordanceCVAEOutput,
     query_targets: torch.Tensor,
     *,
-    query_roles: torch.Tensor,
     kl_weight: float = 1e-3,
     positive_weight: float = 2.0,
-    far_unlabeled_weight: float = 0.25,
-    unlabeled_weight: float = 0.05,
     ranking_weight: float = 0.0,
     ranking_margin: float = 0.1,
 ) -> RegionCVAELoss:
@@ -37,36 +34,18 @@ def compute_region_cvae_loss(
         raise ValueError("kl_weight must be non-negative")
     if positive_weight <= 0.0:
         raise ValueError("positive_weight must be positive")
-    if far_unlabeled_weight < 0.0:
-        raise ValueError("far_unlabeled_weight must be non-negative")
-    if unlabeled_weight < 0.0:
-        raise ValueError("unlabeled_weight must be non-negative")
     if ranking_weight < 0.0:
         raise ValueError("ranking_weight must be non-negative")
     if ranking_margin < 0.0:
         raise ValueError("ranking_margin must be non-negative")
 
-    if query_roles.shape != query_targets.shape:
-        raise ValueError(
-            "query_roles and query_targets must have matching shape, "
-            f"got {tuple(query_roles.shape)} and {tuple(query_targets.shape)}"
-        )
     query_targets = query_targets.to(dtype=output.query_logits.dtype)
-    positive_mask = query_roles == 1
-    far_mask = query_roles == 2
-    unlabeled_mask = query_roles == 3
-    known_mask = positive_mask | far_mask | unlabeled_mask
-    if not torch.all(known_mask).item():
-        raise ValueError("query_roles must contain only 1, 2, or 3")
-    targets = torch.zeros_like(query_targets)
-    targets = torch.where(positive_mask, query_targets.clamp(0.0, 1.0), targets)
-    weights = torch.zeros_like(query_targets)
-    weights = torch.where(positive_mask, weights + positive_weight, weights)
-    weights = torch.where(far_mask, weights + far_unlabeled_weight, weights)
-    weights = torch.where(unlabeled_mask, weights + unlabeled_weight, weights)
+    positive_mask = query_targets > 0.0
+    weights = torch.ones_like(query_targets)
+    weights = torch.where(positive_mask, weights * positive_weight, weights)
     affordance = F.binary_cross_entropy_with_logits(
         output.query_logits,
-        targets,
+        query_targets.clamp(0.0, 1.0),
         weight=weights,
     )
     kl = gaussian_kl_divergence(
@@ -132,3 +111,4 @@ def _positive_unlabeled_ranking_loss(
         torch.zeros_like(logits),
     ).sum(dim=1) / negative_counts.clamp_min(1)
     return F.relu(margin - positive_scores[valid] + negative_scores[valid]).mean()
+
