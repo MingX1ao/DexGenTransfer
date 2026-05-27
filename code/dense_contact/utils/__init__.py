@@ -28,8 +28,11 @@ from .datasets import (
     load_grab_sample,
 )
 from .models import (
+    AffordanceQueryDecoder,
     ObjectRegionEncoder,
-    PointNetEncoder,
+    PointNetFeaturePropagator,
+    PointNetPlusPlusEncoder,
+    PointNetPlusPlusHierarchy,
     RegionConditionedAffordanceCVAE,
     RegionConditionedAffordanceCVAEOutput,
 )

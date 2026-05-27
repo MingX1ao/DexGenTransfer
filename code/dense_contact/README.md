@@ -19,7 +19,7 @@ The model does not generate hand poses and does not run hand optimization. Its o
 - `infer_region_cvae.py`: dense full-surface affordance export from a trained checkpoint.
 - `export_grab_contact_regions.py`: qualitative PLY export for checking extracted high-contact regions.
 - `utils/datasets/`: GRAB/DexGraspNet loaders and dataset wrappers.
-- `utils/models/`: PointNet-style encoders and CVAE skeletons.
+- `utils/models/`: PointNet++ style encoders and CVAE skeletons.
 - `utils/analysis/`: dense evaluation and high-contact region extraction.
 - `utils/common/`: metrics, sampling helpers, and validation utilities.
 
@@ -47,7 +47,6 @@ python code/dense_contact/train_region_cvae.py \
   --max-regions-per-sample 8 \
   --region-point-count 256 \
   --query-point-count 2048 \
-  --local-neighbor-count 32 \
   --topk-ratio 0.05 \
   --min-region-vertices 8
 ```
@@ -67,8 +66,8 @@ Important parameters:
 - `--region-point-count`: sampled points per high-contact region.
 - `--query-point-count`: sampled surface points decoded into dense affordance
   logits.
-- `--local-neighbor-count`: number of sampled object points used by the
-  query-local PointNet++ style geometry encoder.
+- `--local-feature-dim`: feature dimension after interpolating PointNet++ MSG
+  set-abstraction features to query points.
 - `--kl-weight`: KL weight between posterior and object-conditioned prior.
 - `--positive-weight`: BCE weight applied to positive query points.
 - `--ranking-weight`: optional positive-unlabeled ranking loss weight.
@@ -127,14 +126,16 @@ Important parameters:
 
 `RegionConditionedAffordanceCVAE` uses:
 
-1. A placeholder PointNet-style encoder for whole-object points.
-2. A placeholder PointNet-style encoder applied to each high-contact region,
-   followed by masked pooling over the region set from the same contact map.
+1. A PointNet++ MSG set-abstraction encoder for whole-object points.
+2. The same PointNet++ MSG set-abstraction encoder applied to each high-contact
+   region, followed by masked pooling over the region set from the same contact
+   map.
 3. A posterior `q(z | r_region_set, c_global)`.
 4. An object-conditioned prior `p(z | c_global)`.
-5. A query-local PointNet++ style encoder that gathers nearest sampled object
-   points around each query and encodes relative coordinates plus normals.
-6. A query decoder for dense point-level affordance logits.
+5. Feature propagation that interpolates the object's MSG set-abstraction
+   features to each query point.
+6. `AffordanceQueryDecoder`, a separate point-wise MLP decoder for dense
+   point-level affordance logits.
 
 The first training loss is intentionally minimal:
 
@@ -171,5 +172,7 @@ outputs/dense_contact/train_region_cvae
   region-set example per contact map. The dataset shows a build progress bar
   and caches extracted region vertex indices under `--region-cache-dir`.
 - Use `--max-train-samples` and `--max-val-samples` for small debugging runs.
-- The current encoder is a placeholder and is expected to be replaced by a
-  standard PointNet++ backend later.
+- The object and region encoders use compact PointNet++ MSG blocks with
+  farthest-point sampling, radius grouping, per-scale local MLPs, feature
+  concatenation, and max pooling. Query features reuse object encoder outputs
+  through feature propagation rather than recomputing query-local neighborhoods.

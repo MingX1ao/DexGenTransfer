@@ -35,7 +35,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--feature-dim", type=int, default=None)
     parser.add_argument("--latent-dim", type=int, default=None)
     parser.add_argument("--hidden-dim", type=int, default=None)
-    parser.add_argument("--local-neighbor-count", type=int, default=None)
     parser.add_argument("--local-feature-dim", type=int, default=None)
     parser.add_argument("--decode-mode", choices=("posterior", "prior"), default="posterior")
     parser.add_argument("--batch-size", type=int, default=8192)
@@ -84,7 +83,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         feature_dim=config["feature_dim"],
         latent_dim=config["latent_dim"],
         hidden_dim=config["hidden_dim"],
-        local_neighbor_count=config["local_neighbor_count"],
         local_feature_dim=config["local_feature_dim"],
     ).to(device)
     model.load_state_dict(checkpoint["model_state_dict"])
@@ -197,11 +195,6 @@ def _resolve_config(args: argparse.Namespace, train_args: dict[str, Any]) -> dic
         "feature_dim": _arg_or_checkpoint(args.feature_dim, train_args, "feature_dim"),
         "latent_dim": _arg_or_checkpoint(args.latent_dim, train_args, "latent_dim"),
         "hidden_dim": _arg_or_checkpoint(args.hidden_dim, train_args, "hidden_dim"),
-        "local_neighbor_count": _arg_or_checkpoint(
-            args.local_neighbor_count,
-            train_args,
-            "local_neighbor_count",
-        ),
         "local_feature_dim": _arg_or_checkpoint(
             args.local_feature_dim,
             train_args,

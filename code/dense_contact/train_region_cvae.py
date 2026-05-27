@@ -54,7 +54,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--feature-dim", type=int, default=128)
     parser.add_argument("--latent-dim", type=int, default=32)
     parser.add_argument("--hidden-dim", type=int, default=128)
-    parser.add_argument("--local-neighbor-count", type=int, default=32)
     parser.add_argument("--local-feature-dim", type=int, default=64)
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
@@ -129,7 +128,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         feature_dim=args.feature_dim,
         latent_dim=args.latent_dim,
         hidden_dim=args.hidden_dim,
-        local_neighbor_count=args.local_neighbor_count,
         local_feature_dim=args.local_feature_dim,
     ).to(device)
     optimizer = torch.optim.AdamW(
