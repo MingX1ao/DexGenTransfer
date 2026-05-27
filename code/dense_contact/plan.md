@@ -490,7 +490,8 @@ Current implemented state:
 
 - The training entry point `train_region_cvae.py` saves `metrics.jsonl`,
   `model.pt`, and `summary.json`; validation tracks sampled affordance loss, KL,
-  optional ranking loss, AUPRC, and top-k recall.
+  optional ranking loss, AUPRC, top-k recall, prediction score statistics,
+  positive-vs-unlabeled score gap, and posterior-vs-prior decoding difference.
 - Utility code is organized under `utils/datasets/`, `utils/models/`,
   `utils/analysis/`, `utils/common/`, and `utils/training/`.
 
@@ -524,10 +525,11 @@ Next implementation / experiment tasks:
    - Tune KL weight, positive weighting, query sampling ratio, and ranking
      weight before adding model capacity.
 3. Add diagnostics only when they answer a concrete failure mode.
-   - Prefer extending `metrics.jsonl` and `summary.json` over adding standalone
-     inspection scripts.
-   - Useful next diagnostics are prediction mean/std, positive-vs-unlabeled
-     score gap, per-sample top-k recall, and prior-vs-posterior decoding scores.
+   - Done: extended `metrics.jsonl` with prediction mean/std,
+     positive-vs-unlabeled score gap, and posterior-vs-prior decoding
+     difference.
+   - Useful next diagnostics are per-sample top-k recall and dense qualitative
+     prediction export.
 4. Add the next loss/evaluation layer after the baseline behavior is understood.
    - Candidate additions: KL annealing or free-bits, top-k region recovery,
      region-neighborhood IoU, smoothness over mesh/kNN edges, and dense PLY

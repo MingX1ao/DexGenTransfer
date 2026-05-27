@@ -19,7 +19,12 @@ from utils.datasets import (
     collate_grab_contact_region_set_batch,
 )
 from utils.models import RegionConditionedAffordanceCVAE
-from utils.training import compute_region_cvae_loss
+from utils.training import (
+    ScoreDiagnostics,
+    compute_region_cvae_loss,
+    empty_score_diagnostics,
+    posterior_prior_score_abs_diff,
+)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -186,6 +191,7 @@ def _train_one_epoch(
     affordance_losses: list[float] = []
     kl_losses: list[float] = []
     ranking_losses: list[float] = []
+    score_stats = ScoreDiagnostics()
     for batch in tqdm(loader, desc="train", leave=False):
         output = model(
             batch["object_points"].to(device),
@@ -198,9 +204,10 @@ def _train_one_epoch(
             sample_latent=True,
             use_posterior=True,
         )
+        query_targets = batch["query_targets"].to(device)
         loss = compute_region_cvae_loss(
             output,
-            batch["query_targets"].to(device),
+            query_targets,
             kl_weight=args.kl_weight,
             positive_weight=args.positive_weight,
             ranking_weight=args.ranking_weight,
@@ -213,11 +220,13 @@ def _train_one_epoch(
         affordance_losses.append(float(loss.affordance.detach().cpu()))
         kl_losses.append(float(loss.kl.detach().cpu()))
         ranking_losses.append(float(loss.ranking.detach().cpu()))
+        score_stats.update(output.query_logits, query_targets)
     return {
         "train_loss": _mean_or_zero(losses),
         "train_affordance_loss": _mean_or_zero(affordance_losses),
         "train_kl_loss": _mean_or_zero(kl_losses),
         "train_ranking_loss": _mean_or_zero(ranking_losses),
+        **score_stats.metrics(prefix="train"),
     }
 
 
@@ -236,26 +245,48 @@ def _evaluate(
     ranking_losses: list[float] = []
     labels: list[np.ndarray] = []
     scores: list[np.ndarray] = []
+    posterior_score_stats = ScoreDiagnostics()
+    prior_score_stats = ScoreDiagnostics()
+    posterior_prior_abs_diffs: list[float] = []
     max_batches = None
     if args.max_val_samples_eval is not None:
         max_batches = max(1, int(np.ceil(args.max_val_samples_eval / args.batch_size)))
     for step, batch in enumerate(tqdm(loader, desc="validation", leave=False)):
         if max_batches is not None and step >= max_batches:
             break
+        object_points = batch["object_points"].to(device)
+        object_normals = batch["object_normals"].to(device)
+        region_points = batch["region_points"].to(device)
+        region_normals = batch["region_normals"].to(device)
+        region_mask = batch["region_mask"].to(device)
+        query_points = batch["query_points"].to(device)
+        query_normals = batch["query_normals"].to(device)
+        query_targets = batch["query_targets"].to(device)
         output = model(
-            batch["object_points"].to(device),
-            batch["object_normals"].to(device),
-            batch["region_points"].to(device),
-            batch["region_normals"].to(device),
-            batch["region_mask"].to(device),
-            batch["query_points"].to(device),
-            batch["query_normals"].to(device),
+            object_points,
+            object_normals,
+            region_points,
+            region_normals,
+            region_mask,
+            query_points,
+            query_normals,
             sample_latent=False,
             use_posterior=True,
         )
+        prior_output = model(
+            object_points,
+            object_normals,
+            region_points,
+            region_normals,
+            region_mask,
+            query_points,
+            query_normals,
+            sample_latent=False,
+            use_posterior=False,
+        )
         loss = compute_region_cvae_loss(
             output,
-            batch["query_targets"].to(device),
+            query_targets,
             kl_weight=args.kl_weight,
             positive_weight=args.positive_weight,
             ranking_weight=args.ranking_weight,
@@ -267,6 +298,11 @@ def _evaluate(
         ranking_losses.append(float(loss.ranking.detach().cpu()))
         labels.append((batch["query_targets"].detach().cpu().numpy() > 0.0).astype(np.float32).reshape(-1))
         scores.append(torch.sigmoid(output.query_logits).detach().cpu().numpy().astype(np.float32).reshape(-1))
+        posterior_score_stats.update(output.query_logits, query_targets)
+        prior_score_stats.update(prior_output.query_logits, query_targets)
+        posterior_prior_abs_diffs.append(
+            posterior_prior_score_abs_diff(output.query_logits, prior_output.query_logits)
+        )
 
     if not losses:
         return {
@@ -276,6 +312,9 @@ def _evaluate(
             "val_ranking_loss": 0.0,
             "val_auprc": 0.0,
             "val_topk_recall": 0.0,
+            **empty_score_diagnostics(prefix="val_posterior"),
+            **empty_score_diagnostics(prefix="val_prior"),
+            "val_posterior_prior_score_abs_diff": 0.0,
         }
     label_array = np.concatenate(labels)
     score_array = np.concatenate(scores)
@@ -287,6 +326,9 @@ def _evaluate(
         "val_ranking_loss": _mean_or_zero(ranking_losses),
         "val_auprc": binary_auprc(label_array, score_array),
         "val_topk_recall": topk_recall(label_array, score_array, k=k),
+        **posterior_score_stats.metrics(prefix="val_posterior"),
+        **prior_score_stats.metrics(prefix="val_prior"),
+        "val_posterior_prior_score_abs_diff": _mean_or_zero(posterior_prior_abs_diffs),
     }
 
 

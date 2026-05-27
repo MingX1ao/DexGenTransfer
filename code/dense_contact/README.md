@@ -110,6 +110,10 @@ The first training loss is intentionally minimal:
 weighted BCE on sampled query targets + KL(q || p) + optional ranking hook
 ```
 
+Validation also records prediction score mean/std, positive-vs-unlabeled score
+gap, and deterministic posterior-vs-prior decoding difference to catch collapse
+and calibration failures early.
+
 `contact_frequency > 0` is treated as positive evidence of observed contact. Zero-frequency vertices are weak/unlabeled negatives, not guaranteed true negatives.
 
 ## Outputs
