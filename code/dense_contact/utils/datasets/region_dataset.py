@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 from torch.utils.data import Dataset
+from tqdm import tqdm
 
 from .datasets import GrabContactMapDataset
 from ..analysis.region_extraction import ContactRegion, extract_high_contact_regions
@@ -33,6 +37,7 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
         region_point_count: int = 256,
         query_point_count: int = 2048,
         positive_query_ratio: float = 0.5,
+        region_cache_dir: str | Path | None = None,
         seed: int = 0,
     ) -> None:
         self.dataset = GrabContactMapDataset(grab_root)
@@ -57,6 +62,9 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
         self.region_point_count = region_point_count
         self.query_point_count = query_point_count
         self.positive_query_ratio = positive_query_ratio
+        self.region_cache_dir = Path(region_cache_dir) if region_cache_dir is not None else None
+        if self.region_cache_dir is not None:
+            self.region_cache_dir.mkdir(parents=True, exist_ok=True)
         self.seed = seed
         self.entries = self._build_entries(
             topk_ratio=topk_ratio,
@@ -118,24 +126,77 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
         min_region_vertices: int,
     ) -> list[GrabRegionSetEntry]:
         entries: list[GrabRegionSetEntry] = []
-        for sample_index in self.sample_indices:
-            sample = self.dataset[sample_index]
-            result = extract_high_contact_regions(
-                sample.obj_points,
-                sample.obj_faces,
-                sample.target_heatmap,
+        iterator = tqdm(
+            self.sample_indices,
+            desc="build region sets",
+            leave=False,
+            dynamic_ncols=True,
+        )
+        for sample_index in iterator:
+            regions = self._load_or_extract_regions(
+                sample_index,
                 topk_ratio=topk_ratio,
                 threshold=threshold,
                 min_region_vertices=min_region_vertices,
             )
-            if result.regions:
+            if regions:
                 entries.append(
                     GrabRegionSetEntry(
                         sample_index=sample_index,
-                        regions=result.regions[: self.max_regions_per_sample],
+                        regions=regions[: self.max_regions_per_sample],
                     )
                 )
         return entries
+
+    def _load_or_extract_regions(
+        self,
+        sample_index: int,
+        *,
+        topk_ratio: float,
+        threshold: float | None,
+        min_region_vertices: int,
+    ) -> tuple[ContactRegion, ...]:
+        cache_path = self._region_cache_path(
+            sample_index,
+            topk_ratio=topk_ratio,
+            threshold=threshold,
+            min_region_vertices=min_region_vertices,
+        )
+        if cache_path is not None and cache_path.is_file():
+            return _load_cached_regions(cache_path)
+
+        sample = self.dataset[sample_index]
+        result = extract_high_contact_regions(
+            sample.obj_points,
+            sample.obj_faces,
+            sample.target_heatmap,
+            topk_ratio=topk_ratio,
+            threshold=threshold,
+            min_region_vertices=min_region_vertices,
+        )
+        if cache_path is not None:
+            _save_cached_regions(cache_path, result.regions)
+        return result.regions
+
+    def _region_cache_path(
+        self,
+        sample_index: int,
+        *,
+        topk_ratio: float,
+        threshold: float | None,
+        min_region_vertices: int,
+    ) -> Path | None:
+        if self.region_cache_dir is None:
+            return None
+        sample_dir = self.dataset.sample_dir(sample_index)
+        payload = {
+            "sample_dir": str(sample_dir.resolve()),
+            "topk_ratio": float(topk_ratio),
+            "threshold": None if threshold is None else float(threshold),
+            "min_region_vertices": int(min_region_vertices),
+        }
+        digest = hashlib.sha1(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+        return self.region_cache_dir / f"{digest}.npz"
 
     def _sample_regions(
         self,
@@ -223,6 +284,43 @@ def _region_metadata(region: ContactRegion) -> dict[str, Any]:
         "centroid": region.centroid.tolist(),
         "radius": region.radius,
     }
+
+
+def _save_cached_regions(path: Path, regions: tuple[ContactRegion, ...]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {"region_count": np.asarray(len(regions), dtype=np.int64)}
+    for region_index, region in enumerate(regions):
+        payload[f"vertex_indices_{region_index}"] = region.vertex_indices.astype(
+            np.int64,
+            copy=False,
+        )
+        payload[f"heatmap_mass_{region_index}"] = np.asarray(region.heatmap_mass, dtype=np.float32)
+        payload[f"heatmap_mean_{region_index}"] = np.asarray(region.heatmap_mean, dtype=np.float32)
+        payload[f"heatmap_peak_{region_index}"] = np.asarray(region.heatmap_peak, dtype=np.float32)
+        payload[f"centroid_{region_index}"] = region.centroid.astype(np.float32, copy=False)
+        payload[f"radius_{region_index}"] = np.asarray(region.radius, dtype=np.float32)
+    np.savez_compressed(path, **payload)
+
+
+def _load_cached_regions(path: Path) -> tuple[ContactRegion, ...]:
+    with np.load(path, allow_pickle=False) as data:
+        region_count = int(np.asarray(data["region_count"]).reshape(()))
+        regions = []
+        for region_index in range(region_count):
+            regions.append(
+                ContactRegion(
+                    vertex_indices=np.asarray(
+                        data[f"vertex_indices_{region_index}"],
+                        dtype=np.int64,
+                    ),
+                    heatmap_mass=float(np.asarray(data[f"heatmap_mass_{region_index}"]).reshape(())),
+                    heatmap_mean=float(np.asarray(data[f"heatmap_mean_{region_index}"]).reshape(())),
+                    heatmap_peak=float(np.asarray(data[f"heatmap_peak_{region_index}"]).reshape(())),
+                    centroid=np.asarray(data[f"centroid_{region_index}"], dtype=np.float32),
+                    radius=float(np.asarray(data[f"radius_{region_index}"]).reshape(())),
+                )
+            )
+    return tuple(regions)
 
 
 def _sample_indices(

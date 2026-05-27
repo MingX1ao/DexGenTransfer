@@ -16,6 +16,7 @@ The model does not generate hand poses and does not run hand optimization. Its o
 ## Current Structure
 
 - `train_region_cvae.py`: region-conditioned dense affordance CVAE training entry point.
+- `infer_region_cvae.py`: dense full-surface affordance export from a trained checkpoint.
 - `export_grab_contact_regions.py`: qualitative PLY export for checking extracted high-contact regions.
 - `utils/datasets/`: GRAB/DexGraspNet loaders and dataset wrappers.
 - `utils/models/`: PointNet-style encoders and CVAE skeletons.
@@ -41,6 +42,7 @@ python code/dense_contact/train_region_cvae.py \
   --device cuda \
   --epochs 20 \
   --batch-size 8 \
+  --region-cache-dir outputs/dense_contact/cache/grab_region_sets \
   --object-point-count 2048 \
   --max-regions-per-sample 8 \
   --region-point-count 256 \
@@ -54,6 +56,10 @@ Important parameters:
 - `--topk-ratio`: fraction of object vertices selected from positive
   `contact_frequency > 0` vertices when extracting high-contact regions.
 - `--min-region-vertices`: minimum mesh-connected high-contact component size.
+- `--region-cache-dir`: disk cache for extracted high-contact region sets.
+  Cache keys include the sample path and extraction parameters, so changing
+  `--topk-ratio`, `--threshold`, or `--min-region-vertices` creates separate
+  cache entries.
 - `--object-point-count`: sampled whole-object points per contact-map example.
 - `--max-regions-per-sample`: maximum high-contact components kept from one
   contact map after sorting by heatmap mass.
@@ -63,6 +69,27 @@ Important parameters:
 - `--kl-weight`: KL weight between posterior and object-conditioned prior.
 - `--positive-weight`: BCE weight applied to positive query points.
 - `--ranking-weight`: optional positive-unlabeled ranking loss weight.
+
+## Inference / Validation Export
+
+Export dense affordance scores for every vertex of one GRAB sample:
+
+```bash
+python code/dense_contact/infer_region_cvae.py \
+  --checkpoint outputs/dense_contact/train_region_cvae/<run>/best.pt \
+  --sample-index 0 \
+  --device cuda \
+  --decode-mode posterior \
+  --output-dir outputs/dense_contact/infer_region_cvae
+```
+
+The export folder contains:
+
+- `affordance_heatmap.ply`: full object point cloud colored by predicted affordance.
+- `affordance.npz`: points, normals, faces, predicted affordance, target heatmap,
+  and region vertex indices.
+- `metadata.json`: sample ids, model/config details, region metadata, and dense
+  validation metrics.
 
 ## Region Export
 
@@ -121,7 +148,8 @@ and calibration failures early.
 Each run writes:
 
 - `metrics.jsonl`: per-epoch train/validation metrics.
-- `model.pt`: final checkpoint.
+- `latest.pt`: checkpoint from the latest completed epoch.
+- `best.pt`: checkpoint with the best validation top-k recall.
 - `summary.json`: final run summary and paths.
 
 The default output root is:
@@ -133,7 +161,8 @@ outputs/dense_contact/train_region_cvae
 ## Performance Notes
 
 - Region extraction happens when `GrabContactRegionSetDataset` builds one
-  region-set example per contact map.
+  region-set example per contact map. The dataset shows a build progress bar
+  and caches extracted region vertex indices under `--region-cache-dir`.
 - Use `--max-train-samples` and `--max-val-samples` for small debugging runs.
 - The current encoder is a placeholder and is expected to be replaced by a
   standard PointNet++ backend later.

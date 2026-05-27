@@ -476,7 +476,7 @@ Current implemented state:
   later supervision work.
 - High-contact GRAB vertices can be selected by top-k ratio or absolute
   threshold, grouped into mesh-connected components, sampled as fixed-size
-  region point clouds, and exported as qualitative PLY files.
+  region point clouds, cached on disk, and exported as qualitative PLY files.
 - `GrabContactRegionSetDataset` builds one training example per contact map
   with whole-object points, all retained observed region point clouds, a region
   mask, sampled surface queries, heatmap targets, and explicit batch collation.
@@ -489,9 +489,13 @@ Current implemented state:
   ```
 
 - The training entry point `train_region_cvae.py` saves `metrics.jsonl`,
-  `model.pt`, and `summary.json`; validation tracks sampled affordance loss, KL,
-  optional ranking loss, AUPRC, top-k recall, prediction score statistics,
-  positive-vs-unlabeled score gap, and posterior-vs-prior decoding difference.
+  `latest.pt`, `best.pt`, and `summary.json`; validation tracks sampled
+  affordance loss, KL, optional ranking loss, AUPRC, top-k recall, prediction
+  score statistics, positive-vs-unlabeled score gap, and posterior-vs-prior
+  decoding difference.
+- Region-set extraction now shows build progress and uses a parameter-keyed
+  disk cache so repeated training runs do not recompute mesh-connected
+  components.
 - Utility code is organized under `utils/datasets/`, `utils/models/`,
   `utils/analysis/`, `utils/common/`, and `utils/training/`.
 
@@ -528,8 +532,10 @@ Next implementation / experiment tasks:
    - Done: extended `metrics.jsonl` with prediction mean/std,
      positive-vs-unlabeled score gap, and posterior-vs-prior decoding
      difference.
-   - Useful next diagnostics are per-sample top-k recall and dense qualitative
-     prediction export.
+   - Done: added dense full-surface affordance export through
+     `infer_region_cvae.py`.
+   - Useful next diagnostics are per-sample top-k recall and batch export over
+     held-out validation samples.
 4. Add the next loss/evaluation layer after the baseline behavior is understood.
    - Candidate additions: KL annealing or free-bits, top-k region recovery,
      region-neighborhood IoU, smoothness over mesh/kNN edges, and dense PLY

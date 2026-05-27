@@ -35,6 +35,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("outputs/dense_contact/train_region_cvae"),
     )
+    parser.add_argument(
+        "--region-cache-dir",
+        type=Path,
+        default=Path("outputs/dense_contact/cache/grab_region_sets"),
+    )
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--num-workers", type=int, default=4)
@@ -71,7 +76,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    print(json.dumps(run(build_arg_parser().parse_args()), indent=2))
+    run(build_arg_parser().parse_args())
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
@@ -131,6 +136,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     run_dir = _make_run_dir(args.output_root)
     run_dir.mkdir(parents=True, exist_ok=False)
+    latest_checkpoint_path = run_dir / "latest.pt"
+    best_checkpoint_path = run_dir / "best.pt"
+    best_metric_name = "val_topk_recall"
+    best_metric_value = float("-inf")
+    best_epoch = 0
 
     history: list[dict[str, Any]] = []
     for epoch in tqdm(range(args.epochs), desc="epochs"):
@@ -140,12 +150,27 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         history.append(row)
         with (run_dir / "metrics.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row) + "\n")
+        checkpoint = _make_checkpoint(
+            model,
+            optimizer,
+            args=args,
+            epoch=epoch + 1,
+            metrics=row,
+        )
+        torch.save(checkpoint, latest_checkpoint_path)
+        metric_value = float(row[best_metric_name])
+        if metric_value > best_metric_value:
+            best_metric_value = metric_value
+            best_epoch = epoch + 1
+            torch.save(checkpoint, best_checkpoint_path)
 
-    checkpoint_path = run_dir / "model.pt"
-    torch.save({"model_state_dict": model.state_dict(), "args": vars(args)}, checkpoint_path)
     summary = {
         "run_dir": str(run_dir),
-        "checkpoint_path": str(checkpoint_path),
+        "latest_checkpoint_path": str(latest_checkpoint_path),
+        "best_checkpoint_path": str(best_checkpoint_path),
+        "best_metric_name": best_metric_name,
+        "best_metric_value": best_metric_value,
+        "best_epoch": best_epoch,
         "train_sample_count": len(train_indices),
         "val_sample_count": len(val_indices),
         "train_region_set_count": len(train_dataset),
@@ -174,8 +199,26 @@ def _make_region_dataset(
         region_point_count=args.region_point_count,
         query_point_count=args.query_point_count,
         positive_query_ratio=args.positive_query_ratio,
+        region_cache_dir=args.region_cache_dir,
         seed=seed,
     )
+
+
+def _make_checkpoint(
+    model: RegionConditionedAffordanceCVAE,
+    optimizer: torch.optim.Optimizer,
+    *,
+    args: argparse.Namespace,
+    epoch: int,
+    metrics: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "epoch": epoch,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "args": vars(args),
+        "metrics": metrics,
+    }
 
 
 def _train_one_epoch(
