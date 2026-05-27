@@ -47,6 +47,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--region-point-count", type=int, default=256)
     parser.add_argument("--query-point-count", type=int, default=2048)
     parser.add_argument("--positive-query-ratio", type=float, default=0.5)
+    parser.add_argument("--far-query-ratio", type=float, default=0.25)
     parser.add_argument("--max-regions-per-sample", type=int, default=8)
     parser.add_argument("--topk-ratio", type=float, default=0.05)
     parser.add_argument("--threshold", type=float, default=None)
@@ -60,6 +61,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--kl-weight", type=float, default=1e-3)
     parser.add_argument("--positive-weight", type=float, default=2.0)
+    parser.add_argument("--far-unlabeled-weight", type=float, default=0.25)
+    parser.add_argument("--unlabeled-weight", type=float, default=0.05)
     parser.add_argument("--ranking-weight", type=float, default=0.0)
     parser.add_argument("--ranking-margin", type=float, default=0.1)
     parser.add_argument("--val-fraction", type=float, default=0.1)
@@ -203,6 +206,7 @@ def _make_region_dataset(
         region_point_count=args.region_point_count,
         query_point_count=args.query_point_count,
         positive_query_ratio=args.positive_query_ratio,
+        far_query_ratio=args.far_query_ratio,
         region_cache_dir=args.region_cache_dir,
         seed=seed,
     )
@@ -252,11 +256,15 @@ def _train_one_epoch(
             use_posterior=True,
         )
         query_targets = batch["query_targets"].to(device)
+        query_roles = batch["query_roles"].to(device)
         loss = compute_region_cvae_loss(
             output,
             query_targets,
+            query_roles=query_roles,
             kl_weight=args.kl_weight,
             positive_weight=args.positive_weight,
+            far_unlabeled_weight=args.far_unlabeled_weight,
+            unlabeled_weight=args.unlabeled_weight,
             ranking_weight=args.ranking_weight,
             ranking_margin=args.ranking_margin,
         )
@@ -267,7 +275,7 @@ def _train_one_epoch(
         affordance_losses.append(float(loss.affordance.detach().cpu()))
         kl_losses.append(float(loss.kl.detach().cpu()))
         ranking_losses.append(float(loss.ranking.detach().cpu()))
-        score_stats.update(output.query_logits, query_targets)
+        score_stats.update(output.query_logits, query_roles)
     return {
         "train_loss": _mean_or_zero(losses),
         "train_affordance_loss": _mean_or_zero(affordance_losses),
@@ -309,6 +317,7 @@ def _evaluate(
         query_points = batch["query_points"].to(device)
         query_normals = batch["query_normals"].to(device)
         query_targets = batch["query_targets"].to(device)
+        query_roles = batch["query_roles"].to(device)
         output = model(
             object_points,
             object_normals,
@@ -334,8 +343,11 @@ def _evaluate(
         loss = compute_region_cvae_loss(
             output,
             query_targets,
+            query_roles=query_roles,
             kl_weight=args.kl_weight,
             positive_weight=args.positive_weight,
+            far_unlabeled_weight=args.far_unlabeled_weight,
+            unlabeled_weight=args.unlabeled_weight,
             ranking_weight=args.ranking_weight,
             ranking_margin=args.ranking_margin,
         )
@@ -343,10 +355,10 @@ def _evaluate(
         affordance_losses.append(float(loss.affordance.detach().cpu()))
         kl_losses.append(float(loss.kl.detach().cpu()))
         ranking_losses.append(float(loss.ranking.detach().cpu()))
-        labels.append((batch["query_targets"].detach().cpu().numpy() > 0.0).astype(np.float32).reshape(-1))
+        labels.append((query_roles.detach().cpu().numpy() == 1).astype(np.float32).reshape(-1))
         scores.append(torch.sigmoid(output.query_logits).detach().cpu().numpy().astype(np.float32).reshape(-1))
-        posterior_score_stats.update(output.query_logits, query_targets)
-        prior_score_stats.update(prior_output.query_logits, query_targets)
+        posterior_score_stats.update(output.query_logits, query_roles)
+        prior_score_stats.update(prior_output.query_logits, query_roles)
         posterior_prior_abs_diffs.append(
             posterior_prior_score_abs_diff(output.query_logits, prior_output.query_logits)
         )

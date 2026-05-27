@@ -47,6 +47,8 @@ python code/dense_contact/train_region_cvae.py \
   --max-regions-per-sample 8 \
   --region-point-count 256 \
   --query-point-count 2048 \
+  --positive-query-ratio 0.5 \
+  --far-query-ratio 0.25 \
   --local-neighbor-count 32 \
   --topk-ratio 0.05 \
   --min-region-vertices 8
@@ -67,6 +69,11 @@ Important parameters:
 - `--region-point-count`: sampled points per high-contact region.
 - `--query-point-count`: sampled surface points decoded into dense affordance
   logits.
+- `--positive-query-ratio`: fraction of query samples drawn from extracted
+  high-contact regions.
+- `--far-query-ratio`: fraction of query samples drawn from zero-contact points
+  far from extracted high-contact regions; these are weak negatives, not hard
+  impossibility labels.
 - `--local-neighbor-count`: number of sampled object points used by the
   query-local PointNet++ style geometry encoder.
 - `--kl-weight`: KL weight between posterior and object-conditioned prior.
@@ -136,10 +143,14 @@ Important parameters:
    points around each query and encodes relative coordinates plus normals.
 6. A query decoder for dense point-level affordance logits.
 
-The first training loss is intentionally minimal:
+The first training loss uses positive-unlabeled roles:
 
 ```text
-weighted BCE on sampled query targets + KL(q || p) + optional ranking hook
+strong BCE on high-contact region positives
++ weak BCE on far zero-contact points
++ very weak BCE on other unlabeled points
++ KL(q || p)
++ optional positive-unlabeled ranking hook
 ```
 
 Validation also records prediction score mean/std, positive-vs-unlabeled score
