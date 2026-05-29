@@ -2,6 +2,7 @@ from .datasets import (
     CanonicalSurfaceContactSample,
     DexGraspNetContactDistanceDataset,
     GrabContactMapDataset,
+    make_contact_dataset,
     load_dex_sample,
     load_grab_sample,
 )

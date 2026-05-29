@@ -14,9 +14,9 @@ from tqdm import tqdm
 
 from utils.common import binary_auprc, topk_recall
 from utils.datasets import (
-    GrabContactMapDataset,
     GrabContactRegionSetDataset,
     collate_grab_contact_region_set_batch,
+    make_contact_dataset,
 )
 from utils.models import RegionConditionedAffordanceCVAE
 from utils.training import (
@@ -85,7 +85,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     np.random.seed(args.seed)
     device = _resolve_device(args.device)
 
-    sample_dataset = GrabContactMapDataset(args.grab_root)
+    sample_dataset = make_contact_dataset(args.grab_root)
     train_indices, val_indices = _split_indices(sample_dataset, args=args)
     if args.max_train_samples is not None:
         if args.max_train_samples <= 0:
@@ -378,7 +378,7 @@ def _evaluate(
 
 
 def _split_indices(
-    dataset: GrabContactMapDataset,
+    dataset,
     *,
     args: argparse.Namespace,
 ) -> tuple[list[int], list[int]]:

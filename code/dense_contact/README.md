@@ -3,8 +3,9 @@
 This directory contains the Stage 1 prototype for learning region-supervised
 dense object-surface contact affordance priors.
 
-The current implementation focuses on GRAB contact-map supervision and trains a
-region-conditioned CVAE:
+The current implementation supports GRAB contact-map supervision and
+DexGraspNet contact-distance supervision through the same region-conditioned
+CVAE training entry point:
 
 ```text
 whole object + all high-contact regions from one contact map + surface queries
@@ -26,10 +27,15 @@ The model does not generate hand poses and does not run hand optimization. Its o
 ## Data Paths
 
 - GRAB exports: `data/contactmap/GRAB/data_extract`
-- DexGraspNet raw distances: `data/contactmap/DexGraspNet/contact_distance_npz`
+- DexGraspNet raw distances, local slice:
+  `data/contactmap/DexGraspNet/contact_distance_npz`
+- DexGraspNet raw distances, full archive:
+  `/mnt/ceph2/wjh/dataset/dexGraspNet/contact_distance_npz`
 
-Only GRAB is currently used by the training scripts. DexGraspNet loaders are
-kept for later distance-supervision training.
+`--grab-root` accepts either a GRAB export root or a DexGraspNet
+`contact_distance_npz` root. DexGraspNet samples are loaded lazily per batch;
+the first run builds an index cache under
+`outputs/dense_contact/cache/dex_indices`.
 
 ## Training
 
@@ -39,7 +45,7 @@ Current region-conditioned CVAE entry point:
 
 ```bash
 python code/dense_contact/train_region_cvae.py \
-  --device cuda \
+  --grab-root data/contactmap/GRAB/data_extract \
   --epochs 20 \
   --batch-size 8 \
   --region-cache-dir outputs/dense_contact/cache/grab_region_sets \
@@ -48,8 +54,34 @@ python code/dense_contact/train_region_cvae.py \
   --region-point-count 256 \
   --query-point-count 2048 \
   --topk-ratio 0.05 \
-  --min-region-vertices 8
+  --min-region-vertices 8 \
+  --device cuda 
 ```
+
+Full DexGraspNet training example for a server run:
+
+```bash
+/data/home/wjh/miniforge3/envs/GripperHandAdapter/bin/python code/dense_contact/train_region_cvae.py \
+  --grab-root /mnt/ceph2/wjh/dataset/dexGraspNet/contact_distance_npz \
+  --output-root outputs/dense_contact/train_region_cvae_dex \
+  --region-cache-dir outputs/dense_contact/cache/dex_region_sets \
+  --epochs 20 \
+  --batch-size 8 \
+  --num-workers 16 \
+  --object-point-count 2048 \
+  --max-regions-per-sample 8 \
+  --region-point-count 256 \
+  --query-point-count 2048 \
+  --topk-ratio 0.05 \
+  --min-region-vertices 8 \
+  --split-mode leave-object-out \
+  --device cuda:0
+  > outputs/dense_contact/train_region_cvae_dex.log 2>&1 &
+```
+
+For DexGraspNet, region extraction is performed lazily from sparse closest
+surface points and kNN grouping instead of writing one region-cache file per
+grasp. The index cache startup cost is expected on the first run.
 
 Important parameters:
 
@@ -57,9 +89,8 @@ Important parameters:
   `contact_frequency > 0` vertices when extracting high-contact regions.
 - `--min-region-vertices`: minimum mesh-connected high-contact component size.
 - `--region-cache-dir`: disk cache for extracted high-contact region sets.
-  Cache keys include the sample path and extraction parameters, so changing
-  `--topk-ratio`, `--threshold`, or `--min-region-vertices` creates separate
-  cache entries.
+  GRAB uses this for mesh-connected region files. DexGraspNet keeps lazy
+  per-batch samples and uses only the dataset index cache.
 - `--object-point-count`: sampled whole-object points per contact-map example.
 - `--max-regions-per-sample`: maximum high-contact components kept from one
   contact map after sorting by heatmap mass.

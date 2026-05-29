@@ -26,6 +26,7 @@ from .datasets import (
     collate_grab_contact_region_set_batch,
     load_dex_sample,
     load_grab_sample,
+    make_contact_dataset,
 )
 from .models import (
     AffordanceQueryDecoder,

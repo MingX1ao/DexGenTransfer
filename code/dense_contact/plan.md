@@ -497,9 +497,9 @@ Current next research milestone:
 
 Current implemented state:
 
-- GRAB contact-map samples load through the canonical surface-contact dataset
-  interface, while DexGraspNet remains a raw distance / closest-point loader for
-  later supervision work.
+- GRAB contact-map samples and DexGraspNet contact-distance samples load through
+  the canonical surface-contact dataset interface and the same
+  `train_region_cvae.py` entry point.
 - High-contact GRAB vertices can be selected by top-k ratio or absolute
   threshold, grouped into mesh-connected components, sampled as fixed-size
   region point clouds, cached on disk, and exported as qualitative PLY files.
@@ -513,6 +513,9 @@ Current implemented state:
 - Query decoding reuses the object MSG hierarchy through feature propagation,
   so dense scores are conditioned on multi-scale local surface geometry without
   recomputing query-local neighborhoods.
+- The point-wise affordance decoder is split out as a separate module from the
+  CVAE wrapper; the CVAE now composes the object/region encoders, feature
+  propagation, posterior/prior heads, and decoder.
 - The current CVAE prototype is trainable end to end:
 
   ```text
@@ -530,6 +533,9 @@ Current implemented state:
 - Region-set extraction now shows build progress and uses a parameter-keyed
   disk cache so repeated training runs do not recompute mesh-connected
   components.
+- DexGraspNet training uses a persistent index cache and lazy per-batch region
+  construction from sparse closest surface points, avoiding a full eager load of
+  the 1M-scale archive.
 - Utility code is organized under `utils/datasets/`, `utils/models/`,
   `utils/analysis/`, `utils/common/`, and `utils/training/`.
 
@@ -538,42 +544,43 @@ Known prototype limits:
 - The PointNet++ baseline is intentionally compact and pure PyTorch; it uses
   MSG radius grouping and interpolation-based feature propagation, but not a
   full multi-stage segmentation head yet.
-- The current objective is weighted BCE + KL + optional mean-score ranking.
-  Region matching, smoothness, top-k set recovery losses, KL annealing, and
-  free-bits are still future extensions.
+- The current objective is still the main unresolved component. Weighted BCE +
+  KL + optional mean-score ranking has not yet produced convincing dense
+  region recovery on held-out objects.
 - Validation is sampled and cheap; it does not yet evaluate dense generated
   region coverage, latent diversity, or downstream hand-optimization impact.
-- DexGraspNet is not part of the active training path.
+- DexGraspNet sparse closest-point supervision is now available for large-scale
+  training, but it is still using the current placeholder soft distance target.
 
 Next development target:
 
 ```text
-PointNet++ baseline + stronger supervision -> useful dense affordance fields
+PointNet++ MSG baseline + revised supervision objective -> useful dense affordance fields
 ```
 
 Next implementation / experiment tasks:
 
-1. Replace region-set mean pooling with a stronger set encoder.
+1. Review recent contact-affordance, contact-map generation, and grasp-prior
+   papers before making the next loss change.
+2. Adjust the loss / supervision objective based on that literature review.
+   - Keep this step deliberately open until the short literature pass is done.
+3. Replace region-set mean pooling with a stronger set encoder if the loss
+   revision still leaves the region condition underused.
    - Include region metadata such as centroid, radius, heatmap mass, and peak.
    - Prefer a small attention or DeepSets block before considering heavier
      transformer-style encoders.
-2. Revisit the supervision target before another long run.
-   - Treat extracted high-contact regions as strong positives for ranking/top-k
-     recovery instead of relying on weighted BCE against raw contact frequency.
-   - Keep zero-contact vertices weak or unlabeled unless there is explicit
-     negative evidence.
-3. Re-run controlled CPU/GPU training sweeps on small but repeatable splits.
+4. Re-run controlled CPU/GPU training sweeps on small but repeatable splits.
    - Record whether loss, KL, AUPRC, top-k recall, score std, and
      positive-vs-unlabeled gap are finite, non-degenerate, and stable across
      seeds.
    - Compare `random-sample` and `leave-object-out` splits before drawing
      conclusions about transfer.
-4. Inspect collapse and calibration failure modes.
+5. Inspect collapse and calibration failure modes.
    - Watch for near-zero KL, constant logits, all-positive predictions, or
      unchanged top-k recall.
    - Tune KL weight, positive weighting, query sampling ratio, and ranking
      weight before adding model capacity.
-5. Add diagnostics only when they answer a concrete failure mode.
+6. Add diagnostics only when they answer a concrete failure mode.
    - Done: extended `metrics.jsonl` with prediction mean/std,
      positive-vs-unlabeled score gap, and posterior-vs-prior decoding
      difference.
@@ -581,11 +588,6 @@ Next implementation / experiment tasks:
      `infer_region_cvae.py`.
    - Useful next diagnostics are per-sample top-k recall and batch export over
      held-out validation samples.
-6. Add the next loss/evaluation layer after the geometry-aware baseline is
-   understood.
-   - Candidate additions: KL annealing or free-bits, top-k region recovery,
-     region-neighborhood IoU, smoothness over mesh/kNN edges, and dense PLY
-     prediction export for qualitative checks.
 
 Note: the current encoder is now a PointNet++ MSG baseline with feature
 propagation to arbitrary query points, but not a full multi-stage segmentation

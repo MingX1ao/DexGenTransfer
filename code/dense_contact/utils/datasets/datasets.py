@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -144,7 +145,7 @@ class DexGraspNetContactDistanceDataset:
             raise FileNotFoundError(f"DexGraspNet root does not exist: {self.root}")
         if not self.root.is_dir():
             raise NotADirectoryError(f"DexGraspNet root is not a directory: {self.root}")
-        self._sample_paths = sorted(self.root.rglob("grasp_*.npz"))
+        self._sample_paths = self._load_or_build_sample_index()
         if not self._sample_paths:
             raise RuntimeError(f"No DexGraspNet grasps found under: {self.root}")
 
@@ -152,7 +153,7 @@ class DexGraspNetContactDistanceDataset:
         return len(self._sample_paths)
 
     def __getitem__(self, index: int) -> CanonicalSurfaceContactSample:
-        path = self._sample_paths[index]
+        path = Path(self._sample_paths[index])
         data = np.load(path, allow_pickle=True)
         object_id = self._load_scalar_string(data, "object_code")
         sample_id = path.stem
@@ -186,10 +187,44 @@ class DexGraspNetContactDistanceDataset:
             sample_id=sample_id,
             obj_points=closest_points.astype(np.float32, copy=False),
             obj_faces=np.empty((0, 3), dtype=np.int64),
-            obj_normals=np.zeros_like(closest_points, dtype=np.float32),
+            obj_normals=_estimate_normals_from_closest_points(
+                hand_points,
+                closest_points,
+            ),
             target_heatmap=target_heatmap,
             metadata=metadata,
         )
+
+    def sample_ids(self) -> list[str]:
+        return [Path(path).stem for path in self._sample_paths]
+
+    def object_id(self, index: int) -> str:
+        path = Path(self._sample_paths[index])
+        return path.parent.name
+
+    def sample_dir(self, index: int) -> Path:
+        return Path(self._sample_paths[index])
+
+    def _discover_sample_paths(self) -> list[str]:
+        jsonl_paths = sorted(self.root.glob("*/*/grasps.jsonl"))
+        if jsonl_paths:
+            sample_paths: list[str] = []
+            for jsonl_path in jsonl_paths:
+                sample_paths.extend(_load_grasp_index_paths(jsonl_path, self.root))
+            return sample_paths
+        return [str(path) for path in sorted(self.root.rglob("grasp_*.npz"))]
+
+    def _load_or_build_sample_index(self) -> list[str]:
+        cache_path = _dex_index_cache_path(self.root)
+        if cache_path.is_file():
+            sample_paths = _read_path_index(cache_path)
+            fixed_paths = [_resolve_dex_sample_path(self.root, path) for path in sample_paths]
+            if fixed_paths != sample_paths:
+                _write_path_index(cache_path, fixed_paths)
+            return fixed_paths
+        sample_paths = self._discover_sample_paths()
+        _write_path_index(cache_path, sample_paths)
+        return sample_paths
 
     @staticmethod
     def _distances_to_soft_contact(distances: np.ndarray) -> np.ndarray:
@@ -229,3 +264,88 @@ def load_grab_sample(dataset_root: str | Path, index: int) -> CanonicalSurfaceCo
 
 def load_dex_sample(dataset_root: str | Path, index: int) -> CanonicalSurfaceContactSample:
     return DexGraspNetContactDistanceDataset(dataset_root)[index]
+
+
+def make_contact_dataset(
+    dataset_root: str | Path,
+) -> GrabContactMapDataset | DexGraspNetContactDistanceDataset:
+    root = Path(dataset_root)
+    if not root.exists():
+        raise FileNotFoundError(f"Contact dataset root does not exist: {root}")
+    if not root.is_dir():
+        raise NotADirectoryError(f"Contact dataset root is not a directory: {root}")
+    if next(root.glob("*/*/contact_stats.npz"), None) is not None:
+        return GrabContactMapDataset(root)
+    if next(root.glob("*/*/grasp_*.npz"), None) is not None:
+        return DexGraspNetContactDistanceDataset(root)
+    if next(root.glob("*/*/*/grasp_*.npz"), None) is not None:
+        return DexGraspNetContactDistanceDataset(root)
+    raise RuntimeError(f"No supported GRAB or DexGraspNet samples found under: {root}")
+
+
+def _estimate_normals_from_closest_points(
+    hand_points: np.ndarray,
+    closest_points: np.ndarray,
+) -> np.ndarray:
+    directions = hand_points - closest_points
+    norms = np.linalg.norm(directions, axis=1, keepdims=True)
+    normals = np.divide(
+        directions,
+        np.maximum(norms, 1e-8),
+        out=np.zeros_like(directions, dtype=np.float32),
+    )
+    return normals.astype(np.float32, copy=False)
+
+
+def _load_grasp_index_paths(jsonl_path: Path, root: Path) -> list[str]:
+    sample_paths: list[str] = []
+    with jsonl_path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            item = json.loads(line)
+            if not isinstance(item, dict) or "npz_path" not in item:
+                raise ValueError(f"Invalid grasp index row in {jsonl_path}")
+            sample_paths.append(_resolve_dex_sample_path(root, str(item["npz_path"])))
+    return sample_paths
+
+
+def _resolve_dex_sample_path(root: Path, sample_path: str) -> str:
+    path = Path(sample_path)
+    if path.is_file():
+        return str(path)
+
+    parts = path.parts
+    if root.name in parts:
+        rel_start = parts.index(root.name) + 1
+        relocated = root.joinpath(*parts[rel_start:])
+        if relocated.is_file():
+            return str(relocated)
+
+    if len(parts) >= 3:
+        relocated = root / parts[-3] / parts[-2] / parts[-1]
+        if relocated.is_file():
+            return str(relocated)
+
+    return str(path)
+
+
+def _dex_index_cache_path(root: Path) -> Path:
+    payload = {
+        "root": str(root.resolve()),
+        "mtime_ns": root.stat().st_mtime_ns,
+    }
+    digest = hashlib.sha1(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    return Path("outputs/dense_contact/cache/dex_indices") / f"{digest}.npy"
+
+
+def _read_path_index(path: Path) -> list[str]:
+    return np.load(path, allow_pickle=False).tolist()
+
+
+def _write_path_index(path: Path, sample_paths: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".tmp.npy")
+    np.save(tmp_path, np.asarray(sample_paths))
+    tmp_path.replace(path)

@@ -11,7 +11,12 @@ import torch
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
-from .datasets import GrabContactMapDataset
+from .datasets import (
+    CanonicalSurfaceContactSample,
+    DexGraspNetContactDistanceDataset,
+    GrabContactMapDataset,
+    make_contact_dataset,
+)
 from ..analysis.region_extraction import ContactRegion, extract_high_contact_regions
 
 
@@ -40,7 +45,8 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
         region_cache_dir: str | Path | None = None,
         seed: int = 0,
     ) -> None:
-        self.dataset = GrabContactMapDataset(grab_root)
+        self.dataset = make_contact_dataset(grab_root)
+        self.lazy_regions = isinstance(self.dataset, DexGraspNetContactDistanceDataset)
         self.sample_indices = (
             list(range(len(self.dataset))) if sample_indices is None else sample_indices
         )
@@ -66,13 +72,22 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
         if self.region_cache_dir is not None:
             self.region_cache_dir.mkdir(parents=True, exist_ok=True)
         self.seed = seed
-        self.entries = self._build_entries(
-            topk_ratio=topk_ratio,
-            threshold=threshold,
-            min_region_vertices=min_region_vertices,
-        )
-        if not self.entries:
-            raise RuntimeError("No high-contact region sets extracted from the requested samples")
+        self.topk_ratio = topk_ratio
+        self.threshold = threshold
+        self.min_region_vertices = min_region_vertices
+        if self.lazy_regions:
+            self.entries = [
+                GrabRegionSetEntry(sample_index=sample_index, regions=())
+                for sample_index in self.sample_indices
+            ]
+        else:
+            self.entries = self._build_entries(
+                topk_ratio=topk_ratio,
+                threshold=threshold,
+                min_region_vertices=min_region_vertices,
+            )
+            if not self.entries:
+                raise RuntimeError("No high-contact region sets extracted from the requested samples")
 
     def __len__(self) -> int:
         return len(self.entries)
@@ -80,6 +95,18 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
     def __getitem__(self, index: int) -> dict[str, Any]:
         entry = self.entries[index]
         sample = self.dataset[entry.sample_index]
+        regions = (
+            self._load_or_extract_regions(
+                entry.sample_index,
+                topk_ratio=self.topk_ratio,
+                threshold=self.threshold,
+                min_region_vertices=self.min_region_vertices,
+            )[: self.max_regions_per_sample]
+            if self.lazy_regions
+            else entry.regions
+        )
+        if not regions:
+            raise RuntimeError(f"No high-contact regions for sample index {entry.sample_index}")
         rng = np.random.default_rng(self.seed + index * 1_000_003)
         center, scale = _normalization_params(sample.obj_points)
         normalized_points = _normalize_points(sample.obj_points, center, scale)
@@ -89,14 +116,14 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
             normalized_points,
             sample.obj_normals,
             sample.target_heatmap,
-            entry.regions,
+            regions,
             rng,
         )
         query_indices = self._sample_query_indices(sample.target_heatmap, rng)
 
         return {
             "sample_index": torch.tensor(entry.sample_index, dtype=torch.long),
-            "region_count": torch.tensor(len(entry.regions), dtype=torch.long),
+            "region_count": torch.tensor(len(regions), dtype=torch.long),
             "object_id": sample.object_id,
             "sample_id": sample.sample_id,
             "normalization_center": torch.from_numpy(center),
@@ -114,12 +141,12 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
                 sample.target_heatmap[query_indices].astype(np.float32, copy=False)
             ),
             "region_vertex_indices": torch.from_numpy(
-                np.concatenate([region.vertex_indices for region in entry.regions]).astype(
+                np.concatenate([region.vertex_indices for region in regions]).astype(
                     np.int64,
                     copy=False,
                 )
             ),
-            "region_metadata": [_region_metadata(region) for region in entry.regions],
+            "region_metadata": [_region_metadata(region) for region in regions],
         }
 
     def _build_entries(
@@ -170,17 +197,15 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
             return _load_cached_regions(cache_path)
 
         sample = self.dataset[sample_index]
-        result = extract_high_contact_regions(
-            sample.obj_points,
-            sample.obj_faces,
-            sample.target_heatmap,
+        regions = _extract_regions(
+            sample,
             topk_ratio=topk_ratio,
             threshold=threshold,
             min_region_vertices=min_region_vertices,
         )
         if cache_path is not None:
-            _save_cached_regions(cache_path, result.regions)
-        return result.regions
+            _save_cached_regions(cache_path, regions)
+        return regions
 
     def _region_cache_path(
         self,
@@ -190,11 +215,10 @@ class GrabContactRegionSetDataset(Dataset[dict[str, Any]]):
         threshold: float | None,
         min_region_vertices: int,
     ) -> Path | None:
-        if self.region_cache_dir is None:
+        if self.region_cache_dir is None or self.lazy_regions:
             return None
-        sample_dir = self.dataset.sample_dir(sample_index)
         payload = {
-            "sample_dir": str(sample_dir.resolve()),
+            "sample_key": _sample_key(self.dataset, sample_index),
             "topk_ratio": float(topk_ratio),
             "threshold": None if threshold is None else float(threshold),
             "min_region_vertices": int(min_region_vertices),
@@ -298,6 +322,147 @@ def _region_metadata(region: ContactRegion) -> dict[str, Any]:
     }
 
 
+def _extract_regions(
+    sample: CanonicalSurfaceContactSample,
+    *,
+    topk_ratio: float,
+    threshold: float | None,
+    min_region_vertices: int,
+) -> tuple[ContactRegion, ...]:
+    if sample.obj_faces.size > 0:
+        return extract_high_contact_regions(
+            sample.obj_points,
+            sample.obj_faces,
+            sample.target_heatmap,
+            topk_ratio=topk_ratio,
+            threshold=threshold,
+            min_region_vertices=min_region_vertices,
+        ).regions
+    return _extract_point_cloud_regions(
+        sample.obj_points,
+        sample.target_heatmap,
+        topk_ratio=topk_ratio,
+        threshold=threshold,
+        min_region_vertices=min_region_vertices,
+    )
+
+
+def _extract_point_cloud_regions(
+    points: np.ndarray,
+    target_heatmap: np.ndarray,
+    *,
+    topk_ratio: float,
+    threshold: float | None,
+    min_region_vertices: int,
+) -> tuple[ContactRegion, ...]:
+    selected = _select_positive_vertices(
+        target_heatmap,
+        topk_ratio=topk_ratio,
+        threshold=threshold,
+        min_count=min_region_vertices,
+    )
+    if selected.size == 0:
+        return ()
+    components = _knn_components(points, selected, k=8)
+    regions = [
+        _make_point_region(points, target_heatmap, component)
+        for component in components
+        if component.shape[0] >= min_region_vertices
+    ]
+    regions.sort(key=lambda region: region.heatmap_mass, reverse=True)
+    return tuple(regions)
+
+
+def _select_positive_vertices(
+    target_heatmap: np.ndarray,
+    *,
+    topk_ratio: float,
+    threshold: float | None,
+    min_count: int = 1,
+) -> np.ndarray:
+    positive = np.flatnonzero(target_heatmap > 0.0)
+    if positive.size == 0:
+        return np.empty((0,), dtype=np.int64)
+    if threshold is not None:
+        return np.flatnonzero((target_heatmap > 0.0) & (target_heatmap >= threshold)).astype(
+            np.int64,
+            copy=False,
+        )
+    if topk_ratio <= 0.0 or topk_ratio > 1.0:
+        raise ValueError("topk_ratio must be in (0, 1]")
+    k = max(min_count, int(round(target_heatmap.shape[0] * topk_ratio)))
+    k = min(k, positive.size)
+    chosen = np.argpartition(-target_heatmap[positive], kth=k - 1)[:k]
+    return np.sort(positive[chosen].astype(np.int64, copy=False))
+
+
+def _knn_components(points: np.ndarray, selected: np.ndarray, *, k: int) -> list[np.ndarray]:
+    selected = np.asarray(selected, dtype=np.int64)
+    if selected.size == 0:
+        return []
+    selected_set = set(selected.tolist())
+    selected_points = points[selected]
+    distances = np.linalg.norm(
+        selected_points[:, None, :] - selected_points[None, :, :],
+        axis=-1,
+    )
+    neighbor_count = min(k + 1, selected.size)
+    neighbors = np.argpartition(distances, kth=neighbor_count - 1, axis=1)[:, :neighbor_count]
+    adjacency: dict[int, list[int]] = {int(vertex): [] for vertex in selected}
+    for row, local_neighbors in enumerate(neighbors):
+        source = int(selected[row])
+        for local_neighbor in local_neighbors:
+            target = int(selected[int(local_neighbor)])
+            if target != source and target in selected_set:
+                adjacency[source].append(target)
+                adjacency[target].append(source)
+
+    components: list[np.ndarray] = []
+    visited: set[int] = set()
+    for vertex in selected:
+        start = int(vertex)
+        if start in visited:
+            continue
+        stack = [start]
+        visited.add(start)
+        component = []
+        while stack:
+            current = stack.pop()
+            component.append(current)
+            for neighbor in adjacency[current]:
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    stack.append(neighbor)
+        components.append(np.asarray(component, dtype=np.int64))
+    return components
+
+
+def _make_point_region(
+    points: np.ndarray,
+    target_heatmap: np.ndarray,
+    vertex_indices: np.ndarray,
+) -> ContactRegion:
+    vertex_indices = np.sort(vertex_indices.astype(np.int64, copy=False))
+    values = target_heatmap[vertex_indices]
+    region_points = points[vertex_indices]
+    heatmap_mass = float(np.sum(values))
+    weights = values / heatmap_mass if heatmap_mass > 0.0 else None
+    centroid = (
+        np.sum(region_points * weights[:, None], axis=0)
+        if weights is not None
+        else np.mean(region_points, axis=0)
+    ).astype(np.float32, copy=False)
+    radius = float(np.max(np.linalg.norm(region_points - centroid[None, :], axis=1)))
+    return ContactRegion(
+        vertex_indices=vertex_indices,
+        heatmap_mass=heatmap_mass,
+        heatmap_mean=float(np.mean(values)),
+        heatmap_peak=float(np.max(values)),
+        centroid=centroid,
+        radius=radius,
+    )
+
+
 def _normalization_params(points: np.ndarray) -> tuple[np.ndarray, float]:
     bbox_min = np.min(points, axis=0)
     bbox_max = np.max(points, axis=0)
@@ -310,6 +475,13 @@ def _normalization_params(points: np.ndarray) -> tuple[np.ndarray, float]:
 
 def _normalize_points(points: np.ndarray, center: np.ndarray, scale: float) -> np.ndarray:
     return ((points - center[None, :]) / scale).astype(np.float32, copy=False)
+
+
+def _sample_key(
+    dataset: GrabContactMapDataset | DexGraspNetContactDistanceDataset,
+    sample_index: int,
+) -> str:
+    return str(dataset.sample_dir(sample_index).resolve())
 
 
 def _save_cached_regions(path: Path, regions: tuple[ContactRegion, ...]) -> None:
