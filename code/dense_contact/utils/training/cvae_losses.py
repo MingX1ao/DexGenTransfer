@@ -12,6 +12,7 @@ from ..models import RegionConditionedAffordanceCVAEOutput
 class RegionCVAELoss:
     total: torch.Tensor
     affordance: torch.Tensor
+    dice: torch.Tensor
     kl: torch.Tensor
     ranking: torch.Tensor
 
@@ -21,6 +22,7 @@ def compute_region_cvae_loss(
     query_targets: torch.Tensor,
     *,
     kl_weight: float = 1e-3,
+    dice_weight: float = 1.0,
     positive_weight: float = 2.0,
     ranking_weight: float = 0.0,
     ranking_margin: float = 0.1,
@@ -32,6 +34,8 @@ def compute_region_cvae_loss(
         )
     if kl_weight < 0.0:
         raise ValueError("kl_weight must be non-negative")
+    if dice_weight < 0.0:
+        raise ValueError("dice_weight must be non-negative")
     if positive_weight <= 0.0:
         raise ValueError("positive_weight must be positive")
     if ranking_weight < 0.0:
@@ -48,6 +52,7 @@ def compute_region_cvae_loss(
         query_targets.clamp(0.0, 1.0),
         weight=weights,
     )
+    dice = soft_dice_loss(output.query_logits, query_targets.clamp(0.0, 1.0))
     kl = gaussian_kl_divergence(
         output.posterior_mu,
         output.posterior_logvar,
@@ -59,8 +64,37 @@ def compute_region_cvae_loss(
         positive_mask,
         margin=ranking_margin,
     )
-    total = affordance + kl_weight * kl + ranking_weight * ranking
-    return RegionCVAELoss(total=total, affordance=affordance, kl=kl, ranking=ranking)
+    total = affordance + dice_weight * dice + kl_weight * kl + ranking_weight * ranking
+    return RegionCVAELoss(
+        total=total,
+        affordance=affordance,
+        dice=dice,
+        kl=kl,
+        ranking=ranking,
+    )
+
+
+def soft_dice_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    if logits.shape != targets.shape:
+        raise ValueError(
+            f"logits and targets must have matching shape, got {tuple(logits.shape)} "
+            f"and {tuple(targets.shape)}"
+        )
+    if eps <= 0.0:
+        raise ValueError("eps must be positive")
+
+    probs = torch.sigmoid(logits)
+    targets = targets.to(dtype=probs.dtype).clamp(0.0, 1.0)
+    reduce_dims = tuple(range(1, probs.ndim))
+    intersection = torch.sum(probs * targets, dim=reduce_dims)
+    denominator = torch.sum(probs, dim=reduce_dims) + torch.sum(targets, dim=reduce_dims)
+    dice = (2.0 * intersection + eps) / denominator.clamp_min(eps)
+    return (1.0 - dice).mean()
 
 
 def gaussian_kl_divergence(
@@ -111,4 +145,3 @@ def _positive_unlabeled_ranking_loss(
         torch.zeros_like(logits),
     ).sum(dim=1) / negative_counts.clamp_min(1)
     return F.relu(margin - positive_scores[valid] + negative_scores[valid]).mean()
-

@@ -58,6 +58,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--kl-weight", type=float, default=1e-3)
+    parser.add_argument("--dice-weight", type=float, default=1.0)
     parser.add_argument("--positive-weight", type=float, default=2.0)
     parser.add_argument("--ranking-weight", type=float, default=0.0)
     parser.add_argument("--ranking-margin", type=float, default=0.1)
@@ -234,6 +235,7 @@ def _train_one_epoch(
     model.train()
     losses: list[float] = []
     affordance_losses: list[float] = []
+    dice_losses: list[float] = []
     kl_losses: list[float] = []
     ranking_losses: list[float] = []
     score_stats = ScoreDiagnostics()
@@ -254,6 +256,7 @@ def _train_one_epoch(
             output,
             query_targets,
             kl_weight=args.kl_weight,
+            dice_weight=args.dice_weight,
             positive_weight=args.positive_weight,
             ranking_weight=args.ranking_weight,
             ranking_margin=args.ranking_margin,
@@ -263,12 +266,14 @@ def _train_one_epoch(
         optimizer.step()
         losses.append(float(loss.total.detach().cpu()))
         affordance_losses.append(float(loss.affordance.detach().cpu()))
+        dice_losses.append(float(loss.dice.detach().cpu()))
         kl_losses.append(float(loss.kl.detach().cpu()))
         ranking_losses.append(float(loss.ranking.detach().cpu()))
         score_stats.update(output.query_logits, query_targets)
     return {
         "train_loss": _mean_or_zero(losses),
         "train_affordance_loss": _mean_or_zero(affordance_losses),
+        "train_dice_loss": _mean_or_zero(dice_losses),
         "train_kl_loss": _mean_or_zero(kl_losses),
         "train_ranking_loss": _mean_or_zero(ranking_losses),
         **score_stats.metrics(prefix="train"),
@@ -286,6 +291,7 @@ def _evaluate(
     model.eval()
     losses: list[float] = []
     affordance_losses: list[float] = []
+    dice_losses: list[float] = []
     kl_losses: list[float] = []
     ranking_losses: list[float] = []
     labels: list[np.ndarray] = []
@@ -333,12 +339,14 @@ def _evaluate(
             output,
             query_targets,
             kl_weight=args.kl_weight,
+            dice_weight=args.dice_weight,
             positive_weight=args.positive_weight,
             ranking_weight=args.ranking_weight,
             ranking_margin=args.ranking_margin,
         )
         losses.append(float(loss.total.detach().cpu()))
         affordance_losses.append(float(loss.affordance.detach().cpu()))
+        dice_losses.append(float(loss.dice.detach().cpu()))
         kl_losses.append(float(loss.kl.detach().cpu()))
         ranking_losses.append(float(loss.ranking.detach().cpu()))
         labels.append((batch["query_targets"].detach().cpu().numpy() > 0.0).astype(np.float32).reshape(-1))
@@ -353,6 +361,7 @@ def _evaluate(
         return {
             "val_loss": 0.0,
             "val_affordance_loss": 0.0,
+            "val_dice_loss": 0.0,
             "val_kl_loss": 0.0,
             "val_ranking_loss": 0.0,
             "val_auprc": 0.0,
@@ -367,6 +376,7 @@ def _evaluate(
     return {
         "val_loss": _mean_or_zero(losses),
         "val_affordance_loss": _mean_or_zero(affordance_losses),
+        "val_dice_loss": _mean_or_zero(dice_losses),
         "val_kl_loss": _mean_or_zero(kl_losses),
         "val_ranking_loss": _mean_or_zero(ranking_losses),
         "val_auprc": binary_auprc(label_array, score_array),
