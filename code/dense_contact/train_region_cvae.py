@@ -46,7 +46,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--object-point-count", type=int, default=2048)
     parser.add_argument("--region-point-count", type=int, default=256)
     parser.add_argument("--query-point-count", type=int, default=2048)
-    parser.add_argument("--positive-query-ratio", type=float, default=0)
+    parser.add_argument("--positive-query-ratio", type=float, default=0.5)
     parser.add_argument("--max-regions-per-sample", type=int, default=8)
     parser.add_argument("--topk-ratio", type=float, default=0.05)
     parser.add_argument("--threshold", type=float, default=None)
@@ -58,6 +58,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--kl-weight", type=float, default=1e-3)
+    parser.add_argument(
+        "--train-latent-mode",
+        choices=("sample", "mean"),
+        default="sample",
+        help=(
+            "Use stochastic posterior samples during training, or deterministic "
+            "posterior means for overfit diagnostics."
+        ),
+    )
     parser.add_argument("--dice-weight", type=float, default=1.0)
     parser.add_argument("--positive-weight", type=float, default=2.0)
     parser.add_argument("--ranking-weight", type=float, default=0.0)
@@ -71,6 +80,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-val-samples-eval", type=int, default=128)
     parser.add_argument("--max-train-samples", type=int, default=None)
     parser.add_argument("--max-val-samples", type=int, default=None)
+    parser.add_argument(
+        "--sample-indices",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated dataset indices used for both train and validation; "
+            "intended for single-sample overfit diagnostics."
+        ),
+    )
     parser.add_argument("--topk-min-count", type=int, default=32)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", type=str, default="auto")
@@ -87,7 +105,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     device = _resolve_device(args.device)
 
     sample_dataset = make_contact_dataset(args.grab_root)
-    train_indices, val_indices = _split_indices(sample_dataset, args=args)
+    fixed_sample_indices = _parse_sample_indices(args.sample_indices)
+    if fixed_sample_indices is None:
+        train_indices, val_indices = _split_indices(sample_dataset, args=args)
+    else:
+        _validate_sample_indices(fixed_sample_indices, dataset_size=len(sample_dataset))
+        train_indices = fixed_sample_indices
+        val_indices = list(fixed_sample_indices)
     if args.max_train_samples is not None:
         if args.max_train_samples <= 0:
             raise ValueError("max_train_samples must be positive when provided")
@@ -101,7 +125,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if not val_indices:
         raise RuntimeError("Validation split is empty after max_val_samples")
     train_dataset = _make_region_dataset(args, train_indices, seed=args.seed)
-    val_dataset = _make_region_dataset(args, val_indices, seed=args.seed + 10_000)
+    val_seed = args.seed if fixed_sample_indices is not None else args.seed + 10_000
+    val_dataset = _make_region_dataset(args, val_indices, seed=val_seed)
 
     train_loader = DataLoader(
         train_dataset,
@@ -111,7 +136,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         pin_memory=device.type == "cuda",
         persistent_workers=args.num_workers > 0,
         collate_fn=collate_grab_contact_region_set_batch,
-        drop_last=True,
+        drop_last=False,
     )
     val_loader = DataLoader(
         val_dataset,
@@ -248,7 +273,7 @@ def _train_one_epoch(
             batch["region_mask"].to(device),
             batch["query_points"].to(device),
             batch["query_normals"].to(device),
-            sample_latent=True,
+            sample_latent=args.train_latent_mode == "sample",
             use_posterior=True,
         )
         query_targets = batch["query_targets"].to(device)
@@ -416,6 +441,27 @@ def _split_indices(
     if not val_indices:
         raise RuntimeError("Validation split is empty")
     return train_indices, val_indices
+
+
+def _parse_sample_indices(sample_indices_arg: str | None) -> list[int] | None:
+    if sample_indices_arg is None:
+        return None
+    raw_items = [item.strip() for item in sample_indices_arg.split(",")]
+    if not raw_items or any(item == "" for item in raw_items):
+        raise ValueError("sample_indices must be a comma-separated list of integers")
+    sample_indices = [int(item) for item in raw_items]
+    if not sample_indices:
+        raise ValueError("sample_indices must not be empty")
+    return sample_indices
+
+
+def _validate_sample_indices(sample_indices: list[int], *, dataset_size: int) -> None:
+    invalid = [index for index in sample_indices if index < 0 or index >= dataset_size]
+    if invalid:
+        raise ValueError(
+            "sample_indices contains out-of-range values "
+            f"{invalid}; dataset_size={dataset_size}"
+        )
 
 
 def _resolve_device(device_arg: str) -> torch.device:

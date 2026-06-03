@@ -6,7 +6,11 @@ from .datasets import (
     load_dex_sample,
     load_grab_sample,
 )
-from .contact_cvae_dataset import ContactCVAEDataset, collate_contact_cvae_batch
+from .contact_cvae_dataset import (
+    CONTACT_CVAE_TARGET_MODES,
+    ContactCVAEDataset,
+    collate_contact_cvae_batch,
+)
 from .patch_dataset import GrabQueryDataset
 from .region_dataset import (
     GrabContactRegionSetDataset,

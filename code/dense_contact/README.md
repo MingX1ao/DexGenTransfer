@@ -72,6 +72,34 @@ python code/dense_contact/train_region_cvae.py \
   --device cuda 
 ```
 
+RegionCVAE single-sample overfit diagnostic:
+
+```bash
+/data/home/wjh/miniforge3/envs/GripperHandAdapter/bin/python code/dense_contact/train_region_cvae.py \
+  --grab-root data/contactmap/GRAB/data_extract \
+  --output-root outputs/dense_contact/overfit_region_cvae_A \
+  --region-cache-dir outputs/dense_contact/cache/grab_region_sets \
+  --sample-indices 0 \
+  --epochs 300 \
+  --batch-size 1 \
+  --num-workers 0 \
+  --object-point-count 2048 \
+  --region-point-count 256 \
+  --query-point-count 2048 \
+  --positive-query-ratio 0.5 \
+  --max-regions-per-sample 8 \
+  --topk-ratio 0.05 \
+  --kl-weight 0 \
+  --train-latent-mode mean \
+  --learning-rate 1e-3 \
+  --device cuda
+```
+
+This uses the same region-set sample and sampled points for train and
+validation, disables KL, and removes latent sampling noise so the region model
+must be able to memorize one dense query target before testing full-data
+generalization.
+
 Contact2Grasp-style ContactCVAE baseline:
 
 ```bash
@@ -88,6 +116,34 @@ python code/dense_contact/train_contact_cvae.py \
 
 The same argument is also available as `--grab-root` for compatibility with
 existing scripts.
+
+Single-sample overfit diagnostic A:
+
+```bash
+/data/home/wjh/miniforge3/envs/GripperHandAdapter/bin/python code/dense_contact/train_contact_cvae.py \
+  --contact-root data/contactmap/GRAB/data_extract \
+  --output-root outputs/dense_contact/overfit_contact_cvae_A \
+  --sample-indices 0 \
+  --epochs 300 \
+  --batch-size 1 \
+  --num-workers 0 \
+  --point-count 2048 \
+  --positive-point-ratio 0.5 \
+  --target-mode binary-topk \
+  --target-topk-ratio 0.05 \
+  --kl-weight 0 \
+  --train-latent-mode mean \
+  --bce-weight 0.5 \
+  --dice-weight 0.5 \
+  --learning-rate 1e-3 \
+  --device cuda
+```
+
+This uses the same dataset index and sampled points for train and validation,
+converts the target to a binary top-k contact mask, and disables KL so the
+posterior path must be able to memorize one contact map before testing harder
+settings. `--train-latent-mode mean` removes reparameterization noise for this
+overfit diagnostic; omit it to keep stochastic ContactCVAE training.
 
 Full DexGraspNet training example for a server run:
 
@@ -128,9 +184,14 @@ Important parameters:
 - `--region-point-count`: sampled points per high-contact region.
 - `--query-point-count`: sampled surface points decoded into dense affordance
   logits.
+- `--sample-indices`: comma-separated dataset indices used for both train and
+  validation for overfit diagnostics.
 - `--local-feature-dim`: feature dimension after interpolating PointNet++ MSG
   set-abstraction features to query points.
 - `--kl-weight`: KL weight between posterior and object-conditioned prior.
+- `--train-latent-mode`: `sample` keeps stochastic posterior sampling during
+  training; `mean` uses the posterior mean and is useful for single-sample
+  overfit diagnostics.
 - `--positive-weight`: BCE weight applied to positive query points.
 - `--ranking-weight`: optional positive-unlabeled ranking loss weight.
 
@@ -140,12 +201,22 @@ Important ContactCVAE parameters:
 - `--positive-point-ratio`: optional ablation knob for oversampling points with
   `target_heatmap > 0`; the default is `0.0`, matching uniform paper-style
   point sampling.
+- `--target-mode`: contact supervision target for ContactCVAE. `soft-frequency`
+  keeps the raw contact frequency, `binary-positive` turns any positive
+  frequency into `1`, and `binary-topk` keeps only the strongest positive
+  points.
+- `--target-topk-ratio`: object-vertex fraction selected by `binary-topk`.
+- `--sample-indices`: comma-separated dataset indices used for both train and
+  validation for overfit diagnostics.
 - `--local-feature-dim`: PointNet per-point feature dimension, default `64`.
 - `--global-feature-dim`: PointNet global object feature dimension, default
   `1024`.
 - `--latent-dim`: Gaussian contact latent dimension, default `64`.
 - `--bce-weight`, `--dice-weight`, `--kl-weight`: default to the
   Contact2Grasp-style `0.5`, `0.5`, and `1e-3`.
+- `--train-latent-mode`: `sample` keeps stochastic posterior sampling during
+  training; `mean` uses the posterior mean and is useful for single-sample
+  overfit diagnostics.
 
 ## Inference / Validation Export
 

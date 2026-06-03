@@ -1,6 +1,6 @@
 # Dense Contact Plan
 
-Status date: 2026-05-22.
+Status date: 2026-06-03.
 
 This directory tracks the next research direction after
 `code/offline_baseline`: learning a transferable representation of sparse
@@ -588,6 +588,198 @@ Next implementation / experiment tasks:
      `infer_region_cvae.py`.
    - Useful next diagnostics are per-sample top-k recall and batch export over
      held-out validation samples.
+
+### ContactCVAE Collapse Diagnostic Ladder
+
+Context as of 2026-06-03:
+
+- The Contact2Grasp-style ContactCVAE and the region CVAE both showed nearly
+  constant outputs in short full training runs.
+- The min-max output normalization experiment did not fix collapse and was
+  reverted.
+- Single-sample ContactCVAE overfit tests show that the dataset path, target
+  construction, decoder, and gradients are functional. The remaining question
+  is whether the full-run collapse is mostly undertraining, supervision
+  imbalance, latent/KL pressure, or a model/object-conditioning issue.
+
+Diagnostic experiments should be run in order, changing one axis at a time.
+
+#### A. Single-Sample Overfit Sanity Check
+
+Status: done.
+
+Purpose:
+
+- Prove the model can memorize one contact map before changing full-data
+  training.
+- Remove confounders from data size, split difficulty, and latent sampling
+  noise.
+
+Settings:
+
+- `--sample-indices 0`
+- `--target-mode binary-topk`
+- `--target-topk-ratio 0.05`
+- `--kl-weight 0`
+- `--train-latent-mode mean`
+- Compare `--positive-point-ratio 0.5` and `0.0`.
+
+Observed:
+
+- Balanced sampling (`positive_point_ratio=0.5`) overfits quickly by AUPRC,
+  loss, score std, and positive-vs-unlabeled score gap.
+- Uniform sampling (`positive_point_ratio=0.0`) also overfits, but more slowly
+  because only about 5% of sampled points are positive.
+- Top-k recall is capped by the sampled positive count. With
+  `positive_point_ratio=0.5`, recall@5% is capped around `0.095`, so AUPRC,
+  loss, score std, and positive-vs-unlabeled gap are more useful diagnostics.
+
+Conclusion:
+
+- Collapse is not caused by a broken ContactCVAE forward path, loss wiring, or
+  target indexing.
+
+#### B. 300-Epoch Unchanged Full ContactCVAE Baseline
+
+Status: next.
+
+Purpose:
+
+- Test the simplest hypothesis: 20 epochs may be too short for the current
+  ContactCVAE baseline.
+
+Settings:
+
+- Keep the same configuration as the latest short full ContactCVAE baseline.
+- Change only the training length to `--epochs 300`.
+- Keep the same split mode, target mode, point sampling, KL weight, latent
+  sampling mode, optimizer, and model dimensions.
+
+Primary comparisons:
+
+- Compare metrics at epochs `20`, `50`, `100`, `200`, and `300`.
+- Compare against the existing short runs under
+  `outputs/dense_contact/train_contact_cvae`.
+- Track `val_auprc`, `val_topk_recall`, posterior/prior score std,
+  positive-vs-unlabeled score gap, and posterior-vs-prior score difference.
+
+Success criterion:
+
+- Outputs stop being constant after epoch 20 and score std / positive gap grow
+  steadily while validation AUPRC or top-k recall improves.
+
+Failure criterion:
+
+- Outputs remain near-constant through 300 epochs, or improve only on training
+  while validation still has no usable top-k separation.
+
+#### C. Full Training With Binary Top-k Targets
+
+Status: queued after B.
+
+Purpose:
+
+- Isolate whether raw soft `contact_frequency` targets are too weak or too
+  averaged for stable full-data ContactCVAE training.
+
+Settings:
+
+- Use the full train/validation split, not `--sample-indices`.
+- Use `--target-mode binary-topk --target-topk-ratio 0.05`.
+- Start with paper-style uniform point sampling:
+  `--positive-point-ratio 0.0`.
+- Keep stochastic latent training and the default KL weight unless B proves
+  that these alone are the main failure.
+- Train for 300 epochs.
+
+Readout:
+
+- If binary targets train while soft-frequency targets collapse, the immediate
+  issue is supervision scale / target ambiguity rather than model capacity.
+- If both collapse, move to latent/KL and sampling diagnostics.
+
+#### D. Latent Sampling and KL Pressure Sweep
+
+Status: queued after B/C.
+
+Purpose:
+
+- Determine whether stochastic posterior sampling, KL regularization, or
+  posterior-prior matching pressure is pushing the model toward an average
+  contact map.
+
+Controlled variants:
+
+- `--train-latent-mode mean --kl-weight 0`
+- `--train-latent-mode sample --kl-weight 0`
+- `--train-latent-mode sample --kl-weight 1e-4`
+- `--train-latent-mode sample --kl-weight 1e-3`
+
+Preferred target for this sweep:
+
+- Use the best-performing target from B/C.
+
+Readout:
+
+- If mean-latent full training works but sample-latent fails, the
+  reparameterization noise is too strong for the current decoder/object
+  conditioning.
+- If KL > 0 collapses but KL = 0 works, add KL annealing, free bits, or delay
+  prior matching until reconstruction is stable.
+- If posterior decoding works but prior decoding remains constant, the problem
+  is prior learning rather than dense reconstruction.
+
+#### E. Sampling and Positive-Unlabeled Loss Balance
+
+Status: queued after C/D.
+
+Purpose:
+
+- Check whether the optimizer receives too little positive signal under
+  uniform point sampling, especially for binary top-k targets.
+
+Controlled variants:
+
+- `--positive-point-ratio 0.0`
+- `--positive-point-ratio 0.25`
+- `--positive-point-ratio 0.5`
+- Optional positive BCE weighting after sampling effects are understood.
+
+Important metric note:
+
+- Positive oversampling changes the positive count in sampled validation
+  batches and can cap or distort `topk_recall`. Use AUPRC, score std,
+  positive-vs-unlabeled score gap, and full-surface exports when comparing
+  oversampled runs.
+- If oversampling is used for training, prefer evaluating on uniform or
+  full-surface samples to avoid judging the model on the sampler distribution.
+
+Decision rule:
+
+- If oversampling fixes optimization but uniform evaluation remains useful,
+  keep balanced training sampling and add a separate uniform/full-surface
+  validation path.
+- If oversampling only improves sampled metrics but not full-surface recovery,
+  treat it as a diagnostic tool rather than the final objective.
+
+#### F. Model/Conditioning Check
+
+Status: only after B-E.
+
+Purpose:
+
+- Escalate to architecture changes only if longer training, target choice,
+  latent/KL settings, and sampling balance do not explain collapse.
+
+Candidate checks:
+
+- Increase decoder/local/global feature dimensions.
+- Add stronger local geometry features or PointNet++ feature propagation to the
+  ContactCVAE baseline.
+- Compare posterior reconstruction against prior generation separately.
+- Export full-surface heatmaps from selected validation samples and inspect
+  whether errors are object-global averages, misplaced local regions, or overly
+  broad contact blobs.
 
 Note: the current encoder is now a PointNet++ MSG baseline with feature
 propagation to arbitrary query points, but not a full multi-stage segmentation
