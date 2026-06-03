@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from ..models import RegionConditionedAffordanceCVAEOutput
+from ..models import ContactCVAEOutput, RegionConditionedAffordanceCVAEOutput
 
 
 @dataclass(frozen=True)
@@ -15,6 +15,52 @@ class RegionCVAELoss:
     dice: torch.Tensor
     kl: torch.Tensor
     ranking: torch.Tensor
+
+
+@dataclass(frozen=True)
+class ContactCVAELoss:
+    total: torch.Tensor
+    bce: torch.Tensor
+    dice: torch.Tensor
+    kl: torch.Tensor
+
+
+def compute_contact_cvae_loss(
+    output: ContactCVAEOutput,
+    contact_targets: torch.Tensor,
+    *,
+    bce_weight: float = 0.5,
+    dice_weight: float = 0.5,
+    kl_weight: float = 1e-3,
+    positive_weight: float = 1.0,
+) -> ContactCVAELoss:
+    if output.contact_logits.shape != contact_targets.shape:
+        raise ValueError(
+            "contact_logits and contact_targets must have matching shape, "
+            f"got {tuple(output.contact_logits.shape)} and {tuple(contact_targets.shape)}"
+        )
+    if bce_weight < 0.0:
+        raise ValueError("bce_weight must be non-negative")
+    if dice_weight < 0.0:
+        raise ValueError("dice_weight must be non-negative")
+    if kl_weight < 0.0:
+        raise ValueError("kl_weight must be non-negative")
+    if positive_weight <= 0.0:
+        raise ValueError("positive_weight must be positive")
+
+    contact_targets = contact_targets.to(dtype=output.contact_logits.dtype).clamp(0.0, 1.0)
+    positive_mask = contact_targets > 0.0
+    weights = torch.ones_like(contact_targets)
+    weights = torch.where(positive_mask, weights * positive_weight, weights)
+    bce = F.binary_cross_entropy_with_logits(
+        output.contact_logits,
+        contact_targets,
+        weight=weights,
+    )
+    dice = soft_dice_loss(output.contact_logits, contact_targets)
+    kl = standard_gaussian_kl_divergence(output.posterior_mu, output.posterior_logvar)
+    total = bce_weight * bce + dice_weight * dice + kl_weight * kl
+    return ContactCVAELoss(total=total, bce=bce, dice=dice, kl=kl)
 
 
 def compute_region_cvae_loss(
@@ -117,6 +163,21 @@ def gaussian_kl_divergence(
         - posterior_logvar
         + (posterior_var + (posterior_mu - prior_mu).pow(2)) / prior_var
         - 1.0
+    )
+    return 0.5 * kl_per_dim.sum(dim=-1).mean()
+
+
+def standard_gaussian_kl_divergence(
+    posterior_mu: torch.Tensor,
+    posterior_logvar: torch.Tensor,
+) -> torch.Tensor:
+    if posterior_mu.shape != posterior_logvar.shape:
+        raise ValueError("posterior_mu and posterior_logvar must have matching shape")
+    kl_per_dim = (
+        torch.exp(posterior_logvar)
+        + posterior_mu.square()
+        - 1.0
+        - posterior_logvar
     )
     return 0.5 * kl_per_dim.sum(dim=-1).mean()
 

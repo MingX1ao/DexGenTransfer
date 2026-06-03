@@ -12,3 +12,6 @@ __pycache__/
 
 # Test scripts
 scripts/
+
+# downloads
+download_dexYCB.py

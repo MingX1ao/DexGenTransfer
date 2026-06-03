@@ -18,11 +18,13 @@ from .common import (
 )
 from .datasets import (
     CanonicalSurfaceContactSample,
+    ContactCVAEDataset,
     DexGraspNetContactDistanceDataset,
     GrabContactMapDataset,
     GrabContactRegionSetDataset,
     GrabQueryDataset,
     GrabRegionSetEntry,
+    collate_contact_cvae_batch,
     collate_grab_contact_region_set_batch,
     load_dex_sample,
     load_grab_sample,
@@ -30,6 +32,8 @@ from .datasets import (
 )
 from .models import (
     AffordanceQueryDecoder,
+    ContactCVAEOutput,
+    ContactCVAEPointNet,
     ObjectRegionEncoder,
     PointNetFeaturePropagator,
     PointNetPlusPlusEncoder,
@@ -37,4 +41,11 @@ from .models import (
     RegionConditionedAffordanceCVAE,
     RegionConditionedAffordanceCVAEOutput,
 )
-from .training import RegionCVAELoss, compute_region_cvae_loss, gaussian_kl_divergence
+from .training import (
+    ContactCVAELoss,
+    RegionCVAELoss,
+    compute_contact_cvae_loss,
+    compute_region_cvae_loss,
+    gaussian_kl_divergence,
+    standard_gaussian_kl_divergence,
+)

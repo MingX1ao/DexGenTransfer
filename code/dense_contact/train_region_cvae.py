@@ -46,7 +46,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--object-point-count", type=int, default=2048)
     parser.add_argument("--region-point-count", type=int, default=256)
     parser.add_argument("--query-point-count", type=int, default=2048)
-    parser.add_argument("--positive-query-ratio", type=float, default=0.5)
+    parser.add_argument("--positive-query-ratio", type=float, default=0)
     parser.add_argument("--max-regions-per-sample", type=int, default=8)
     parser.add_argument("--topk-ratio", type=float, default=0.05)
     parser.add_argument("--threshold", type=float, default=None)

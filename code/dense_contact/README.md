@@ -14,10 +14,24 @@ whole object + all high-contact regions from one contact map + surface queries
 
 The model does not generate hand poses and does not run hand optimization. Its output is intended to become a dense per-surface-point contact prior for later integration.
 
+This directory also contains a Contact2Grasp-style ContactCVAE baseline:
+
+```text
+object point cloud O + contact map C -> q(z | O, C)
+object point cloud O + z ~ N(0, I) -> generated contact map C'
+```
+
+This baseline intentionally skips high-contact region sets, feature
+propagation, and a learned object-conditioned prior. It is meant as a simpler
+paper-style baseline before making the region-conditioned objective more
+complex.
+
 ## Current Structure
 
 - `train_region_cvae.py`: region-conditioned dense affordance CVAE training entry point.
+- `train_contact_cvae.py`: Contact2Grasp-style full contact-map CVAE training entry point.
 - `infer_region_cvae.py`: dense full-surface affordance export from a trained checkpoint.
+- `infer_contact_cvae.py`: dense full-surface contact-map export from a ContactCVAE checkpoint.
 - `export_grab_contact_regions.py`: qualitative PLY export for checking extracted high-contact regions.
 - `utils/datasets/`: GRAB/DexGraspNet loaders and dataset wrappers.
 - `utils/models/`: PointNet++ style encoders and CVAE skeletons.
@@ -57,6 +71,23 @@ python code/dense_contact/train_region_cvae.py \
   --min-region-vertices 8 \
   --device cuda 
 ```
+
+Contact2Grasp-style ContactCVAE baseline:
+
+```bash
+python code/dense_contact/train_contact_cvae.py \
+  --contact-root data/contactmap/GRAB/data_extract \
+  --output-root outputs/dense_contact/train_contact_cvae \
+  --epochs 20 \
+  --batch-size 32 \
+  --point-count 2048 \
+  --positive-point-ratio 0.0 \
+  --split-mode leave-object-out \
+  --device cuda
+```
+
+The same argument is also available as `--grab-root` for compatibility with
+existing scripts.
 
 Full DexGraspNet training example for a server run:
 
@@ -103,6 +134,19 @@ Important parameters:
 - `--positive-weight`: BCE weight applied to positive query points.
 - `--ranking-weight`: optional positive-unlabeled ranking loss weight.
 
+Important ContactCVAE parameters:
+
+- `--point-count`: sampled object points per contact-map example.
+- `--positive-point-ratio`: optional ablation knob for oversampling points with
+  `target_heatmap > 0`; the default is `0.0`, matching uniform paper-style
+  point sampling.
+- `--local-feature-dim`: PointNet per-point feature dimension, default `64`.
+- `--global-feature-dim`: PointNet global object feature dimension, default
+  `1024`.
+- `--latent-dim`: Gaussian contact latent dimension, default `64`.
+- `--bce-weight`, `--dice-weight`, `--kl-weight`: default to the
+  Contact2Grasp-style `0.5`, `0.5`, and `1e-3`.
+
 ## Inference / Validation Export
 
 Export dense affordance scores for every vertex of one GRAB sample:
@@ -116,6 +160,22 @@ python code/dense_contact/infer_region_cvae.py \
   --output-dir outputs/dense_contact/infer_region_cvae
 ```
 
+Export a dense ContactCVAE contact map:
+
+```bash
+python code/dense_contact/infer_contact_cvae.py \
+  --checkpoint outputs/dense_contact/train_contact_cvae/<run>/best.pt \
+  --contact-root data/contactmap/GRAB/data_extract \
+  --sample-index 0 \
+  --decode-mode prior-mean \
+  --device cuda \
+  --output-dir outputs/dense_contact/infer_contact_cvae
+```
+
+`--decode-mode posterior` reconstructs from the observed target contact map for
+diagnostics. `--decode-mode prior-mean` and `--decode-mode prior-sample` test
+object-conditioned generation without observing the target contact map.
+
 The export folder contains:
 
 - `affordance_heatmap.ply`: full object point cloud colored by predicted affordance.
@@ -123,6 +183,9 @@ The export folder contains:
   and region vertex indices.
 - `metadata.json`: sample ids, model/config details, region metadata, and dense
   validation metrics.
+
+The ContactCVAE export folder contains `contact_cvae_heatmap.ply`,
+`contact_cvae_affordance.npz`, and `metadata.json`.
 
 ## Region Export
 
@@ -174,6 +237,17 @@ The first training loss is intentionally minimal:
 weighted BCE on sampled query targets + KL(q || p) + optional ranking hook
 ```
 
+`ContactCVAEPointNet` follows the Contact2Grasp-style structure:
+
+1. A PointNet condition encoder maps object points to per-point local features
+   and one global object feature.
+2. A separate PointNet posterior encoder maps concatenated object points and
+   contact-map values to `q(z | O, C)`.
+3. The latent dimension defaults to `64`.
+4. A shared point-wise MLP decodes
+   `local_feature_i + global_feature + z -> contact logit_i`.
+5. Training uses `0.5 * BCE + 0.5 * Dice + 1e-3 * KL(q || N(0, I))`.
+
 Validation also records prediction score mean/std, positive-vs-unlabeled score
 gap, and deterministic posterior-vs-prior decoding difference to catch collapse
 and calibration failures early.
@@ -193,6 +267,12 @@ The default output root is:
 
 ```text
 outputs/dense_contact/train_region_cvae
+```
+
+The ContactCVAE default output root is:
+
+```text
+outputs/dense_contact/train_contact_cvae
 ```
 
 ## Performance Notes
