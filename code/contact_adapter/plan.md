@@ -1,0 +1,612 @@
+# Contact Adapter Plan
+
+## Project Reframing
+
+The project goal is an open-box adapter that converts a gripper policy into a
+hand policy when a trigger is active.
+
+Runtime behavior:
+
+- Trigger off: execute the original gripper policy.
+- Trigger on: reuse the gripper policy motion context, especially the gripper
+  wrist SE(3), and switch to a learned hand adapter policy.
+
+The adapter should ultimately be data-driven at inference time. Gradient-based
+kinematic optimization is allowed offline as a data generator, teacher, rollout
+oracle, or evaluator, but not as the deployed policy.
+
+## Current Insight
+
+The previous `dense_contact` direction learned contact maps from complete object
+point clouds. That is useful for understanding contact supervision, but it is
+not aligned with the final adapter setting:
+
+- The gripper policy already chooses a grasp pose, so the adapter does not need
+  to solve the global "where to grasp" problem from scratch.
+- Runtime observations are partial camera point clouds, not complete meshes.
+- The useful input is local geometry around the gripper pose, transformed into a
+  gripper-centric frame.
+- A full-object dense contact prior tends to reproduce dataset contact modes and
+  does not by itself produce new executable hand grasps.
+
+The new main line should therefore be local, gripper-conditioned, contact-aware,
+and data-driven.
+
+## Main Formulation
+
+Input:
+
+- Partial point cloud observed by the camera.
+- Gripper policy state, at minimum the gripper wrist SE(3).
+- Optional gripper action attributes such as width, approach direction, closing
+  direction, pregrasp/grasp phase, and trigger state.
+
+Canonical input representation:
+
+- Crop points around the gripper pose.
+- Transform cropped points into the gripper frame.
+- Represent local points as `(N, 3)` plus optional per-point features.
+
+Output:
+
+- Hand wrist residual relative to the gripper frame.
+- Hand joint configuration or short action trajectory.
+- Optional local contact heatmap on the visible/cropped points.
+- Optional predicted gripper-object contact heatmap under the original gripper
+  policy.
+- Optional success/confidence score for candidate selection.
+
+Runtime pipeline target:
+
+```text
+partial cloud + gripper state
+  -> contact-aware adapter model
+  -> K hand candidates
+  -> learned critic / confidence selection
+  -> executable hand action
+```
+
+No inference-time gradient optimization should be required.
+
+## Role of Contact
+
+Contact should remain central because it is interpretable and lower-dimensional
+than hand joints, but its role changes.
+
+Contact is not the final standalone generator. It is:
+
+- An auxiliary prediction target.
+- A structured bottleneck for hand-object interaction.
+- A diagnostic view into what the model thinks the hand should touch.
+- A possible conditioning signal for the hand action generator.
+- A target for teacher data generation and post-training.
+- A way to represent what the gripper policy intends to touch before converting
+  that action into a hand action.
+
+Preferred model structure:
+
+```text
+partial local cloud + gripper state
+  -> shared local geometry representation
+  -> contact heatmap head
+  -> hand action generator head
+  -> success critic head
+```
+
+Contact supervision should be defined on the visible/local points whenever
+possible, not on full-object vertices that are unavailable at runtime.
+
+## Parallel Line: Gripper-Policy Contact Predictor
+
+There is a second useful contact-centered line that should run in parallel with
+direct hand-adapter learning:
+
+```text
+partial local cloud + gripper state
+  -> predicted object contact heatmap under the gripper policy
+```
+
+This predicts where the original gripper strategy will contact the object, not
+where the hand should contact it. The data should be easier to collect because
+the gripper policy can be rolled out directly in simulation and its actual
+object contacts can be recorded.
+
+Why this is useful:
+
+- It produces a local, action-conditioned contact representation that matches
+  the adapter runtime input.
+- It avoids asking the model to hallucinate full-object hand grasps from sparse
+  human/dataset contacts.
+- It can provide an interpretable condition for the hand adapter: the hand
+  should adapt around, replace, or complement the gripper's intended contact.
+- It can provide trigger evidence: if the gripper contact prediction is
+  uncertain or poor, the adapter should be conservative.
+- It is a natural pretraining task for local contact understanding.
+
+Data collection:
+
+1. Run the gripper policy in simulation.
+2. Save the pre-contact partial/local point cloud in the gripper frame.
+3. Save the gripper action state and SE(3).
+4. Execute the gripper policy.
+5. Record object-side gripper contact points, distances, forces, or touched
+   surface labels.
+6. Project those contacts onto the saved local partial points to build a
+   contact heatmap or binary contact label.
+7. Keep both successful and failed/no-contact rollouts.
+
+Important distinction:
+
+- This predictor is not yet a hand grasp generator.
+- It should be evaluated both as a standalone contact predictor and as a
+  conditioning signal for the downstream hand adapter.
+- A high-quality gripper-contact heatmap is useful only if it improves hand
+  adapter prediction, candidate ranking, trigger decisions, or rollout success.
+
+## Role of Offline Baseline
+
+`code/offline_baseline` is not the final policy. It should be used for offline
+data construction and evaluation:
+
+- Roll out candidate hand grasps in simulation.
+- Optimize or refine hand grasps to collect successful teacher labels.
+- Generate positive and negative examples around gripper policy poses.
+- Produce contact labels from successful hand-object interaction.
+- Provide success/failure metrics for training a learned critic.
+
+The desired transition is:
+
+```text
+slow offline optimization / simulation
+  -> dataset
+  -> learned adapter
+  -> fast runtime inference
+```
+
+## Cross-Embodiment Direction
+
+The long-term direction is cross-embodiment adaptation, where the model should
+not require hard-coded knowledge of the specific gripper or hand geometry.
+
+This is not the first implementation milestone, but the new code should avoid
+unnecessary assumptions that make cross-embodiment impossible later.
+
+Design constraints:
+
+- Do not hard-code a particular hand mesh or gripper mesh into the core data
+  schema.
+- Keep embodiment-specific details in adapters/configs, not in the central
+  dataset format.
+- Prefer observed state, local geometry, action context, and learned embodiment
+  descriptors over fixed geometry assumptions.
+- Allow optional embodiment tokens or learned descriptors in future models.
+
+Initial implementation can still target the current gripper-hand pair, but the
+interfaces should not prevent generalization.
+
+## Data and Dependency Contract
+
+### Policy_A
+
+The first required external dependency is a trained gripper policy, named
+`Policy_A`.
+
+Requirements:
+
+- Strong grasping ability on held-out objects.
+- Frozen checkpoint, config, code version, and observation/action interface.
+- Logs of raw policy inputs, not only processed grasp poses.
+- Logs of generated gripper SE(3), width, approach direction, closing action,
+  and full action trajectory.
+- Rollout success/failure labels.
+- Object-side gripper contact labels collected after executing the policy.
+
+Policy_A defines the data distribution for both the contact predictor and the
+future trigger policy. If Policy_A is weak on unseen objects, the adapter data
+will inherit that bias.
+
+### Objects
+
+Objects should initially come from the current available datasets. For each
+object asset, the rollout pipeline should know:
+
+- mesh path and scale;
+- category / instance id;
+- train/val/test split;
+- physics parameters, at least mass, friction, and collision geometry;
+- stable initial poses or reset distribution.
+
+The first split should include held-out object instances. Later splits can add
+held-out categories and held-out embodiments.
+
+### Hands
+
+Hand assets are available under:
+
+```text
+data/HandsAndObejects/hands/
+```
+
+Known URDF assets include Allegro, Barrett, LEAP, Ability, Schunk, and Shadow
+hands. The first implementation can target one hand, but the schema should keep
+`hand_id`, wrist frame, joint names, joint limits, and action representation
+explicit.
+
+### Simulation Backend
+
+The simulator package is not fixed yet. The code should define a backend
+interface before depending on a specific simulator:
+
+```text
+reset(object)
+set_policy_A(...)
+get_policy_observation()
+step(action)
+get_partial_point_cloud()
+get_contacts()
+get_success()
+export_episode()
+```
+
+The backend must support:
+
+- partial point cloud or depth rendering;
+- gripper policy rollout;
+- object-side contact extraction;
+- success/failure evaluation;
+- enough throughput for dataset collection.
+
+Isaac-style GPU simulation is a likely candidate, but should be isolated behind
+the backend interface. The core learning/data environment should not directly
+depend on Isaac Lab/Isaac Sim until the backend is chosen.
+
+### Data Format
+
+Use a LeRobot-compatible episode format for actions, observations, metadata, and
+deployment-facing training. Heavy geometry/contact arrays can be stored as
+sidecars referenced by the episode metadata.
+
+Recommended structure:
+
+```text
+episode metadata / LeRobot fields:
+  observation.state
+  action
+  success
+  object_id
+  policy_A_id
+  gripper pose/action fields
+  sidecar paths
+
+sidecar arrays:
+  partial_points_world
+  partial_points_gripper
+  gripper_contact_heatmap_partial
+  gripper_contact_force_partial
+  optional hand/contact labels
+```
+
+This keeps the dataset compatible with robot-learning tooling while avoiding
+overloading tabular/video storage with large point-cloud arrays.
+
+### Core Environment
+
+The confirmed core environment is for data conversion, point-cloud/contact
+processing, model training, and LeRobot-compatible dataset handling. Simulator
+packages are deliberately excluded until the backend is selected.
+
+Recommended Python version:
+
+```text
+python=3.10
+```
+
+Install PyTorch separately with the CUDA build that matches the machine. The
+current dense-contact environment has worked with PyTorch `2.6.0` and CUDA
+`12.4` wheels.
+
+Core Python packages:
+
+- `torch`, `torchvision`, `torchaudio`
+- `numpy`
+- `scipy`
+- `tqdm`
+- `trimesh`
+- `pyyaml`
+- `pandas`
+- `pyarrow`
+- `h5py`
+- `zarr`
+- `numcodecs`
+- `opencv-python-headless`
+- `matplotlib`
+- `einops`
+- `pytorch-kinematics`
+- `lerobot`
+
+Optional later packages:
+
+- Isaac Lab / Isaac Sim, if selected as the simulator backend.
+- MuJoCo or SAPIEN, if selected instead.
+- `open3d`, if interactive point-cloud processing becomes necessary.
+- experiment tracking packages such as `wandb`.
+
+## Dataset Schema
+
+Each training item should describe a gripper-conditioned local adapter case.
+
+Required fields:
+
+- `sample_id`
+- `object_id`
+- `gripper_T_world` or `world_T_gripper`
+- `partial_points_world`
+- `partial_points_gripper`
+- `crop_radius` or crop metadata
+- `gripper_state`
+- `hand_wrist_T_gripper` or wrist residual target
+- `hand_joints`
+- `success`
+
+Recommended fields:
+
+- `contact_heatmap_partial`
+- `contact_binary_partial`
+- `gripper_contact_heatmap_partial`
+- `gripper_contact_binary_partial`
+- `gripper_contact_force_partial`
+- `hand_surface_contact_points`
+- `object_contact_points`
+- `gripper_object_contact_points`
+- `penetration_depth`
+- `contact_coverage`
+- `joint_limit_violation`
+- `teacher_source`
+- `rollout_seed`
+- `camera_T_world`
+- `visibility_mask` if complete mesh data is available offline
+
+The partial point cloud should be saved in gripper coordinates so the model sees
+a stable local frame:
+
+```text
+p_gripper = inverse(world_T_gripper) * p_world
+```
+
+## Data Sources
+
+Potential sources, in order of usefulness:
+
+1. Existing dataset grasps converted into local gripper-frame cases.
+2. Gripper policy poses paired with offline hand optimization results.
+3. Simulation rollouts that generate successful and failed adapter attempts.
+4. Synthetic partial observations from complete meshes for pretraining.
+5. Real partial point clouds later, after the simulation pipeline is stable.
+
+The first dataset does not need to be perfect. It should be good enough to test
+whether the local formulation and evaluation are meaningful.
+
+## Evaluation First
+
+Before training more generators, build an evaluation tool that measures whether
+a candidate adapter output is useful.
+
+Adapter-level metrics:
+
+- Success rate in simulation.
+- Penetration depth / collision violation.
+- Joint limit violation.
+- Wrist residual magnitude relative to the gripper frame.
+- Contact coverage on the object.
+- Contact concentration / spread across fingers.
+- Stability or grasp-quality proxy if available.
+
+Prediction metrics:
+
+- Hand joint error against teacher labels.
+- Wrist residual error.
+- Contact AUPRC/top-k on partial visible points.
+- Gripper-policy contact AUPRC/top-k on partial visible points.
+- Calibration of predicted contact confidence.
+- Success critic accuracy/calibration.
+
+Diversity metrics:
+
+- For the same partial cloud and gripper pose, sample `K` candidates.
+- Count valid candidates after collision and joint-limit checks.
+- Measure diversity among valid hand joints and contact patterns.
+- Penalize diversity that only produces invalid grasps.
+
+Important evaluation split:
+
+- Seen objects / seen gripper poses.
+- Seen objects / new gripper poses.
+- Held-out objects.
+- Later: held-out embodiments.
+
+## Baseline Experiments
+
+### A. Dataset Builder Sanity Check
+
+Goal:
+
+- Convert a small number of cases into the new local adapter schema.
+
+Minimum output:
+
+- Local partial point cloud in gripper frame.
+- Teacher hand joints.
+- Wrist residual.
+- Success label.
+- Optional contact heatmap.
+
+Success criterion:
+
+- Visual exports show the crop is correctly aligned around the gripper frame.
+- Teacher hand pose is in the expected local relation to the gripper pose.
+
+### B. Evaluation Tool
+
+Goal:
+
+- Evaluate stored candidate hand actions without training a model.
+
+Minimum output:
+
+- Per-sample JSON metrics.
+- Aggregate success/collision/contact statistics.
+- Optional PLY/NPZ visualization export.
+
+Success criterion:
+
+- The tool can compare teacher actions, perturbed actions, and random actions.
+- Teacher actions score better than random or heavily perturbed actions.
+
+### C. Gripper-Policy Contact Predictor
+
+Goal:
+
+- Predict where the original gripper policy will contact the object from the
+  local partial observation and gripper state.
+
+Model:
+
+```text
+PointNet(partial_points_gripper, gripper_state)
+  -> gripper_contact_heatmap_partial
+  -> optional gripper contact success/confidence
+```
+
+Training data:
+
+- Simulation rollouts of the gripper policy.
+- Labels from actual gripper-object contacts after execution.
+- Include successful grasps, failed contacts, and no-contact cases.
+
+Success criterion:
+
+- Predicts gripper contact locations better than geometric heuristics.
+- Contact confidence correlates with gripper rollout success/failure.
+- The predicted heatmap improves at least one downstream use: hand adapter
+  conditioning, trigger decision, or candidate scoring.
+
+### D. Deterministic Local Adapter Baseline
+
+Goal:
+
+- Test whether local partial geometry plus gripper state can predict a useful
+  hand action.
+
+Model:
+
+```text
+PointNet(partial_points_gripper, gripper_state)
+  -> wrist residual
+  -> hand joints
+  -> optional contact heatmap
+```
+
+Success criterion:
+
+- Better than mean-pose baseline.
+- Reasonable evaluation metrics on held-out cases.
+- Contact auxiliary head improves or at least explains predictions.
+
+### E. Hand Contact Predictor Pretraining
+
+Goal:
+
+- Pretrain local contact prediction before learning the full adapter.
+
+Inputs:
+
+- Partial/local points in gripper frame.
+- Optional gripper state.
+
+Targets:
+
+- Contact heatmap on partial visible points.
+
+Use cases:
+
+- Auxiliary loss for adapter training.
+- Conditioning input for hand action generator.
+- Diagnostic output for interpretability.
+
+### F. Generative Adapter
+
+Goal:
+
+- Generate multiple hand candidates for the same gripper-conditioned partial
+  observation.
+
+Candidates:
+
+- CVAE over hand joints/wrist residual.
+- Diffusion model over hand action trajectories.
+- Autoregressive or flow model if the action representation demands it.
+
+Required companion:
+
+- Learned critic or success/confidence head to select among samples.
+
+Success criterion:
+
+- Generates multiple valid grasps, not only multiple invalid joint variations.
+- Improves valid diversity over the deterministic baseline.
+
+## Immediate Next Steps
+
+1. Define the local adapter dataset schema in code.
+2. Build a small simulation/export script for gripper-policy rollouts:
+   gripper-frame partial cloud, gripper state, actual gripper contact heatmap,
+   and success label.
+3. Build visualization for gripper-frame partial point clouds, predicted/actual
+   gripper contact, and later hand targets.
+4. Train the simplest gripper-policy contact predictor and compare it against
+   heuristic contact baselines.
+5. In parallel, prepare the hand-adapter dataset fields so successful rollouts
+   can later provide hand joints, wrist residuals, and hand contact labels.
+6. Build the adapter-level evaluation tool before training generative hand
+   models.
+
+## Open Questions
+
+- What is the first source of gripper SE(3) poses: existing dataset alignment,
+  a gripper policy rollout, or a heuristic approximation from hand grasps?
+- Which simulator/evaluator should define success for the first adapter
+  dataset?
+- How should gripper-object contact be represented: binary touched points,
+  distance field, contact force, contact duration, or a combination?
+- Should the gripper-contact predictor label only visible partial points, or
+  should it also learn an unobserved contact completion target for simulation
+  pretraining?
+- Should the first action target be a single hand pose or a short trajectory?
+- Which hand representation is most stable: full joint vector, synergy latent,
+  or residual from a canonical grasp?
+- How should partial visibility be simulated from complete meshes before real
+  camera data is used?
+- How should trigger confidence be trained: contact confidence, action critic,
+  rollout success, or a combination?
+
+## Non-Goals for This Stage
+
+- Do not continue expanding full-object dense contact generation as the main
+  task.
+- Do not require inference-time gradient optimization.
+- Do not solve cross-embodiment generalization in the first implementation.
+- Do not assume full object point clouds at runtime.
+- Do not judge progress only by sampled contact AUPRC.
+
+## Current Decision
+
+The new main direction is:
+
+```text
+gripper-conditioned partial local point cloud
+  -> interpretable local contact representation
+  -> data-driven hand adapter action
+```
+
+`dense_contact` remains useful as historical evidence and possible pretraining
+material, but the active project stage moves to `code/contact_adapter`.
