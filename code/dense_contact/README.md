@@ -258,10 +258,10 @@ Export a dense ContactCVAE contact map:
 python code/dense_contact/infer_contact_cvae.py \
   --checkpoint outputs/dense_contact/train_contact_cvae/<run>/best.pt \
   --contact-root data/contactmap/GRAB/data_extract \
-  --sample-index 0 \
   --decode-mode prior-mean \
   --device cuda \
-  --output-dir outputs/dense_contact/infer_contact_cvae
+  --output-dir outputs/dense_contact/infer_contact_cvae \
+  --sample-index 0 
 ```
 
 `--decode-mode posterior` reconstructs from the observed target contact map for
