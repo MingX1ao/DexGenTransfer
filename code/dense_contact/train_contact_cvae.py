@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
 from utils.common import binary_auprc, topk_recall
@@ -48,14 +48,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="soft-frequency",
         help=(
             "Contact target used by the loss: raw soft frequency, any positive "
-            "contact as 1, or top-k positive vertices as 1."
+            "contact as 1."
         ),
-    )
-    parser.add_argument(
-        "--target-topk-ratio",
-        type=float,
-        default=0.05,
-        help="Object-vertex fraction kept positive when --target-mode binary-topk.",
     )
     parser.add_argument("--local-feature-dim", type=int, default=64)
     parser.add_argument("--global-feature-dim", type=int, default=1024)
@@ -84,6 +78,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-val-samples-eval", type=int, default=128)
     parser.add_argument("--max-train-samples", type=int, default=None)
     parser.add_argument("--max-val-samples", type=int, default=None)
+    parser.add_argument(
+        "--cache-dataset-device",
+        choices=("none", "cpu", "cuda"),
+        default="none",
+        help=(
+            "Preload sampled ContactCVAE tensors once before training. Use cuda "
+            "to keep the sampled train/validation tensors on the training GPU."
+        ),
+    )
     parser.add_argument(
         "--sample-indices",
         type=str,
@@ -133,13 +136,27 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     train_dataset = _make_contact_cvae_dataset(args, train_indices, seed=args.seed)
     val_seed = args.seed if fixed_sample_indices is not None else args.seed + 10_000
     val_dataset = _make_contact_cvae_dataset(args, val_indices, seed=val_seed)
+    train_dataset = _maybe_cache_contact_cvae_dataset(
+        train_dataset,
+        split_name="train",
+        args=args,
+        device=device,
+    )
+    val_dataset = _maybe_cache_contact_cvae_dataset(
+        val_dataset,
+        split_name="validation",
+        args=args,
+        device=device,
+    )
+    loader_num_workers = 0 if args.cache_dataset_device == "cuda" else args.num_workers
+    loader_pin_memory = device.type == "cuda" and args.cache_dataset_device != "cuda"
     train_loader = DataLoader(
         train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
-        num_workers=args.num_workers,
-        pin_memory=device.type == "cuda",
-        persistent_workers=args.num_workers > 0,
+        num_workers=loader_num_workers,
+        pin_memory=loader_pin_memory,
+        persistent_workers=loader_num_workers > 0,
         collate_fn=collate_contact_cvae_batch,
         drop_last=False,
     )
@@ -147,9 +164,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         val_dataset,
         batch_size=args.batch_size,
         shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=device.type == "cuda",
-        persistent_workers=args.num_workers > 0,
+        num_workers=loader_num_workers,
+        pin_memory=loader_pin_memory,
+        persistent_workers=loader_num_workers > 0,
         collate_fn=collate_contact_cvae_batch,
         drop_last=False,
     )
@@ -223,9 +240,60 @@ def _make_contact_cvae_dataset(
         point_count=args.point_count,
         positive_point_ratio=args.positive_point_ratio,
         target_mode=args.target_mode,
-        target_topk_ratio=args.target_topk_ratio,
         seed=seed,
     )
+
+
+def _maybe_cache_contact_cvae_dataset(
+    dataset: Dataset[dict[str, Any]],
+    *,
+    split_name: str,
+    args: argparse.Namespace,
+    device: torch.device,
+) -> Dataset[dict[str, Any]]:
+    if args.cache_dataset_device == "none":
+        return dataset
+    if args.cache_dataset_device == "cuda" and device.type != "cuda":
+        raise ValueError("--cache-dataset-device cuda requires a CUDA training device")
+    cache_device = device if args.cache_dataset_device == "cuda" else torch.device("cpu")
+    return _CachedContactCVAEDataset(dataset, device=cache_device, desc=f"cache {split_name}")
+
+
+class _CachedContactCVAEDataset(Dataset[dict[str, Any]]):
+    def __init__(
+        self,
+        dataset: Dataset[dict[str, Any]],
+        *,
+        device: torch.device,
+        desc: str,
+    ) -> None:
+        if len(dataset) <= 0:
+            raise ValueError("Cannot cache an empty dataset")
+        items = [dataset[index] for index in tqdm(range(len(dataset)), desc=desc, leave=False)]
+        tensor_keys = (
+            "sample_index",
+            "normalization_center",
+            "normalization_scale",
+            "object_points",
+            "contact_map",
+            "raw_contact_map",
+            "point_indices",
+        )
+        self.tensors = {
+            key: torch.stack([item[key] for item in items], dim=0).to(device)
+            for key in tensor_keys
+        }
+        self.object_id = [str(item["object_id"]) for item in items]
+        self.sample_id = [str(item["sample_id"]) for item in items]
+
+    def __len__(self) -> int:
+        return int(self.tensors["sample_index"].shape[0])
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        item = {key: value[index] for key, value in self.tensors.items()}
+        item["object_id"] = self.object_id[index]
+        item["sample_id"] = self.sample_id[index]
+        return item
 
 
 def _make_checkpoint(

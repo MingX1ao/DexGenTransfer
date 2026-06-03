@@ -114,6 +114,28 @@ python code/dense_contact/train_contact_cvae.py \
   --device cuda
 ```
 
+For long ContactCVAE runs on a machine with enough GPU memory, preload the
+sampled train/validation tensors once and keep them on the training GPU:
+
+```bash
+/data/home/wjh/miniforge3/envs/GripperHandAdapter/bin/python code/dense_contact/train_contact_cvae.py \
+  --contact-root data/contactmap/GRAB/data_extract \
+  --output-root outputs/dense_contact/train_contact_cvae \
+  --epochs 300 \
+  --batch-size 256 \
+  --num-workers 12 \
+  --point-count 2048 \
+  --positive-point-ratio 0.5 \
+  --cache-dataset-device cuda \
+  --split-mode leave-object-out \
+  --device cuda:0
+```
+
+The cache is built from the currently configured sampled points and target mode.
+It avoids repeated PLY/NPZ parsing and per-epoch CPU sampling. With
+`--cache-dataset-device cuda`, DataLoader workers are disabled internally
+because CUDA tensors should stay in the main training process.
+
 The same argument is also available as `--grab-root` for compatibility with
 existing scripts.
 
@@ -129,8 +151,6 @@ Single-sample overfit diagnostic A:
   --num-workers 0 \
   --point-count 2048 \
   --positive-point-ratio 0.5 \
-  --target-mode binary-topk \
-  --target-topk-ratio 0.05 \
   --kl-weight 0 \
   --train-latent-mode mean \
   --bce-weight 0.5 \
@@ -140,7 +160,7 @@ Single-sample overfit diagnostic A:
 ```
 
 This uses the same dataset index and sampled points for train and validation,
-converts the target to a binary top-k contact mask, and disables KL so the
+keeps the default soft-frequency contact target, and disables KL so the
 posterior path must be able to memorize one contact map before testing harder
 settings. `--train-latent-mode mean` removes reparameterization noise for this
 overfit diagnostic; omit it to keep stochastic ContactCVAE training.
@@ -202,12 +222,13 @@ Important ContactCVAE parameters:
   `target_heatmap > 0`; the default is `0.0`, matching uniform paper-style
   point sampling.
 - `--target-mode`: contact supervision target for ContactCVAE. `soft-frequency`
-  keeps the raw contact frequency, `binary-positive` turns any positive
-  frequency into `1`, and `binary-topk` keeps only the strongest positive
-  points.
-- `--target-topk-ratio`: object-vertex fraction selected by `binary-topk`.
+  keeps the raw contact frequency, and `binary-positive` turns any positive
+  frequency into `1`.
 - `--sample-indices`: comma-separated dataset indices used for both train and
   validation for overfit diagnostics.
+- `--cache-dataset-device`: preloads sampled ContactCVAE tensors before
+  training. Use `cuda` when the sampled split fits in GPU memory; use `cpu`
+  for RAM caching without repeated disk parsing.
 - `--local-feature-dim`: PointNet per-point feature dimension, default `64`.
 - `--global-feature-dim`: PointNet global object feature dimension, default
   `1024`.

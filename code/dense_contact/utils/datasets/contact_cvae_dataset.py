@@ -9,7 +9,7 @@ from torch.utils.data import Dataset
 from .datasets import make_contact_dataset
 
 
-CONTACT_CVAE_TARGET_MODES = ("soft-frequency", "binary-positive", "binary-topk")
+CONTACT_CVAE_TARGET_MODES = ("soft-frequency", "binary-positive")
 
 
 class ContactCVAEDataset(Dataset[dict[str, Any]]):
@@ -23,7 +23,6 @@ class ContactCVAEDataset(Dataset[dict[str, Any]]):
         point_count: int = 2048,
         positive_point_ratio: float = 0.0,
         target_mode: str = "soft-frequency",
-        target_topk_ratio: float = 0.05,
         seed: int = 0,
     ) -> None:
         self.dataset = make_contact_dataset(contact_root)
@@ -38,12 +37,9 @@ class ContactCVAEDataset(Dataset[dict[str, Any]]):
             raise ValueError("positive_point_ratio must be in [0, 1]")
         if target_mode not in CONTACT_CVAE_TARGET_MODES:
             raise ValueError(f"target_mode must be one of {CONTACT_CVAE_TARGET_MODES}")
-        if target_topk_ratio <= 0.0 or target_topk_ratio > 1.0:
-            raise ValueError("target_topk_ratio must be in (0, 1]")
         self.point_count = point_count
         self.positive_point_ratio = positive_point_ratio
         self.target_mode = target_mode
-        self.target_topk_ratio = target_topk_ratio
         self.seed = seed
 
     def __len__(self) -> int:
@@ -58,7 +54,6 @@ class ContactCVAEDataset(Dataset[dict[str, Any]]):
         contact_target = _make_contact_target(
             sample.target_heatmap,
             mode=self.target_mode,
-            topk_ratio=self.target_topk_ratio,
         )
         point_indices = _sample_contact_point_indices(
             contact_target,
@@ -133,28 +128,13 @@ def _make_contact_target(
     target_heatmap: np.ndarray,
     *,
     mode: str,
-    topk_ratio: float,
 ) -> np.ndarray:
     target_heatmap = target_heatmap.astype(np.float32, copy=False)
     if mode == "soft-frequency":
         return target_heatmap
     if mode == "binary-positive":
         return (target_heatmap > 0.0).astype(np.float32)
-    if mode == "binary-topk":
-        return _binary_topk_target(target_heatmap, topk_ratio=topk_ratio)
     raise ValueError(f"Unsupported target mode: {mode}")
-
-
-def _binary_topk_target(target_heatmap: np.ndarray, *, topk_ratio: float) -> np.ndarray:
-    positive_indices = np.flatnonzero(target_heatmap > 0.0)
-    binary = np.zeros_like(target_heatmap, dtype=np.float32)
-    if positive_indices.size == 0:
-        return binary
-    k = max(1, int(round(target_heatmap.shape[0] * topk_ratio)))
-    k = min(k, positive_indices.size)
-    chosen = np.argpartition(-target_heatmap[positive_indices], kth=k - 1)[:k]
-    binary[positive_indices[chosen]] = 1.0
-    return binary
 
 
 def _normalization_params(points: np.ndarray) -> tuple[np.ndarray, float]:

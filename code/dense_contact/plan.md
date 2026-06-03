@@ -618,8 +618,6 @@ Purpose:
 Settings:
 
 - `--sample-indices 0`
-- `--target-mode binary-topk`
-- `--target-topk-ratio 0.05`
 - `--kl-weight 0`
 - `--train-latent-mode mean`
 - Compare `--positive-point-ratio 0.5` and `0.0`.
@@ -629,7 +627,7 @@ Observed:
 - Balanced sampling (`positive_point_ratio=0.5`) overfits quickly by AUPRC,
   loss, score std, and positive-vs-unlabeled score gap.
 - Uniform sampling (`positive_point_ratio=0.0`) also overfits, but more slowly
-  because only about 5% of sampled points are positive.
+  because fewer sampled points are positive.
 - Top-k recall is capped by the sampled positive count. With
   `positive_point_ratio=0.5`, recall@5% is capped around `0.095`, so AUPRC,
   loss, score std, and positive-vs-unlabeled gap are more useful diagnostics.
@@ -639,68 +637,55 @@ Conclusion:
 - Collapse is not caused by a broken ContactCVAE forward path, loss wiring, or
   target indexing.
 
-#### B. 300-Epoch Unchanged Full ContactCVAE Baseline
+#### B. Discarded Hard-Target ContactCVAE Experiment
 
-Status: next.
-
-Purpose:
-
-- Test the simplest hypothesis: 20 epochs may be too short for the current
-  ContactCVAE baseline.
-
-Settings:
-
-- Keep the same configuration as the latest short full ContactCVAE baseline.
-- Change only the training length to `--epochs 300`.
-- Keep the same split mode, target mode, point sampling, KL weight, latent
-  sampling mode, optimizer, and model dimensions.
-
-Primary comparisons:
-
-- Compare metrics at epochs `20`, `50`, `100`, `200`, and `300`.
-- Compare against the existing short runs under
-  `outputs/dense_contact/train_contact_cvae`.
-- Track `val_auprc`, `val_topk_recall`, posterior/prior score std,
-  positive-vs-unlabeled score gap, and posterior-vs-prior score difference.
-
-Success criterion:
-
-- Outputs stop being constant after epoch 20 and score std / positive gap grow
-  steadily while validation AUPRC or top-k recall improves.
-
-Failure criterion:
-
-- Outputs remain near-constant through 300 epochs, or improve only on training
-  while validation still has no usable top-k separation.
-
-#### C. Full Training With Binary Top-k Targets
-
-Status: queued after B.
+Status: done; discarded.
 
 Purpose:
 
-- Isolate whether raw soft `contact_frequency` targets are too weak or too
+- Test whether raw soft `contact_frequency` targets are too weak or too
   averaged for stable full-data ContactCVAE training.
+- Keep the ContactCVAE baseline architecture fixed while changing only the
+  target sharpness.
 
 Settings:
 
 - Use the full train/validation split, not `--sample-indices`.
-- Use `--target-mode binary-topk --target-topk-ratio 0.05`.
-- Start with paper-style uniform point sampling:
-  `--positive-point-ratio 0.0`.
-- Keep stochastic latent training and the default KL weight unless B proves
-  that these alone are the main failure.
-- Train for 300 epochs.
+- Use the current fast ContactCVAE training path:
+  `--cache-dataset-device cuda`.
+- Keep the same split mode, point sampling, KL weight, latent sampling mode,
+  optimizer, and model dimensions as the long soft-frequency baseline unless a
+  specific ablation says otherwise.
 
-Readout:
+Primary comparisons:
 
-- If binary targets train while soft-frequency targets collapse, the immediate
-  issue is supervision scale / target ambiguity rather than model capacity.
-- If both collapse, move to latent/KL and sampling diagnostics.
+- Compare metrics at epochs `20`, `50`, `100`, `200`, and `300`.
+- Compare against the long soft-frequency run under
+  `outputs/dense_contact/train_contact_cvae`.
+- Track `val_auprc`, `val_topk_recall`, posterior/prior score std,
+  positive-vs-unlabeled score gap, and posterior-vs-prior score difference.
 
-#### D. Latent Sampling and KL Pressure Sweep
+Original success criterion:
 
-Status: queued after B/C.
+- The sharper target would need to produce stronger score separation and
+  generated contact structure than the soft-frequency baseline under the same
+  model and split.
+
+Original failure criterion:
+
+- Outputs remain near-constant through 300 epochs, or improve only on training
+  while validation still has no usable top-k separation.
+
+Observed decision:
+
+- The hard top-k target prevented constant posterior outputs on its own sampled
+  labels, but did not improve full-surface raw-contact recovery.
+- Prior generation remained almost the same as the soft-frequency baseline, so
+  this target path is no longer an active baseline direction.
+
+#### C. Latent Sampling and KL Pressure Sweep
+
+Status: next.
 
 Purpose:
 
@@ -717,7 +702,8 @@ Controlled variants:
 
 Preferred target for this sweep:
 
-- Use the best-performing target from B/C.
+- Use the soft-frequency ContactCVAE target unless a separate ablation proves
+  another target helps full-surface prior generation.
 
 Readout:
 
@@ -729,14 +715,14 @@ Readout:
 - If posterior decoding works but prior decoding remains constant, the problem
   is prior learning rather than dense reconstruction.
 
-#### E. Sampling and Positive-Unlabeled Loss Balance
+#### D. Sampling and Positive-Unlabeled Loss Balance
 
-Status: queued after C/D.
+Status: queued after C.
 
 Purpose:
 
 - Check whether the optimizer receives too little positive signal under
-  uniform point sampling, especially for binary top-k targets.
+  uniform point sampling.
 
 Controlled variants:
 
@@ -762,9 +748,9 @@ Decision rule:
 - If oversampling only improves sampled metrics but not full-surface recovery,
   treat it as a diagnostic tool rather than the final objective.
 
-#### F. Model/Conditioning Check
+#### E. Model/Conditioning Check
 
-Status: only after B-E.
+Status: only after B-D.
 
 Purpose:
 
