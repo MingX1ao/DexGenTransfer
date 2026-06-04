@@ -149,9 +149,38 @@ class CameraConfig:
         )
 
     def to_metadata(self) -> dict[str, Any]:
-        return self.to_camera_model().to_metadata() | {
-            "near_m": float(self.near_m),
-            "far_m": float(self.far_m),
+        metadata = self.to_camera_model().to_metadata()
+        metadata.update({"near_m": float(self.near_m), "far_m": float(self.far_m)})
+        return metadata
+
+
+@dataclass(frozen=True)
+class RolloutRecordingConfig:
+    """What the simulator should record during one rollout."""
+
+    camera_fps_hz: float = 5.0
+    robot_state_hz: float = 20.0
+    record_rgb: bool = True
+    record_depth: bool = True
+    record_segmentation: bool = False
+    record_contacts: bool = True
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.camera_fps_hz <= 0.0:
+            raise ValueError(f"camera_fps_hz must be positive, got {self.camera_fps_hz}")
+        if self.robot_state_hz <= 0.0:
+            raise ValueError(f"robot_state_hz must be positive, got {self.robot_state_hz}")
+
+    def to_metadata(self) -> dict[str, Any]:
+        return {
+            "camera_fps_hz": float(self.camera_fps_hz),
+            "robot_state_hz": float(self.robot_state_hz),
+            "record_rgb": bool(self.record_rgb),
+            "record_depth": bool(self.record_depth),
+            "record_segmentation": bool(self.record_segmentation),
+            "record_contacts": bool(self.record_contacts),
+            "metadata": dict(self.metadata),
         }
 
 
@@ -163,6 +192,7 @@ class BackendResetConfig:
     gripper_asset: GripperAsset
     camera: CameraConfig
     seed: int
+    recording: RolloutRecordingConfig = field(default_factory=RolloutRecordingConfig)
     world_T_object: FloatArray | None = None
     world_T_gripper_initial: FloatArray | None = None
     table_height_m: float | None = 0.0
@@ -180,6 +210,7 @@ class BackendResetConfig:
             "gripper_asset": self.gripper_asset.to_metadata(),
             "camera": self.camera.to_metadata(),
             "seed": int(self.seed),
+            "recording": self.recording.to_metadata(),
             "world_T_object": _array_to_list(self.world_T_object),
             "world_T_gripper_initial": _array_to_list(self.world_T_gripper_initial),
             "table_height_m": self.table_height_m,
@@ -241,6 +272,145 @@ class RenderedObservation:
             "has_depth_m": self.depth_m is not None,
             "has_segmentation": self.segmentation is not None,
             "timestamp_s": self.timestamp_s,
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class CameraTrajectory:
+    """Low-rate camera frames recorded during a rollout."""
+
+    timestamps_s: FloatArray
+    rgb: np.ndarray | None = None
+    depth_m: FloatArray | None = None
+    segmentation: np.ndarray | None = None
+    camera: CameraModel | None = None
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        timestamps = _validate_timestamps(self.timestamps_s, "timestamps_s")
+        num_frames = timestamps.shape[0]
+        if self.rgb is not None:
+            rgb = np.asarray(self.rgb)
+            if rgb.ndim != 4 or rgb.shape[0] != num_frames or rgb.shape[-1] not in (3, 4):
+                raise ValueError(
+                    "rgb must have shape (T, H, W, 3/4), "
+                    f"got {rgb.shape} for T={num_frames}"
+                )
+        if self.depth_m is not None:
+            depth = np.asarray(self.depth_m)
+            if depth.ndim != 3 or depth.shape[0] != num_frames:
+                raise ValueError(
+                    f"depth_m must have shape (T, H, W), got {depth.shape}"
+                )
+            if not np.all(np.isfinite(depth)):
+                raise ValueError("depth_m contains non-finite values")
+        if self.segmentation is not None:
+            segmentation = np.asarray(self.segmentation)
+            if segmentation.ndim != 3 or segmentation.shape[0] != num_frames:
+                raise ValueError(
+                    "segmentation must have shape (T, H, W), "
+                    f"got {segmentation.shape}"
+                )
+
+    def to_sidecar_arrays(self) -> dict[str, np.ndarray]:
+        arrays: dict[str, np.ndarray] = {
+            "camera_timestamp_s": np.asarray(self.timestamps_s, dtype=np.float32),
+        }
+        if self.rgb is not None:
+            arrays["camera_rgb"] = np.asarray(self.rgb, dtype=np.uint8)
+        if self.depth_m is not None:
+            arrays["camera_depth_m"] = np.asarray(self.depth_m, dtype=np.float32)
+        if self.segmentation is not None:
+            arrays["camera_segmentation"] = np.asarray(self.segmentation)
+        return arrays
+
+    def to_metadata(self) -> dict[str, Any]:
+        timestamps = np.asarray(self.timestamps_s)
+        return {
+            "num_frames": int(timestamps.shape[0]),
+            "has_rgb": self.rgb is not None,
+            "has_depth_m": self.depth_m is not None,
+            "has_segmentation": self.segmentation is not None,
+            "camera": self.camera.to_metadata() if self.camera is not None else None,
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class RobotStateTrajectory:
+    """Low-rate robot/gripper state recorded during a rollout."""
+
+    timestamps_s: FloatArray
+    world_T_gripper: FloatArray
+    gripper_width_m: FloatArray
+    joint_positions: FloatArray | None = None
+    joint_velocities: FloatArray | None = None
+    phase_ids: np.ndarray | None = None
+    phase_names: tuple[str, ...] = field(default_factory=tuple)
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        timestamps = _validate_timestamps(self.timestamps_s, "timestamps_s")
+        num_states = timestamps.shape[0]
+        poses = np.asarray(self.world_T_gripper)
+        if poses.shape != (num_states, 4, 4):
+            raise ValueError(
+                "world_T_gripper must have shape (R, 4, 4), "
+                f"got {poses.shape} for R={num_states}"
+            )
+        for index, pose in enumerate(poses):
+            _validate_transform(pose, f"world_T_gripper[{index}]")
+        widths = np.asarray(self.gripper_width_m)
+        if widths.shape != (num_states,):
+            raise ValueError(
+                f"gripper_width_m must have shape ({num_states},), got {widths.shape}"
+            )
+        if not np.all(np.isfinite(widths)) or np.any(widths < 0.0):
+            raise ValueError("gripper_width_m must be finite and non-negative")
+        if self.joint_positions is not None:
+            _validate_state_matrix(self.joint_positions, "joint_positions", num_states)
+        if self.joint_velocities is not None:
+            _validate_state_matrix(self.joint_velocities, "joint_velocities", num_states)
+        if self.phase_ids is not None:
+            phase_ids = np.asarray(self.phase_ids)
+            if phase_ids.shape != (num_states,):
+                raise ValueError(
+                    f"phase_ids must have shape ({num_states},), got {phase_ids.shape}"
+                )
+            if np.any(phase_ids < -1):
+                raise ValueError("phase_ids must be -1 for unknown or non-negative")
+            if self.phase_names and np.any(phase_ids >= len(self.phase_names)):
+                raise ValueError("phase_ids refer to missing phase_names entries")
+
+    def to_sidecar_arrays(self) -> dict[str, np.ndarray]:
+        arrays: dict[str, np.ndarray] = {
+            "robot_timestamp_s": np.asarray(self.timestamps_s, dtype=np.float32),
+            "robot_world_T_gripper": np.asarray(self.world_T_gripper, dtype=np.float32),
+            "robot_gripper_width_m": np.asarray(self.gripper_width_m, dtype=np.float32),
+        }
+        if self.joint_positions is not None:
+            arrays["robot_joint_positions"] = np.asarray(
+                self.joint_positions,
+                dtype=np.float32,
+            )
+        if self.joint_velocities is not None:
+            arrays["robot_joint_velocities"] = np.asarray(
+                self.joint_velocities,
+                dtype=np.float32,
+            )
+        if self.phase_ids is not None:
+            arrays["robot_phase_id"] = np.asarray(self.phase_ids, dtype=np.int32)
+        return arrays
+
+    def to_metadata(self) -> dict[str, Any]:
+        timestamps = np.asarray(self.timestamps_s)
+        return {
+            "num_states": int(timestamps.shape[0]),
+            "has_joint_positions": self.joint_positions is not None,
+            "has_joint_velocities": self.joint_velocities is not None,
+            "has_phase_ids": self.phase_ids is not None,
+            "phase_names": list(self.phase_names),
             "metadata": dict(self.metadata),
         }
 
@@ -405,6 +575,8 @@ class RolloutResult:
     command_waypoints: Sequence[GripperCommandWaypoint]
     contacts: Sequence[ContactRecord]
     metrics: RolloutMetrics
+    camera_trajectory: CameraTrajectory | None = None
+    robot_trajectory: RobotStateTrajectory | None = None
     contact_projection: ContactProjection | None = None
     sidecar_path: Path | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
@@ -438,6 +610,16 @@ class RolloutResult:
             ],
             "contacts": [contact.to_dict() for contact in self.contacts],
             "metrics": self.metrics.to_dict(),
+            "camera_trajectory": (
+                self.camera_trajectory.to_metadata()
+                if self.camera_trajectory is not None
+                else None
+            ),
+            "robot_trajectory": (
+                self.robot_trajectory.to_metadata()
+                if self.robot_trajectory is not None
+                else None
+            ),
             "contact_projection": (
                 self.contact_projection.to_metadata()
                 if self.contact_projection is not None
@@ -471,6 +653,12 @@ class SimBackendInterface(Protocol):
 
     def collect_contacts(self) -> Sequence[ContactRecord]:
         """Return object-side gripper contacts from the most recent execution."""
+
+    def collect_camera_trajectory(self) -> CameraTrajectory | None:
+        """Return low-rate camera frames from the most recent execution."""
+
+    def collect_robot_trajectory(self) -> RobotStateTrajectory | None:
+        """Return robot/gripper states from the most recent execution."""
 
     def close(self) -> None:
         """Release simulator resources. Lightweight backends may no-op."""
@@ -583,4 +771,27 @@ def _validate_vector3(vector: FloatArray, name: str) -> None:
     if array.shape != (3,):
         raise ValueError(f"{name} must have shape (3,), got {array.shape}")
     if not np.all(np.isfinite(array)):
+        raise ValueError(f"{name} contains non-finite values")
+
+
+def _validate_timestamps(timestamps: FloatArray, name: str) -> np.ndarray:
+    array = np.asarray(timestamps)
+    if array.ndim != 1:
+        raise ValueError(f"{name} must be 1-D, got {array.shape}")
+    if not np.all(np.isfinite(array)):
+        raise ValueError(f"{name} contains non-finite values")
+    if np.any(array < 0.0):
+        raise ValueError(f"{name} must be non-negative")
+    if array.shape[0] > 1 and np.any(np.diff(array) < 0.0):
+        raise ValueError(f"{name} must be non-decreasing")
+    return array
+
+
+def _validate_state_matrix(array: FloatArray, name: str, num_states: int) -> None:
+    value = np.asarray(array)
+    if value.ndim != 2 or value.shape[0] != num_states:
+        raise ValueError(
+            f"{name} must have shape ({num_states}, J), got {value.shape}"
+        )
+    if not np.all(np.isfinite(value)):
         raise ValueError(f"{name} contains non-finite values")

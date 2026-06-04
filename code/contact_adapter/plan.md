@@ -542,6 +542,38 @@ Sidecar arrays:
 - `candidate_score`: `(K,) float32`
 - `rollout_metrics`: scalar metadata or JSON sidecar
 
+Trajectory-level arrays:
+
+- `camera_rgb`: optional `(T, H, W, 3) uint8`, low-frame-rate camera view across
+  approach, close, lift, and settle.
+- `camera_depth_m`: optional `(T, H, W) float32`.
+- `camera_timestamp_s`: `(T,) float32`.
+- `robot_timestamp_s`: `(R,) float32`.
+- `robot_world_T_gripper`: `(R, 4, 4) float32`.
+- `robot_gripper_width_m`: `(R,) float32`.
+- `robot_joint_positions`: optional `(R, J) float32`.
+- `robot_joint_velocities`: optional `(R, J) float32`.
+- `robot_command_phase`: optional string/JSON metadata for pregrasp, approach,
+  close, lift, and settle phases.
+- `contact_timestamp_s`: `(C,) float32`.
+- `contact_object_points_world`: `(C, 3) float32`.
+- `contact_object_points_gripper`: `(C, 3) float32`.
+- `contact_gripper_points_world`: optional `(C, 3) float32`.
+- `contact_gripper_points_gripper`: optional `(C, 3) float32`.
+- `contact_normal_world`: optional `(C, 3) float32`.
+- `contact_force_n`: optional `(C,) float32`.
+- `contact_object_link_id` / `contact_gripper_link_id`: optional integer or
+  string metadata.
+
+These trajectory arrays can be downsampled aggressively. The first target is
+debuggable and reproducible rollouts, not high-frequency control learning.
+Recommended first rates:
+
+- camera RGB/depth: 2-5 Hz;
+- robot state: 10-20 Hz;
+- contacts: every simulator step where contact exists, then compacted into a
+  per-contact event table.
+
 Required reproducibility metadata:
 
 - simulator backend and version;
@@ -816,12 +848,15 @@ The immediate next implementation step is the minimal simulator bridge behind
    selected `GraspCandidate`, and return `RolloutMetrics`.
 2. Capture object-side contacts from PyBullet during execution and convert them
    into `ContactRecord`.
-3. Build one debug `RolloutResult` and export it with `DatasetExportConfig`,
+3. Record low-frame-rate camera RGB/depth, robot state trajectory, and contact
+   event trajectory for the whole approach-close-lift rollout.
+4. Build one debug `RolloutResult` and export it with `DatasetExportConfig`,
    so the sidecar contains partial points, selected gripper-frame points,
-   candidate arrays, success label, and contact arrays when available.
-4. Verify the loop on one object/seed with
+   candidate arrays, success label, contact arrays, robot state arrays, and
+   camera trajectory arrays when available.
+5. Verify the loop on one object/seed with
    `/data/home/wjh/miniforge3/envs/vgn/bin/python`.
-5. When the AnyGrasp license arrives, implement `AnyGraspPolicy` against the
+6. When the AnyGrasp license arrives, implement `AnyGraspPolicy` against the
    same `PolicyInterface` and compare AnyGrasp vs VGN on the same simulator
    loop.
 

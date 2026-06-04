@@ -232,6 +232,11 @@ def build_sidecar_payload(result: RolloutResult) -> SidecarPayload:
         arrays["rgb"] = np.asarray(observation.rgb)
     if observation.segmentation is not None:
         arrays["segmentation"] = np.asarray(observation.segmentation)
+    arrays.update(_contact_event_arrays(result))
+    if result.camera_trajectory is not None:
+        arrays.update(result.camera_trajectory.to_sidecar_arrays())
+    if result.robot_trajectory is not None:
+        arrays.update(result.robot_trajectory.to_sidecar_arrays())
     if result.contact_projection is not None:
         arrays.update(result.contact_projection.to_sidecar_arrays())
 
@@ -245,6 +250,24 @@ def build_sidecar_payload(result: RolloutResult) -> SidecarPayload:
             "metrics": result.metrics.to_dict(),
             "num_contacts": len(result.contacts),
             "num_candidates": len(result.policy_prediction.candidates),
+            "camera_trajectory": (
+                result.camera_trajectory.to_metadata()
+                if result.camera_trajectory is not None
+                else None
+            ),
+            "robot_trajectory": (
+                result.robot_trajectory.to_metadata()
+                if result.robot_trajectory is not None
+                else None
+            ),
+            "contact_fields": [
+                "contact_timestamp_s",
+                "contact_object_points_world",
+                "contact_gripper_points_world",
+                "contact_normal_world",
+                "contact_force_n",
+                "contact_phase_id",
+            ],
         },
     )
 
@@ -353,6 +376,94 @@ def _contact_points(contacts: Sequence[ContactRecord]) -> np.ndarray:
         [np.asarray(contact.object_point_world, dtype=np.float32) for contact in contacts],
         axis=0,
     )
+
+
+def _contact_event_arrays(result: RolloutResult) -> dict[str, np.ndarray]:
+    contacts = result.contacts
+    phase_names = tuple(sorted({contact.phase for contact in contacts if contact.phase}))
+    phase_to_id = {phase: index for index, phase in enumerate(phase_names)}
+    if len(contacts) == 0:
+        return {
+            "contact_timestamp_s": np.empty((0,), dtype=np.float32),
+            "contact_object_points_world": np.empty((0, 3), dtype=np.float32),
+            "contact_object_points_gripper": np.empty((0, 3), dtype=np.float32),
+            "contact_gripper_points_world": np.empty((0, 3), dtype=np.float32),
+            "contact_gripper_points_gripper": np.empty((0, 3), dtype=np.float32),
+            "contact_normal_world": np.empty((0, 3), dtype=np.float32),
+            "contact_force_n": np.empty((0,), dtype=np.float32),
+            "contact_phase_id": np.empty((0,), dtype=np.int32),
+        }
+
+    nan_points = np.full((len(contacts), 3), np.nan, dtype=np.float32)
+    gripper_points = nan_points.copy()
+    normals = nan_points.copy()
+    forces = np.full((len(contacts),), np.nan, dtype=np.float32)
+    phase_ids = np.full((len(contacts),), -1, dtype=np.int32)
+
+    for index, contact in enumerate(contacts):
+        if contact.gripper_point_world is not None:
+            gripper_points[index] = np.asarray(contact.gripper_point_world, dtype=np.float32)
+        if contact.normal_world is not None:
+            normals[index] = np.asarray(contact.normal_world, dtype=np.float32)
+        if contact.force_n is not None:
+            forces[index] = float(contact.force_n)
+        if contact.phase is not None:
+            phase_ids[index] = phase_to_id[contact.phase]
+
+    return {
+        "contact_timestamp_s": np.asarray(
+            [contact.time_s for contact in contacts],
+            dtype=np.float32,
+        ),
+        "contact_object_points_world": _contact_points(contacts),
+        "contact_object_points_gripper": _contacts_in_selected_gripper_frame(
+            result,
+            kind="object",
+        ),
+        "contact_gripper_points_world": gripper_points,
+        "contact_gripper_points_gripper": _contacts_in_selected_gripper_frame(
+            result,
+            kind="gripper",
+        ),
+        "contact_normal_world": normals,
+        "contact_force_n": forces,
+        "contact_phase_id": phase_ids,
+        "contact_phase_name": np.asarray(phase_names),
+    }
+
+
+def _contacts_in_selected_gripper_frame(
+    result: RolloutResult,
+    *,
+    kind: str,
+) -> np.ndarray:
+    contacts = result.contacts
+    if len(contacts) == 0:
+        return np.empty((0, 3), dtype=np.float32)
+    selected = result.selected_candidate
+    if selected is None:
+        return np.full((len(contacts), 3), np.nan, dtype=np.float32)
+
+    points_world = np.full((len(contacts), 3), np.nan, dtype=np.float64)
+    for index, contact in enumerate(contacts):
+        if kind == "object":
+            point = contact.object_point_world
+        elif kind == "gripper":
+            point = contact.gripper_point_world
+        else:
+            raise ValueError(f"unknown contact point kind: {kind}")
+        if point is not None:
+            points_world[index] = np.asarray(point, dtype=np.float64)
+
+    valid = np.all(np.isfinite(points_world), axis=1)
+    points_gripper = np.full((len(contacts), 3), np.nan, dtype=np.float32)
+    if np.any(valid):
+        gripper_T_world = invert_transform(selected.world_T_gripper)
+        points_gripper[valid] = transform_points(
+            gripper_T_world,
+            points_world[valid],
+        ).astype(np.float32)
+    return points_gripper
 
 
 def _resolve_timestamp(result: RolloutResult, timestamp: float | None) -> float:

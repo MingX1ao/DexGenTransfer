@@ -13,13 +13,16 @@ from contact_adapter.interfaces.policy import (
 from contact_adapter.interfaces.sim_backend import (
     BackendResetConfig,
     CameraConfig,
+    CameraTrajectory,
     ContactProjection,
     ContactRecord,
     GripperAsset,
     ObjectAsset,
     RenderedObservation,
+    RobotStateTrajectory,
     RolloutMetrics,
     RolloutResult,
+    RolloutRecordingConfig,
     SimBackendInterface,
 )
 
@@ -27,6 +30,7 @@ __all__ = [
     "BackendResetConfig",
     "CameraConfig",
     "CameraModel",
+    "CameraTrajectory",
     "ContactProjection",
     "ContactRecord",
     "GraspCandidate",
@@ -39,7 +43,9 @@ __all__ = [
     "PolicyObservation",
     "PolicyPrediction",
     "RenderedObservation",
+    "RobotStateTrajectory",
     "RolloutMetrics",
     "RolloutResult",
+    "RolloutRecordingConfig",
     "SimBackendInterface",
 ]
