@@ -386,6 +386,219 @@ Potential sources, in order of usefulness:
 The first dataset does not need to be perfect. It should be good enough to test
 whether the local formulation and evaluation are meaningful.
 
+## Simulation Data Collection Plan
+
+Current development focus:
+
+- Select a strong gripper policy baseline as `Policy_A`.
+- Build an automated simulation environment that rolls out `Policy_A`.
+- Export LeRobot-compatible episode data plus point-cloud/contact sidecars.
+- Use this dataset first for gripper-policy contact prediction, then for the
+  downstream hand adapter.
+
+### Policy_A Decision
+
+The first strong baseline should be AnyGrasp, wrapped behind the local
+`PolicyInterface` rather than called directly from rollout/export code.
+
+Reasons:
+
+- It predicts 6-DoF parallel-jaw gripper grasps from point clouds, which matches
+  the immediate need for `world_T_gripper`, width, score, and ranked candidates.
+- It is stronger and more deployment-like than an analytic mesh oracle.
+- Its output can be normalized into the same schema later used by VGN, an
+  oracle baseline, or VLA-derived grasp proposals.
+
+Implementation rule:
+
+- Core simulation/export code depends only on `PolicyInterface`.
+- The AnyGrasp SDK, checkpoint, native config, camera-frame conventions, and
+  post-processing live in an `AnyGraspPolicy` adapter.
+- Native AnyGrasp outputs should be preserved in per-candidate metadata for
+  debugging and reproducibility.
+
+The normalized Policy_A output should include:
+
+- `policy_A_id`: stable model/checkpoint/config identifier.
+- `world_T_gripper`: commanded wrist pose at grasp time.
+- `width_m`: commanded gripper opening.
+- `score`: AnyGrasp confidence or post-processed score.
+- `rank`: candidate rank after filtering.
+- `pregrasp_approach_m`: distance used by the rollout controller.
+- optional command waypoints: pregrasp, approach, close, lift.
+
+### Simulator Backend Strategy
+
+The backend should be chosen for data throughput and contact observability, not
+for final deployment fidelity.
+
+Preferred first backend:
+
+- SAPIEN/ManiSkill-style environment, because it is lighter than Isaac for the
+  first data loop and supports RGB-D/point-cloud observations, rigid-body
+  contacts, and scripted manipulation rollouts.
+
+Fallback / later backend:
+
+- Isaac Lab if SAPIEN/ManiSkill cannot provide stable enough gripper contacts,
+  object interaction, or throughput for the selected assets.
+
+Backend abstraction:
+
+```text
+reset(object_asset, seed)
+render_observation()
+build_policy_observation()
+run_policy_A(policy_observation)
+execute_gripper_candidate(candidate or command_waypoints)
+collect_contacts()
+compute_success()
+export_episode()
+```
+
+The simulator-specific layer owns:
+
+- object loading from `data/HandsAndObejects/object/sim_assets`;
+- gripper URDF/articulation loading;
+- camera placement and partial point-cloud rendering;
+- collision/contact queries;
+- success criteria such as lift height and object stability;
+- action interpolation and low-level position/velocity control.
+
+The simulator-independent layer owns:
+
+- `PolicyObservation` and `PolicyPrediction` schemas;
+- gripper-frame point-cloud crop generation;
+- contact projection onto visible/local points;
+- LeRobot row metadata and sidecar paths;
+- train/val/test split bookkeeping;
+- reproducibility metadata.
+
+### Collection Pipeline
+
+Per rollout:
+
+1. Sample object id, object pose, camera pose, and rollout seed.
+2. Reset simulator and render pre-contact partial point cloud.
+3. Build `PolicyObservation` with point cloud, frame transforms, object id, and
+   current gripper state.
+4. Run AnyGrasp through `PolicyInterface.predict`.
+5. Select a candidate by rank/score after collision and workspace filtering.
+6. Execute pregrasp, approach, close, and lift.
+7. Record actual gripper-object contacts during approach/close/lift.
+8. Project object-side contacts onto the saved partial/local point cloud.
+9. Compute success/failure and diagnostic metrics.
+10. Export a LeRobot-compatible episode row plus sidecar arrays.
+
+For each object/seed, keep both:
+
+- successful grasps;
+- failures, no-contact attempts, unstable grasps, and filtered-out candidates
+  when useful for critic/contact-confidence training.
+
+### Export Contract
+
+LeRobot-compatible episode fields:
+
+- `episode_index`
+- `frame_index` or single-step sample index
+- `timestamp`
+- `observation.state`
+- `action`
+- `success`
+- `object_id`
+- `object_asset`
+- `policy_A_id`
+- `selected_candidate_rank`
+- `world_T_gripper`
+- `gripper_width_m`
+- `sidecar_path`
+
+Sidecar arrays:
+
+- `partial_points_world`: `(N, 3) float32`
+- `partial_points_gripper`: `(N, 3) float32`
+- `partial_colors`: optional `(N, 3)`
+- `partial_normals`: optional `(N, 3)`
+- `gripper_contact_heatmap_partial`: `(N,) float32`
+- `gripper_contact_binary_partial`: `(N,) bool`
+- `gripper_contact_force_partial`: optional `(N,) float32`
+- `gripper_object_contact_points_world`: `(M, 3) float32`
+- `candidate_world_T_gripper`: `(K, 4, 4) float32`
+- `candidate_width_m`: `(K,) float32`
+- `candidate_score`: `(K,) float32`
+- `rollout_metrics`: scalar metadata or JSON sidecar
+
+Required reproducibility metadata:
+
+- simulator backend and version;
+- AnyGrasp code version, checkpoint, and config hash/path;
+- gripper asset id and frame convention;
+- object asset id, mesh path, scale, mass, and friction;
+- camera intrinsics/extrinsics;
+- random seed;
+- contact threshold/projection rule;
+- controller parameters for approach, close, and lift.
+
+### Milestones And Progress
+
+Phase 0: interface and assets.
+
+- [x] Prepare object simulation assets and manifest.
+- [x] Define `PolicyInterface` for gripper baselines.
+- [x] Decide to use a separate `contact_adapter_sim` environment for AnyGrasp
+  and simulator dependencies.
+- [x] Define simulator backend interface.
+- [x] Define dataset episode/sidecar schema in code.
+
+Phase 1: minimal simulator loop.
+
+- [ ] Load one object asset and one parallel-jaw gripper.
+- [ ] Render a partial point cloud with camera metadata.
+- [ ] Execute a scripted grasp candidate.
+- [ ] Extract gripper-object contacts and success/failure.
+- [ ] Export one debug episode and visualization.
+
+Phase 2: AnyGrasp integration.
+
+- [ ] Install or locate AnyGrasp SDK/checkpoint.
+- [ ] Implement `AnyGraspPolicy`.
+- [ ] Normalize AnyGrasp poses, widths, scores, and frame conventions.
+- [ ] Add candidate filtering for workspace, table collision, and object
+  collision where available.
+- [ ] Roll out top-1 and top-K candidate selection policies.
+
+Phase 3: dataset builder.
+
+- [ ] Batch over object split and random seeds.
+- [ ] Save LeRobot rows and `.npz` or `.zarr` sidecars.
+- [ ] Keep success, failure, and no-contact cases.
+- [ ] Build aggregate dataset summary and per-object statistics.
+- [ ] Add resume/retry behavior for long collection jobs.
+
+Phase 4: validation and first learning target.
+
+- [ ] Visualize partial cloud, gripper frame, candidate poses, and projected
+  contact heatmap.
+- [ ] Compare contact projection thresholds.
+- [ ] Train the first gripper-policy contact predictor.
+- [ ] Compare against geometric/contact-nearest heuristic baselines.
+- [ ] Use contact confidence and rollout success as candidate-scoring signals.
+
+### First Acceptance Criteria
+
+The first complete collection loop is acceptable when:
+
+- A command can collect at least one LeRobot-style shard from multiple objects.
+- Every sample contains pre-contact partial points in both world and gripper
+  frames.
+- Every sample contains the AnyGrasp candidate set, selected candidate, rollout
+  success, and actual gripper-object contact labels.
+- Visualization confirms that gripper-frame crops, candidate poses, and contact
+  heatmaps are geometrically aligned.
+- Teacher/top-ranked AnyGrasp candidates succeed more often than random or
+  heavily perturbed grasp candidates in the same simulator.
+
 ## Evaluation First
 
 Before training more generators, build an evaluation tool that measures whether
@@ -557,7 +770,8 @@ Success criterion:
 
 ## Immediate Next Steps
 
-1. Define the local adapter dataset schema in code.
+1. Define the local adapter dataset schema in code. Started with
+   `PolicyInterface`; dataset export schema remains to be implemented.
 2. Build a small simulation/export script for gripper-policy rollouts:
    gripper-frame partial cloud, gripper state, actual gripper contact heatmap,
    and success label.

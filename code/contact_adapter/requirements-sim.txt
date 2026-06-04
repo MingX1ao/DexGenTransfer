@@ -1,0 +1,13 @@
+# Additional packages for the simulation/data-collection environment.
+# Keep requirements-core.txt as the lightweight data/training environment.
+
+-r requirements-core.txt
+
+# AnyGrasp SDK runtime requirements.
+Pillow
+open3d
+graspnetAPI
+
+# First simulator backend candidate.
+sapien
+mani_skill
