@@ -636,8 +636,15 @@ Phase 1: minimal simulator loop.
   metrics.
 - [x] Add fixed top-camera preview frames for headless inspection.
 - [x] Add wrist-camera rollout frames and per-frame camera poses.
-- [x] Use gray rendered background/table color for white-object separation.
-- [ ] Add batch collection over VGN train/test object sets.
+- [x] Save top and wrist RGB-D frames at `400x400` with square-pixel camera
+  intrinsics.
+- [x] Bind the wrist camera to commanded TCP poses so it does not drift with
+  PyBullet constraint/body tracking error.
+- [x] Add a center-mounted wrist-camera candidate extrinsic that sees the
+  gripper crossbar, both fingers, and target object.
+- [x] Use blue-gray rendered background/table color for white-object
+  separation.
+- [ ] Add batch collection over VGN scene/object sets and random seeds.
 
 Phase 2: AnyGrasp integration.
 
@@ -852,23 +859,26 @@ Success criterion:
 
 ## Immediate Next Steps
 
-The immediate next implementation step is the minimal simulator bridge behind
-`SimBackendInterface`.
+The immediate next implementation step is a batch collection script around the
+verified single-rollout VGN/PyBullet collector.
 
-1. Add a compact VGN/PyBullet backend wrapper that can load one VGN clutter
-   scene, expose the pre-contact point cloud as `RenderedObservation`, execute a
-   selected `GraspCandidate`, and return `RolloutMetrics`.
-2. Capture object-side contacts from PyBullet during execution and convert them
-   into `ContactRecord`.
-3. Record low-frame-rate camera RGB/depth, robot state trajectory, and contact
-   event trajectory for the whole approach-close-lift rollout.
-4. Build one debug `RolloutResult` and export it with `DatasetExportConfig`,
-   so `arrays.npz` contains partial points, selected gripper-frame points,
-   candidate arrays, success label, contact arrays, robot state arrays, and
-   camera trajectory arrays when available.
-5. Verify the loop on one object/seed with
-   `/data/home/wjh/miniforge3/envs/vgn/bin/python`.
-6. When the AnyGrasp license arrives, implement `AnyGraspPolicy` against the
+1. Add `scripts/data_collection/collect_vgn_pybullet_batch.py`.
+2. Iterate over `scene`, `object_set`, object count, and seed ranges while
+   calling the existing single-rollout collection path.
+3. Keep the main collection success-only: failed rollouts should not create
+   `episode_XXXXXX/` directories or append `episodes.jsonl`.
+4. Add resume behavior by reading the existing collection root and continuing
+   from the next episode index.
+5. Write a batch summary JSON with attempted rollouts, successful episodes,
+   skipped failures, per-scene/per-object-set counts, seeds, command metadata,
+   and output collection path.
+6. Keep the implementation simple first: serial execution, deterministic seeds,
+   concise console progress, and no multiprocessing until the single-process
+   pipeline is stable.
+7. Verify the batch script with a small run using
+   `/data/home/wjh/miniforge3/envs/vgn/bin/python`, for example two to five
+   successful episodes from `blocks` before expanding to `packed` objects.
+8. When the AnyGrasp license arrives, implement `AnyGraspPolicy` against the
    same `PolicyInterface` and compare AnyGrasp vs VGN on the same simulator
    loop.
 

@@ -68,6 +68,7 @@ class VGNPyBulletBackend:
         self.observation: RenderedObservation | None = None
         self.tsdf: Any | None = None
         self.pc: Any | None = None
+        self._commanded_world_T_tcp: Any | None = None
         self.contacts: list[ContactRecord] = []
         self.camera_samples: list[
             tuple[
@@ -91,6 +92,7 @@ class VGNPyBulletBackend:
         self.contacts = []
         self.camera_samples = []
         self.robot_samples = []
+        self._commanded_world_T_tcp = None
         self._last_camera_time = -np.inf
         self._last_robot_time = -np.inf
         with pushd(self.vgn_repo):
@@ -192,7 +194,8 @@ class VGNPyBulletBackend:
         pregrasp = target * Transform.from_list([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -0.05])
         retreat = _retreat_pose(target)
 
-        sim.gripper.reset(pregrasp)
+        self._commanded_world_T_tcp = _copy_transform(pregrasp)
+        sim.gripper.reset(_copy_transform(pregrasp))
         self._sample("pregrasp")
         if sim.gripper.detect_contact():
             success = False
@@ -212,6 +215,7 @@ class VGNPyBulletBackend:
         max_force = max((contact.force_n or 0.0 for contact in self.contacts), default=0.0)
         if hasattr(sim.gripper, "body"):
             sim.world.remove_body(sim.gripper.body)
+        self._commanded_world_T_tcp = None
         if success:
             label = Label.SUCCESS
         else:
@@ -268,6 +272,7 @@ class VGNPyBulletBackend:
                 "backend_id": self.backend_id,
                 "camera_ids": list(self.camera_ids),
                 "background_rgb": list(self.background_rgb),
+                "wrist_pose_source": "commanded_tcp",
             },
         )
 
@@ -316,7 +321,7 @@ class VGNPyBulletBackend:
 
     def _move_tcp(self, target: Any, *, phase: str, abort_on_contact: bool) -> None:
         sim = self._require_sim()
-        tcp = sim.gripper.body.get_pose() * sim.gripper.T_body_tcp
+        tcp = _copy_transform(self._require_commanded_tcp())
         diff = target.translation - tcp.translation
         distance = float(np.linalg.norm(diff))
         if distance <= 1e-9:
@@ -325,6 +330,7 @@ class VGNPyBulletBackend:
         step = diff / n_steps
         for _ in range(n_steps):
             tcp.translation += step
+            self._commanded_world_T_tcp = _copy_transform(tcp)
             sim.gripper.update_tcp_constraint(tcp)
             self._step_for_duration(0.002 / 0.10, phase=phase)
             if abort_on_contact and sim.gripper.detect_contact():
@@ -425,12 +431,9 @@ class VGNPyBulletBackend:
             )
             return camera_on_sphere(origin, 2.0 * sim.size, np.pi / 6.0, np.pi / 4.0)
         if camera_id == "wrist":
-            if not hasattr(sim.gripper, "body"):
-                return self._wrist_camera_extrinsic_from_matrix(
-                    np.eye(4, dtype=np.float32)
-                )
-            world_T_tcp = sim.gripper.body.get_pose() * sim.gripper.T_body_tcp
-            return self._wrist_camera_extrinsic_from_matrix(world_T_tcp.as_matrix())
+            return self._wrist_camera_extrinsic_from_matrix(
+                self._require_commanded_tcp().as_matrix()
+            )
         raise ValueError(f"unknown VGN camera id: {camera_id}")
 
     def _apply_background_color(self, rgb: np.ndarray, depth: np.ndarray) -> np.ndarray:
@@ -490,7 +493,7 @@ class VGNPyBulletBackend:
             world_T_camera = self._camera_extrinsic(camera_id).inverse().as_matrix()
         elif camera_id == "wrist":
             world_T_camera = np.eye(4, dtype=np.float32)
-            pose_source = "dynamic_per_frame"
+            pose_source = "commanded_tcp_per_frame"
         else:
             raise ValueError(f"unknown VGN camera id: {camera_id}")
         if camera_id == "top":
@@ -522,6 +525,11 @@ class VGNPyBulletBackend:
             raise RuntimeError("backend has not been reset")
         return self.sim
 
+    def _require_commanded_tcp(self) -> Any:
+        if self._commanded_world_T_tcp is None:
+            raise RuntimeError("wrist camera requested before a commanded TCP exists")
+        return self._commanded_world_T_tcp
+
 
 def _retreat_pose(target: Any) -> Any:
     from vgn.utils.transform import Rotation, Transform
@@ -541,19 +549,24 @@ def _failure_reason(final_width: float, max_width: float, contacts: Sequence[Con
     return "slip_after_lift"
 
 
+def _copy_transform(transform: Any) -> Any:
+    return transform.__class__.from_matrix(transform.as_matrix())
+
+
 def _tcp_T_wrist_camera() -> np.ndarray:
     # Default hand-eye guess until replaced by real wrist-camera calibration.
-    # Camera optical z looks along TCP +x; image x roughly follows TCP -y.
+    # The virtual camera is offset from the TCP and looks toward the grasp region.
+    eye_tcp = np.asarray([-0.14, 0.0, -0.12], dtype=np.float64)
+    target_tcp = np.asarray([-0.02, 0.0, 0.08], dtype=np.float64)
+    z_axis = target_tcp - eye_tcp
+    z_axis /= np.linalg.norm(z_axis)
+    x_axis = np.asarray([0.0, -1.0, 0.0], dtype=np.float64)
+    y_axis = np.cross(z_axis, x_axis)
+    y_axis /= np.linalg.norm(y_axis)
+
     tcp_T_camera = np.eye(4, dtype=np.float64)
-    tcp_T_camera[:3, :3] = np.asarray(
-        [
-            [0.0, 0.0, 1.0],
-            [-1.0, 0.0, 0.0],
-            [0.0, -1.0, 0.0],
-        ],
-        dtype=np.float64,
-    )
-    tcp_T_camera[:3, 3] = np.asarray([-0.08, 0.0, 0], dtype=np.float64)
+    tcp_T_camera[:3, :3] = np.column_stack([x_axis, y_axis, z_axis])
+    tcp_T_camera[:3, 3] = eye_tcp
     return tcp_T_camera
 
 
