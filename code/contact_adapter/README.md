@@ -13,7 +13,8 @@ gripper-conditioned hand-adapter data.
   schema.
 - `scripts/sim/`: simulation asset and backend utilities.
 - `scripts/data_collection/`: rollout collection and dataset export utilities.
-- `env/`: environment setup notes and dependency files.
+- `env/`: environment setup notes and dependency files, including AnyGrasp and
+  VGN setup.
 
 Run package imports from the repository root with:
 
