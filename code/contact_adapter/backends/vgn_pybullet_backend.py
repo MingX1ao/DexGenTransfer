@@ -31,7 +31,13 @@ from contact_adapter.policies.vgn_policy import (
 )
 
 DEFAULT_CAMERA_IDS = ("top", "wrist")
-DEFAULT_BACKGROUND_RGB = (160, 160, 160)
+DEFAULT_BACKGROUND_RGB = (70, 105, 130)
+DEFAULT_IMAGE_SIZE = (400, 400)
+DEFAULT_CAMERA_INTRINSICS = (
+    (450.0, 0.0, 200.0),
+    (0.0, 450.0, 200.0),
+    (0.0, 0.0, 1.0),
+)
 
 
 class VGNPyBulletBackend:
@@ -96,6 +102,7 @@ class VGNPyBulletBackend:
                 gui=self.sim_gui,
                 seed=config.seed,
             )
+            self._set_camera_intrinsics()
             self.sim.urdf_root = self.vgn_repo / "data" / "urdfs"
             self.sim.object_urdfs = [path.resolve() for path in self.sim.object_urdfs]
             self.sim.gripper.urdf_path = (
@@ -451,6 +458,25 @@ class VGNPyBulletBackend:
                     ],
                 )
 
+    def _set_camera_intrinsics(self) -> None:
+        sim = self._require_sim()
+        from vgn.perception import CameraIntrinsic
+
+        height, width = DEFAULT_IMAGE_SIZE
+        intrinsics = DEFAULT_CAMERA_INTRINSICS
+        sim.camera = sim.world.add_camera(
+            CameraIntrinsic(
+                width=width,
+                height=height,
+                fx=intrinsics[0][0],
+                fy=intrinsics[1][1],
+                cx=intrinsics[0][2],
+                cy=intrinsics[1][2],
+            ),
+            near=sim.camera.near,
+            far=sim.camera.far,
+        )
+
     def _wrist_camera_extrinsic_from_matrix(self, world_T_tcp: np.ndarray) -> Any:
         from vgn.utils.transform import Transform
 
@@ -527,7 +553,7 @@ def _tcp_T_wrist_camera() -> np.ndarray:
         ],
         dtype=np.float64,
     )
-    tcp_T_camera[:3, 3] = np.asarray([-0.08, 0.0, 0.03], dtype=np.float64)
+    tcp_T_camera[:3, 3] = np.asarray([-0.08, 0.0, 0], dtype=np.float64)
     return tcp_T_camera
 
 

@@ -10,7 +10,11 @@ if str(_CODE_ROOT) not in sys.path:
 
 import numpy as np
 
-from contact_adapter.backends.vgn_pybullet_backend import VGNPyBulletBackend
+from contact_adapter.backends.vgn_pybullet_backend import (
+    DEFAULT_CAMERA_INTRINSICS,
+    DEFAULT_IMAGE_SIZE,
+    VGNPyBulletBackend,
+)
 from contact_adapter.dataset.dataset_schema import DatasetExportConfig, write_episode_export
 from contact_adapter.interfaces.sim_backend import (
     BackendResetConfig,
@@ -61,7 +65,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--background-rgb",
         type=str,
-        default="160,160,160",
+        default="70,105,130",
         help="RGB background color for rendered images.",
     )
     parser.add_argument("--camera-fps-hz", type=float, default=15)
@@ -162,8 +166,8 @@ def _reset_config(
         camera=CameraConfig(
             camera_id="vgn_fixed_debug_camera",
             world_T_camera=identity,
-            intrinsics=np.eye(3, dtype=np.float32),
-            image_size=(480, 640),
+            intrinsics=np.asarray(DEFAULT_CAMERA_INTRINSICS, dtype=np.float32),
+            image_size=DEFAULT_IMAGE_SIZE,
         ),
         seed=int(args.seed),
         recording=RolloutRecordingConfig(

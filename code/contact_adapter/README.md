@@ -56,7 +56,7 @@ Collect one successful VGN/PyBullet rollout episode:
   --object-count 1 \
   --seed 17 \
   --camera-ids top,wrist \
-  --background-rgb 160,160,160
+  --background-rgb 70,105,130
 ```
 
 This command writes a new `episode_XXXXXX/` only if the grasp succeeds. Failed
