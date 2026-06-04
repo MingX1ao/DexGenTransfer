@@ -7,7 +7,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from contact_adapter.policy_interface import (
+from contact_adapter.interfaces.policy import (
     FloatArray,
     GraspCandidate,
     GripperCommandWaypoint,
@@ -15,7 +15,7 @@ from contact_adapter.policy_interface import (
     invert_transform,
     transform_points,
 )
-from contact_adapter.sim_backend_interface import ContactRecord, RolloutResult
+from contact_adapter.interfaces.sim_backend import ContactRecord, RolloutResult
 
 
 SCHEMA_VERSION = "contact_adapter_rollout_v0"

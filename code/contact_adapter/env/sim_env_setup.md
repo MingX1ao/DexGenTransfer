@@ -79,8 +79,14 @@ pip install --upgrade --force-reinstall \
 Install core, AnyGrasp runtime, and simulator Python packages:
 
 ```bash
-pip install -r code/contact_adapter/requirements-sim.txt
+SKLEARN_ALLOW_DEPRECATED_SKLEARN_PACKAGE_INSTALL=True \
+pip install -r code/contact_adapter/env/requirements/sim.txt
 ```
+
+`graspnetAPI` currently depends on the deprecated PyPI package name `sklearn`.
+The environment variable allows that compatibility package to install. Do not
+replace this with only `scikit-learn` in `env/requirements/sim.txt`; pip will still
+try to resolve the transitive `sklearn` dependency from `graspnetAPI`.
 
 Install the modified MinkowskiEngine required by AnyGrasp:
 
@@ -88,8 +94,10 @@ Install the modified MinkowskiEngine required by AnyGrasp:
 mkdir -p dependencies
 cd dependencies
 conda install openblas-devel -c anaconda -y
+pip install ninja
 export CUDA_HOME=/usr/local/cuda-12.4
-git clone https://github.com:chenxi-wang/MinkowskiEngine.git
+export TORCH_CUDA_ARCH_LIST="8.0"
+git clone https://github.com/chenxi-wang/MinkowskiEngine.git
 cd MinkowskiEngine
 git checkout cuda-12-1
 python setup.py install \
@@ -156,7 +164,7 @@ Run contact-adapter imports from the repository root:
 ```bash
 PYTHONPATH=code \
 python - <<'PY'
-from contact_adapter.policy_interface import PolicyInterface, GraspCandidate
+from contact_adapter.interfaces.policy import PolicyInterface, GraspCandidate
 print("contact_adapter import ok")
 PY
 ```
@@ -167,5 +175,46 @@ PY
   execution outside restricted sandboxes and check device visibility.
 - If MinkowskiEngine fails to compile, record the exact PyTorch, CUDA, GCC, and
   `CUDA_HOME` versions before changing package versions.
+- If MinkowskiEngine fails in `/usr/include/c++/11/bits/shared_ptr_base.h` with
+  an ambiguous `std::__to_address` overload, use a GCC/G++ 10 toolchain from
+  conda and rebuild from a clean `build/` directory:
+
+```bash
+conda install -c conda-forge gcc_linux-64=10 gxx_linux-64=10 ninja -y
+cd /data/home/wjh/Gripper-Hand-Adapter/dependencies/MinkowskiEngine
+rm -rf build
+export CUDA_HOME=/usr/local/cuda-12.4
+export TORCH_CUDA_ARCH_LIST="8.0"
+export CC=${CONDA_PREFIX}/bin/x86_64-conda-linux-gnu-gcc
+export CXX=${CONDA_PREFIX}/bin/x86_64-conda-linux-gnu-g++
+export CUDAHOSTCXX=${CXX}
+python setup.py install \
+  --blas_include_dirs=${CONDA_PREFIX}/include \
+  --blas_library_dirs=${CONDA_PREFIX}/lib \
+  --blas=openblas
+```
+
+If the same `std::__to_address` error still appears from the conda GCC 10
+header path, patch the conda environment header and rebuild:
+
+```bash
+HEADER=${CONDA_PREFIX}/x86_64-conda-linux-gnu/include/c++/10.4.0/bits/shared_ptr_base.h
+cp ${HEADER} ${HEADER}.bak
+sed -i 's/auto __raw = __to_address(__r.get());/auto __raw = std::__to_address(__r.get());/g' ${HEADER}
+grep -n 'auto __raw = .*__to_address' ${HEADER}
+
+cd /data/home/wjh/Gripper-Hand-Adapter/dependencies/MinkowskiEngine
+rm -rf build
+export CUDA_HOME=/usr/local/cuda-12.4
+export TORCH_CUDA_ARCH_LIST="8.0"
+export CC=${CONDA_PREFIX}/bin/x86_64-conda-linux-gnu-gcc
+export CXX=${CONDA_PREFIX}/bin/x86_64-conda-linux-gnu-g++
+export CUDAHOSTCXX=${CXX}
+python setup.py install \
+  --blas_include_dirs=${CONDA_PREFIX}/include \
+  --blas_library_dirs=${CONDA_PREFIX}/lib \
+  --blas=openblas
+```
+
 - Do not make rollout/export code import AnyGrasp directly. It should import an
   `AnyGraspPolicy` adapter that implements `PolicyInterface`.

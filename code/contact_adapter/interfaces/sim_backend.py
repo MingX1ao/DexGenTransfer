@@ -6,7 +6,7 @@ from typing import Any, Mapping, Protocol, Sequence
 
 import numpy as np
 
-from contact_adapter.policy_interface import (
+from contact_adapter.interfaces.policy import (
     CameraModel,
     FloatArray,
     GraspCandidate,

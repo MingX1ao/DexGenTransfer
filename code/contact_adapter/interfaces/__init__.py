@@ -1,6 +1,6 @@
-"""Core interfaces for the gripper-to-hand contact adapter pipeline."""
+"""Policy and simulator interface contracts."""
 
-from contact_adapter.policy_interface import (
+from contact_adapter.interfaces.policy import (
     CameraModel,
     GraspCandidate,
     GripperCommandWaypoint,
@@ -10,13 +10,7 @@ from contact_adapter.policy_interface import (
     PolicyObservation,
     PolicyPrediction,
 )
-from contact_adapter.dataset_schema import (
-    DatasetExportConfig,
-    EpisodeExport,
-    EpisodeRow,
-    SidecarPayload,
-)
-from contact_adapter.sim_backend_interface import (
+from contact_adapter.interfaces.sim_backend import (
     BackendResetConfig,
     CameraConfig,
     ContactProjection,
@@ -35,9 +29,6 @@ __all__ = [
     "CameraModel",
     "ContactProjection",
     "ContactRecord",
-    "DatasetExportConfig",
-    "EpisodeExport",
-    "EpisodeRow",
     "GraspCandidate",
     "GripperAsset",
     "GripperCommandWaypoint",
@@ -50,6 +41,5 @@ __all__ = [
     "RenderedObservation",
     "RolloutMetrics",
     "RolloutResult",
-    "SidecarPayload",
     "SimBackendInterface",
 ]

@@ -10,8 +10,6 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Test scripts
-scripts/
 
 # downloads
 download_dexYCB.py
