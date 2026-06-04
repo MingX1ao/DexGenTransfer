@@ -30,6 +30,9 @@ from contact_adapter.policies.vgn_policy import (
     contact_adapter_pose_to_vgn_matrix,
 )
 
+DEFAULT_CAMERA_IDS = ("top", "wrist")
+DEFAULT_BACKGROUND_RGB = (160, 160, 160)
+
 
 class VGNPyBulletBackend:
     """SimBackendInterface implementation backed by VGN's PyBullet simulator."""
@@ -42,6 +45,8 @@ class VGNPyBulletBackend:
         object_set: str = "blocks",
         object_count: int = 1,
         tsdf_view_count: int = 6,
+        camera_ids: Sequence[str] = DEFAULT_CAMERA_IDS,
+        background_rgb: Sequence[int] = DEFAULT_BACKGROUND_RGB,
         sim_gui: bool = False,
     ) -> None:
         self.vgn_repo = Path(vgn_repo).resolve()
@@ -49,6 +54,8 @@ class VGNPyBulletBackend:
         self.object_set = object_set
         self.object_count = int(object_count)
         self.tsdf_view_count = int(tsdf_view_count)
+        self.camera_ids = tuple(camera_ids)
+        self.background_rgb = _rgb_tuple(background_rgb)
         self.sim_gui = sim_gui
         self.sim: Any | None = None
         self.reset_config: BackendResetConfig | None = None
@@ -56,7 +63,14 @@ class VGNPyBulletBackend:
         self.tsdf: Any | None = None
         self.pc: Any | None = None
         self.contacts: list[ContactRecord] = []
-        self.camera_samples: list[tuple[float, np.ndarray, np.ndarray]] = []
+        self.camera_samples: list[
+            tuple[
+                float,
+                dict[str, np.ndarray],
+                dict[str, np.ndarray],
+                dict[str, np.ndarray],
+            ]
+        ] = []
         self.robot_samples: list[tuple[float, np.ndarray, float, str]] = []
         self._last_camera_time = -np.inf
         self._last_robot_time = -np.inf
@@ -88,6 +102,7 @@ class VGNPyBulletBackend:
                 self.vgn_repo / self.sim.gripper.urdf_path
             ).resolve()
             self.sim.reset(self.object_count)
+            self._set_static_background_color()
 
     def render_observation(self, *, sample_id: str) -> RenderedObservation:
         sim = self._require_sim()
@@ -96,8 +111,8 @@ class VGNPyBulletBackend:
         self.pc = pc
 
         points = np.asarray(pc.points, dtype=np.float32)
-        camera_model = self._camera_model()
-        rgb, depth = self._render_fixed_camera()
+        camera_model = self._camera_model("top")
+        rgb, depth = self._render_camera("top")
         point_cloud = PointCloudObservation(
             points=points,
             frame_id="vgn_task",
@@ -179,8 +194,7 @@ class VGNPyBulletBackend:
         else:
             self._move_tcp(target, phase="approach", abort_on_contact=True)
             self._sample("approach")
-            sim.gripper.move(0.0)
-            self._step_for_duration(0.5, phase="close")
+            self._close_gripper(0.0, phase="close")
             self._move_tcp(retreat, phase="lift", abort_on_contact=False)
             self._sample("lift")
             success = bool(sim.check_success(sim.gripper))
@@ -204,6 +218,7 @@ class VGNPyBulletBackend:
             metadata={
                 "final_width_m": float(final_width),
                 "backend_id": self.backend_id,
+                "camera_ids": list(self.camera_ids),
             },
         )
 
@@ -214,14 +229,39 @@ class VGNPyBulletBackend:
         if not self.camera_samples:
             return None
         timestamps = np.asarray([sample[0] for sample in self.camera_samples], dtype=np.float32)
-        rgb = np.stack([sample[1] for sample in self.camera_samples], axis=0)
-        depth = np.stack([sample[2] for sample in self.camera_samples], axis=0)
+        rgb_by_camera: dict[str, np.ndarray] = {}
+        depth_by_camera: dict[str, np.ndarray] = {}
+        world_T_camera_by_camera: dict[str, np.ndarray] = {}
+        for camera_id in self.camera_ids:
+            if all(camera_id in sample[1] for sample in self.camera_samples):
+                rgb_by_camera[camera_id] = np.stack(
+                    [sample[1][camera_id] for sample in self.camera_samples],
+                    axis=0,
+                )
+            if all(camera_id in sample[2] for sample in self.camera_samples):
+                depth_by_camera[camera_id] = np.stack(
+                    [sample[2][camera_id] for sample in self.camera_samples],
+                    axis=0,
+                )
+            if all(camera_id in sample[3] for sample in self.camera_samples):
+                world_T_camera_by_camera[camera_id] = np.stack(
+                    [sample[3][camera_id] for sample in self.camera_samples],
+                    axis=0,
+                )
         return CameraTrajectory(
             timestamps_s=timestamps,
-            rgb=rgb,
-            depth_m=depth,
-            camera=self._camera_model(),
-            metadata={"backend_id": self.backend_id},
+            rgb_by_camera=rgb_by_camera,
+            depth_m_by_camera=depth_by_camera,
+            world_T_camera_by_camera=world_T_camera_by_camera,
+            camera_models={
+                camera_id: self._camera_model(camera_id)
+                for camera_id in self.camera_ids
+            },
+            metadata={
+                "backend_id": self.backend_id,
+                "camera_ids": list(self.camera_ids),
+                "background_rgb": list(self.background_rgb),
+            },
         )
 
     def collect_robot_trajectory(self) -> RobotStateTrajectory | None:
@@ -290,6 +330,12 @@ class VGNPyBulletBackend:
             sim.world.step()
             self._sample(phase)
 
+    def _close_gripper(self, width_m: float, *, phase: str) -> None:
+        sim = self._require_sim()
+        sim.gripper.joint1.set_position(0.5 * width_m)
+        sim.gripper.joint2.set_position(0.5 * width_m)
+        self._step_for_duration(0.5, phase=phase)
+
     def _sample(self, phase: str) -> None:
         sim = self._require_sim()
         t = float(sim.world.sim_time)
@@ -298,12 +344,26 @@ class VGNPyBulletBackend:
             if hasattr(sim.gripper, "body"):
                 world_T_tcp = sim.gripper.body.get_pose() * sim.gripper.T_body_tcp
                 self.robot_samples.append(
-                    (t, np.asarray(world_T_tcp.as_matrix(), dtype=np.float32), float(sim.gripper.read()), phase)
+                    (
+                        t,
+                        np.asarray(world_T_tcp.as_matrix(), dtype=np.float32),
+                        float(sim.gripper.read()),
+                        phase,
+                    )
                 )
                 self._last_robot_time = t
         if t - self._last_camera_time >= 1.0 / recording.camera_fps_hz:
-            rgb, depth = self._render_fixed_camera()
-            self.camera_samples.append((t, rgb, depth))
+            rgb_by_camera: dict[str, np.ndarray] = {}
+            depth_by_camera: dict[str, np.ndarray] = {}
+            pose_by_camera: dict[str, np.ndarray] = {}
+            for camera_id in self.camera_ids:
+                rgb, depth, world_T_camera = self._render_camera_with_pose(camera_id)
+                rgb_by_camera[camera_id] = rgb
+                depth_by_camera[camera_id] = depth
+                pose_by_camera[camera_id] = world_T_camera
+            self.camera_samples.append(
+                (t, rgb_by_camera, depth_by_camera, pose_by_camera)
+            )
             self._last_camera_time = t
         if recording.record_contacts and hasattr(sim.gripper, "body"):
             self.contacts.extend(self._current_contacts(phase))
@@ -327,24 +387,98 @@ class VGNPyBulletBackend:
             )
         return records
 
-    def _render_fixed_camera(self) -> tuple[np.ndarray, np.ndarray]:
+    def _render_camera(self, camera_id: str) -> tuple[np.ndarray, np.ndarray]:
+        rgb, depth, _ = self._render_camera_with_pose(camera_id)
+        return rgb, depth
+
+    def _render_camera_with_pose(
+        self,
+        camera_id: str,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        sim = self._require_sim()
+        extrinsic = self._camera_extrinsic(camera_id)
+        rgb, depth = sim.camera.render(extrinsic)
+        rgb = self._apply_background_color(rgb, depth)
+        world_T_camera = extrinsic.inverse().as_matrix()
+        return (
+            np.asarray(rgb, dtype=np.uint8),
+            np.asarray(depth, dtype=np.float32),
+            np.asarray(world_T_camera, dtype=np.float32),
+        )
+
+    def _camera_extrinsic(self, camera_id: str) -> Any:
         sim = self._require_sim()
         from vgn.perception import camera_on_sphere
         from vgn.utils.transform import Rotation, Transform
 
-        origin = Transform(Rotation.identity(), np.r_[sim.size / 2, sim.size / 2, 0.0])
-        extrinsic = camera_on_sphere(origin, 2.0 * sim.size, np.pi / 6.0, np.pi / 4.0)
-        rgb, depth = sim.camera.render(extrinsic)
-        return np.asarray(rgb, dtype=np.uint8), np.asarray(depth, dtype=np.float32)
+        if camera_id == "top":
+            origin = Transform(
+                Rotation.identity(),
+                np.r_[sim.size / 2, sim.size / 2, 0.0],
+            )
+            return camera_on_sphere(origin, 2.0 * sim.size, np.pi / 6.0, np.pi / 4.0)
+        if camera_id == "wrist":
+            if not hasattr(sim.gripper, "body"):
+                return self._wrist_camera_extrinsic_from_matrix(
+                    np.eye(4, dtype=np.float32)
+                )
+            world_T_tcp = sim.gripper.body.get_pose() * sim.gripper.T_body_tcp
+            return self._wrist_camera_extrinsic_from_matrix(world_T_tcp.as_matrix())
+        raise ValueError(f"unknown VGN camera id: {camera_id}")
 
-    def _camera_model(self) -> CameraModel:
+    def _apply_background_color(self, rgb: np.ndarray, depth: np.ndarray) -> np.ndarray:
+        rgb = np.asarray(rgb, dtype=np.uint8).copy()
+        depth = np.asarray(depth, dtype=np.float32)
         sim = self._require_sim()
+        background = np.asarray(self.background_rgb, dtype=np.uint8)
+        far_mask = depth >= 0.99 * float(sim.camera.far)
+        if np.any(far_mask):
+            rgb[far_mask] = background
+        return rgb
+
+    def _set_static_background_color(self) -> None:
+        sim = self._require_sim()
+        for body in sim.world.bodies.values():
+            if body.name == "plane":
+                sim.world.p.changeVisualShape(
+                    body.uid,
+                    -1,
+                    rgbaColor=[
+                        self.background_rgb[0] / 255.0,
+                        self.background_rgb[1] / 255.0,
+                        self.background_rgb[2] / 255.0,
+                        1.0,
+                    ],
+                )
+
+    def _wrist_camera_extrinsic_from_matrix(self, world_T_tcp: np.ndarray) -> Any:
+        from vgn.utils.transform import Transform
+
+        tcp_T_camera = _tcp_T_wrist_camera()
+        world_T_camera = np.asarray(world_T_tcp, dtype=np.float64) @ tcp_T_camera
+        return Transform.from_matrix(world_T_camera).inverse()
+
+    def _camera_model(self, camera_id: str) -> CameraModel:
+        sim = self._require_sim()
+        if camera_id == "top":
+            world_T_camera = self._camera_extrinsic(camera_id).inverse().as_matrix()
+        elif camera_id == "wrist":
+            world_T_camera = np.eye(4, dtype=np.float32)
+            pose_source = "dynamic_per_frame"
+        else:
+            raise ValueError(f"unknown VGN camera id: {camera_id}")
+        if camera_id == "top":
+            pose_source = "static"
         return CameraModel(
-            camera_id="vgn_fixed_debug_camera",
-            world_T_camera=np.eye(4, dtype=np.float32),
+            camera_id=camera_id,
+            world_T_camera=np.asarray(world_T_camera, dtype=np.float32),
             intrinsics=np.asarray(sim.camera.intrinsic.K, dtype=np.float32),
             image_size=(int(sim.camera.intrinsic.height), int(sim.camera.intrinsic.width)),
-            metadata={"frame_id": "vgn_task"},
+            metadata={
+                "frame_id": "vgn_task",
+                "mount": camera_id,
+                "pose_source": pose_source,
+            },
         )
 
     def _make_vgn_state(self, tsdf: Any, pc: Any) -> Any:
@@ -379,6 +513,31 @@ def _failure_reason(final_width: float, max_width: float, contacts: Sequence[Con
     if final_width <= 0.1 * max_width:
         return "fully_closed_empty"
     return "slip_after_lift"
+
+
+def _tcp_T_wrist_camera() -> np.ndarray:
+    # Default hand-eye guess until replaced by real wrist-camera calibration.
+    # Camera optical z looks along TCP +x; image x roughly follows TCP -y.
+    tcp_T_camera = np.eye(4, dtype=np.float64)
+    tcp_T_camera[:3, :3] = np.asarray(
+        [
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    tcp_T_camera[:3, 3] = np.asarray([-0.08, 0.0, 0.03], dtype=np.float64)
+    return tcp_T_camera
+
+
+def _rgb_tuple(values: Sequence[int]) -> tuple[int, int, int]:
+    if len(values) != 3:
+        raise ValueError(f"background_rgb must have three channels, got {values}")
+    rgb = tuple(int(value) for value in values)
+    if any(value < 0 or value > 255 for value in rgb):
+        raise ValueError(f"background_rgb values must be in [0, 255], got {values}")
+    return rgb
 
 
 @contextmanager

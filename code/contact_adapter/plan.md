@@ -276,13 +276,14 @@ collection_id/
     episode.json
     arrays.npz
     preview.png
-    images/camera_rgb/frame_000000.png
+    images/top/frame_000000.png
+    images/wrist/frame_000000.png
 ```
 
 `episode.json` uses LeRobot-style keys such as `observation.state`, `action`,
-`next.success`, and `observation.images.camera`. Current collection stores only
-successful grasps; failed attempts should be put into a separate negative-data
-collection later if critic training requires them.
+`next.success`, `observation.images.camera`, and `observation.images`.
+Current collection stores only successful grasps; failed attempts should be put
+into a separate negative-data collection later if critic training requires them.
 
 ### Core Environment
 
@@ -526,6 +527,7 @@ LeRobot-style episode metadata fields in `episode_XXXXXX/episode.json`:
 - `episode_path`
 - `arrays_path`
 - `observation.images.camera`
+- `observation.images`
 - `preview_path`
 
 Per-episode arrays in `episode_XXXXXX/arrays.npz`:
@@ -545,9 +547,11 @@ Per-episode arrays in `episode_XXXXXX/arrays.npz`:
 
 Trajectory-level arrays:
 
-- `camera_rgb`: optional `(T, H, W, 3) uint8`, low-frame-rate camera view across
-  approach, close, lift, and settle.
-- `camera_depth_m`: optional `(T, H, W) float32`.
+- `camera_<camera_id>_rgb`: optional `(T, H, W, 3) uint8`, low-frame-rate
+  camera view across approach, close, lift, and settle.
+- `camera_<camera_id>_depth_m`: optional `(T, H, W) float32`.
+- `camera_<camera_id>_world_T_camera`: `(T, 4, 4) float32`, including dynamic
+  wrist-camera poses.
 - `camera_timestamp_s`: `(T,) float32`.
 - `robot_timestamp_s`: `(R,) float32`.
 - `robot_world_T_gripper`: `(R, 4, 4) float32`.
@@ -581,7 +585,8 @@ Required reproducibility metadata:
 - AnyGrasp code version, checkpoint, and config hash/path;
 - gripper asset id and frame convention;
 - object asset id, mesh path, scale, mass, and friction;
-- camera intrinsics/extrinsics;
+- camera intrinsics/extrinsics, including fixed top-camera pose and per-frame
+  wrist-camera pose;
 - random seed;
 - contact threshold/projection rule;
 - controller parameters for approach, close, and lift.
@@ -629,7 +634,9 @@ Phase 1: minimal simulator loop.
 - [x] Export one successful debug episode directory with camera trajectory,
   robot trajectory, contact events, candidates, point clouds, and rollout
   metrics.
-- [x] Add static camera preview frames for headless inspection.
+- [x] Add fixed top-camera preview frames for headless inspection.
+- [x] Add wrist-camera rollout frames and per-frame camera poses.
+- [x] Use gray rendered background/table color for white-object separation.
 - [ ] Add batch collection over VGN train/test object sets.
 
 Phase 2: AnyGrasp integration.

@@ -34,7 +34,7 @@ class DatasetExportConfig:
     episode_metadata_name: str = "episode.json"
     arrays_name: str = "arrays.npz"
     image_dir_name: str = "images"
-    camera_rgb_dir_name: str = "camera_rgb"
+    camera_rgb_dir_name: str = "top"
     preview_name: str = "preview.png"
     schema_version: str = SCHEMA_VERSION
     array_format: str = "npz"
@@ -75,10 +75,13 @@ class DatasetExportConfig:
         return self.episode_dir(episode_index) / self.arrays_name
 
     def camera_rgb_dir(self, episode_index: int) -> Path:
+        return self.camera_image_dir(episode_index, self.camera_rgb_dir_name)
+
+    def camera_image_dir(self, episode_index: int, camera_id: str) -> Path:
         return (
             self.episode_dir(episode_index)
             / self.image_dir_name
-            / self.camera_rgb_dir_name
+            / camera_id
         )
 
     def preview_path(self, episode_index: int) -> Path:
@@ -170,6 +173,7 @@ class EpisodeRow:
     episode_path: Path
     arrays_path: Path
     camera_rgb_path: Path | None = None
+    camera_rgb_paths: Mapping[str, Path] = field(default_factory=dict)
     preview_path: Path | None = None
     num_camera_frames: int = 0
     num_robot_states: int = 0
@@ -217,6 +221,10 @@ class EpisodeRow:
                 if self.camera_rgb_path is not None
                 else None
             ),
+            "observation.images": {
+                camera_id: path.as_posix()
+                for camera_id, path in self.camera_rgb_paths.items()
+            },
             "preview_path": (
                 self.preview_path.as_posix() if self.preview_path is not None else None
             ),
@@ -260,13 +268,12 @@ def build_episode_export(
     selected = result.selected_candidate
     episode_dir = Path(config.episode_dir_name(episode_index))
     arrays_path = episode_dir / config.arrays_name
-    camera_rgb_path = (
-        episode_dir / config.image_dir_name / config.camera_rgb_dir_name
-        if "camera_rgb" in arrays.arrays
-        else None
-    )
+    camera_rgb_paths = _camera_rgb_paths(config, episode_dir, arrays.arrays)
+    camera_rgb_path = camera_rgb_paths.get(config.camera_rgb_dir_name)
+    if camera_rgb_path is None and camera_rgb_paths:
+        camera_rgb_path = next(iter(camera_rgb_paths.values()))
     preview_path = (
-        episode_dir / config.preview_name if "camera_rgb" in arrays.arrays else None
+        episode_dir / config.preview_name if camera_rgb_paths else None
     )
     row = EpisodeRow(
         collection_id=config.collection_id,
@@ -287,8 +294,9 @@ def build_episode_export(
         episode_path=episode_dir,
         arrays_path=arrays_path,
         camera_rgb_path=camera_rgb_path,
+        camera_rgb_paths=camera_rgb_paths,
         preview_path=preview_path,
-        num_camera_frames=_array_length(arrays.arrays, "camera_rgb"),
+        num_camera_frames=_first_camera_frame_count(arrays.arrays),
         num_robot_states=_array_length(arrays.arrays, "robot_world_T_gripper"),
         num_contacts=_array_length(arrays.arrays, "contact_object_points_world"),
         metadata={
@@ -493,7 +501,7 @@ def _write_collection_metadata(config: DatasetExportConfig) -> None:
                 "observation.images.camera": {
                     "dtype": "uint8",
                     "shape": ["T", "H", "W", "C"],
-                    "storage": f"{config.image_dir_name}/{config.camera_rgb_dir_name}/frame_*.png",
+                    "storage": f"{config.image_dir_name}/<camera_id>/frame_*.png",
                 },
             },
             "arrays": {
@@ -509,20 +517,60 @@ def _write_camera_rgb_images(
     episode_index: int,
     arrays: Mapping[str, np.ndarray],
 ) -> None:
-    if "camera_rgb" not in arrays:
+    camera_arrays = _camera_rgb_arrays(arrays)
+    if not camera_arrays:
         return
-    rgb = np.asarray(arrays["camera_rgb"])
-    if rgb.ndim != 4 or rgb.shape[-1] not in (3, 4):
-        raise ValueError(f"camera_rgb must have shape (T, H, W, 3/4), got {rgb.shape}")
+    preview_rgb: np.ndarray | None = None
+    for camera_id, rgb in camera_arrays.items():
+        if rgb.ndim != 4 or rgb.shape[-1] not in (3, 4):
+            raise ValueError(
+                f"camera {camera_id} rgb must have shape (T, H, W, 3/4), got {rgb.shape}"
+            )
+        image_dir = config.camera_image_dir(episode_index, camera_id)
+        image_dir.mkdir(parents=True, exist_ok=True)
+        for frame_index, frame in enumerate(rgb):
+            frame_rgb = np.asarray(frame[..., :3], dtype=np.uint8)
+            Image.fromarray(frame_rgb).save(image_dir / f"frame_{frame_index:06d}.png")
+        if camera_id == config.camera_rgb_dir_name or preview_rgb is None:
+            preview_rgb = np.asarray(rgb[-1, ..., :3], dtype=np.uint8)
 
-    image_dir = config.camera_rgb_dir(episode_index)
-    image_dir.mkdir(parents=True, exist_ok=True)
-    for frame_index, frame in enumerate(rgb):
-        frame_rgb = np.asarray(frame[..., :3], dtype=np.uint8)
-        Image.fromarray(frame_rgb).save(image_dir / f"frame_{frame_index:06d}.png")
-
-    preview = np.asarray(rgb[-1, ..., :3], dtype=np.uint8)
+    if preview_rgb is None:
+        return
+    preview = np.asarray(preview_rgb, dtype=np.uint8)
     Image.fromarray(preview).save(config.preview_path(episode_index))
+
+
+def _camera_rgb_paths(
+    config: DatasetExportConfig,
+    episode_dir: Path,
+    arrays: Mapping[str, np.ndarray],
+) -> dict[str, Path]:
+    paths: dict[str, Path] = {}
+    for camera_id in _camera_rgb_arrays(arrays):
+        paths[camera_id] = episode_dir / config.image_dir_name / camera_id
+    return paths
+
+
+def _camera_rgb_arrays(arrays: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+    camera_arrays: dict[str, np.ndarray] = {}
+    if "camera_rgb" in arrays:
+        camera_arrays["camera"] = np.asarray(arrays["camera_rgb"])
+    prefix = "camera_"
+    suffix = "_rgb"
+    for name, value in arrays.items():
+        if name.startswith(prefix) and name.endswith(suffix):
+            camera_id = name[len(prefix) : -len(suffix)]
+            if camera_id:
+                camera_arrays[camera_id] = np.asarray(value)
+    return camera_arrays
+
+
+def _first_camera_frame_count(arrays: Mapping[str, np.ndarray]) -> int:
+    camera_arrays = _camera_rgb_arrays(arrays)
+    if not camera_arrays:
+        return 0
+    first = next(iter(camera_arrays.values()))
+    return int(np.asarray(first).shape[0])
 
 
 def _array_length(arrays: Mapping[str, np.ndarray], name: str) -> int:

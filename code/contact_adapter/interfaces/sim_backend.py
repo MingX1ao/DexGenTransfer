@@ -285,6 +285,11 @@ class CameraTrajectory:
     depth_m: FloatArray | None = None
     segmentation: np.ndarray | None = None
     camera: CameraModel | None = None
+    rgb_by_camera: Mapping[str, np.ndarray] = field(default_factory=dict)
+    depth_m_by_camera: Mapping[str, FloatArray] = field(default_factory=dict)
+    segmentation_by_camera: Mapping[str, np.ndarray] = field(default_factory=dict)
+    world_T_camera_by_camera: Mapping[str, FloatArray] = field(default_factory=dict)
+    camera_models: Mapping[str, CameraModel] = field(default_factory=dict)
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -312,6 +317,46 @@ class CameraTrajectory:
                     "segmentation must have shape (T, H, W), "
                     f"got {segmentation.shape}"
                 )
+        for camera_id, rgb in self.rgb_by_camera.items():
+            _validate_camera_id(camera_id)
+            rgb_array = np.asarray(rgb)
+            if (
+                rgb_array.ndim != 4
+                or rgb_array.shape[0] != num_frames
+                or rgb_array.shape[-1] not in (3, 4)
+            ):
+                raise ValueError(
+                    f"rgb_by_camera[{camera_id}] must have shape (T, H, W, 3/4), "
+                    f"got {rgb_array.shape} for T={num_frames}"
+                )
+        for camera_id, depth in self.depth_m_by_camera.items():
+            _validate_camera_id(camera_id)
+            depth_array = np.asarray(depth)
+            if depth_array.ndim != 3 or depth_array.shape[0] != num_frames:
+                raise ValueError(
+                    f"depth_m_by_camera[{camera_id}] must have shape (T, H, W), "
+                    f"got {depth_array.shape}"
+                )
+            if not np.all(np.isfinite(depth_array)):
+                raise ValueError(f"depth_m_by_camera[{camera_id}] contains non-finite values")
+        for camera_id, segmentation in self.segmentation_by_camera.items():
+            _validate_camera_id(camera_id)
+            segmentation_array = np.asarray(segmentation)
+            if segmentation_array.ndim != 3 or segmentation_array.shape[0] != num_frames:
+                raise ValueError(
+                    f"segmentation_by_camera[{camera_id}] must have shape (T, H, W), "
+                    f"got {segmentation_array.shape}"
+                )
+        for camera_id, poses in self.world_T_camera_by_camera.items():
+            _validate_camera_id(camera_id)
+            pose_array = np.asarray(poses)
+            if pose_array.shape != (num_frames, 4, 4):
+                raise ValueError(
+                    f"world_T_camera_by_camera[{camera_id}] must have shape (T, 4, 4), "
+                    f"got {pose_array.shape} for T={num_frames}"
+                )
+            for index, pose in enumerate(pose_array):
+                _validate_transform(pose, f"world_T_camera_by_camera[{camera_id}][{index}]")
 
     def to_array_payload(self) -> dict[str, np.ndarray]:
         arrays: dict[str, np.ndarray] = {
@@ -323,16 +368,39 @@ class CameraTrajectory:
             arrays["camera_depth_m"] = np.asarray(self.depth_m, dtype=np.float32)
         if self.segmentation is not None:
             arrays["camera_segmentation"] = np.asarray(self.segmentation)
+        for camera_id, rgb in self.rgb_by_camera.items():
+            safe_id = _validate_camera_id(camera_id)
+            arrays[f"camera_{safe_id}_rgb"] = np.asarray(rgb, dtype=np.uint8)
+        for camera_id, depth in self.depth_m_by_camera.items():
+            safe_id = _validate_camera_id(camera_id)
+            arrays[f"camera_{safe_id}_depth_m"] = np.asarray(depth, dtype=np.float32)
+        for camera_id, segmentation in self.segmentation_by_camera.items():
+            safe_id = _validate_camera_id(camera_id)
+            arrays[f"camera_{safe_id}_segmentation"] = np.asarray(segmentation)
+        for camera_id, poses in self.world_T_camera_by_camera.items():
+            safe_id = _validate_camera_id(camera_id)
+            arrays[f"camera_{safe_id}_world_T_camera"] = np.asarray(poses, dtype=np.float32)
         return arrays
 
     def to_metadata(self) -> dict[str, Any]:
         timestamps = np.asarray(self.timestamps_s)
+        camera_models = {
+            camera_id: camera.to_metadata()
+            for camera_id, camera in self.camera_models.items()
+        }
         return {
             "num_frames": int(timestamps.shape[0]),
             "has_rgb": self.rgb is not None,
             "has_depth_m": self.depth_m is not None,
             "has_segmentation": self.segmentation is not None,
             "camera": self.camera.to_metadata() if self.camera is not None else None,
+            "camera_ids": sorted(
+                set(self.rgb_by_camera)
+                | set(self.depth_m_by_camera)
+                | set(self.segmentation_by_camera)
+                | set(self.world_T_camera_by_camera)
+            ),
+            "cameras": camera_models,
             "metadata": dict(self.metadata),
         }
 
@@ -783,6 +851,16 @@ def _validate_timestamps(timestamps: FloatArray, name: str) -> np.ndarray:
     if array.shape[0] > 1 and np.any(np.diff(array) < 0.0):
         raise ValueError(f"{name} must be non-decreasing")
     return array
+
+
+def _validate_camera_id(camera_id: str) -> str:
+    if not camera_id:
+        raise ValueError("camera_id cannot be empty")
+    if not camera_id.replace("_", "").isalnum():
+        raise ValueError(
+            f"camera_id must contain only letters, numbers, or underscores, got {camera_id}"
+        )
+    return camera_id
 
 
 def _validate_state_matrix(array: FloatArray, name: str, num_states: int) -> None:

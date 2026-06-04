@@ -18,13 +18,15 @@ gripper-conditioned hand-adapter data.
 - `env/`: environment setup notes and dependency files, including AnyGrasp and
   VGN setup.
 
-Run package imports from the repository root with:
+## Usage Examples
+
+Run package imports from the repository root:
 
 ```bash
 PYTHONPATH=code python -c "from contact_adapter.interfaces.policy import PolicyInterface"
 ```
 
-Run a minimal VGN baseline smoke test with:
+Run a minimal VGN baseline smoke test:
 
 ```bash
 PYTHONPATH=code MPLCONFIGDIR=/tmp/mplconfig-vgn \
@@ -40,12 +42,9 @@ PYTHONPATH=code MPLCONFIGDIR=/tmp/mplconfig-vgn \
   --seed 7
 ```
 
-Collect one successful VGN/PyBullet rollout episode with camera, robot, and
-contact trajectories. Failed grasps are skipped and do not create an episode
-directory.
+Collect one successful VGN/PyBullet rollout episode:
 
 ```bash
-PYTHONPATH=code MPLCONFIGDIR=/tmp/mplconfig-vgn \
 /data/home/wjh/miniforge3/envs/vgn/bin/python \
   code/contact_adapter/scripts/data_collection/collect_vgn_pybullet_rollout.py \
   --vgn-repo data/githubRepo/vgn \
@@ -55,8 +54,15 @@ PYTHONPATH=code MPLCONFIGDIR=/tmp/mplconfig-vgn \
   --scene pile \
   --object-set blocks \
   --object-count 1 \
-  --seed 17
+  --seed 17 \
+  --camera-ids top,wrist \
+  --background-rgb 160,160,160
 ```
+
+This command writes a new `episode_XXXXXX/` only if the grasp succeeds. Failed
+grasps are skipped and do not append `episodes.jsonl`. By default the rollout
+records a fixed top camera and a wrist camera that follows the gripper TCP. The
+background color is gray so white objects remain visible in headless exports.
 
 The resulting layout is:
 
@@ -68,5 +74,10 @@ outputs/contact_adapter/vgn_pybullet_smoke/
     episode.json
     arrays.npz
     preview.png
-    images/camera_rgb/frame_000000.png
+    images/top/frame_000000.png
+    images/wrist/frame_000000.png
 ```
+
+Useful `arrays.npz` keys include `camera_top_rgb`, `camera_wrist_rgb`,
+`camera_top_depth_m`, `camera_wrist_depth_m`, `camera_top_world_T_camera`, and
+`camera_wrist_world_T_camera`.

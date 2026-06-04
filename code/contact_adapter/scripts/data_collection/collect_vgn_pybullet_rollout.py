@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
+
+_CODE_ROOT = Path(__file__).resolve().parents[3]
+if str(_CODE_ROOT) not in sys.path:
+    sys.path.insert(0, str(_CODE_ROOT))
 
 import numpy as np
 
@@ -47,6 +52,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--tsdf-view-count", type=int, default=6)
     parser.add_argument("--num-candidates", type=int, default=3)
+    parser.add_argument(
+        "--camera-ids",
+        type=str,
+        default="top,wrist",
+        help="Comma-separated cameras to record. Supported: top,wrist.",
+    )
+    parser.add_argument(
+        "--background-rgb",
+        type=str,
+        default="160,160,160",
+        help="RGB background color for rendered images.",
+    )
     parser.add_argument("--camera-fps-hz", type=float, default=15)
     parser.add_argument("--robot-state-hz", type=float, default=60)
     parser.add_argument("--sim-gui", action="store_true")
@@ -72,6 +89,8 @@ def collect_one_rollout(args: argparse.Namespace) -> Path | None:
         object_set=args.object_set,
         object_count=args.object_count,
         tsdf_view_count=args.tsdf_view_count,
+        camera_ids=_parse_camera_ids(args.camera_ids),
+        background_rgb=_parse_rgb(args.background_rgb),
         sim_gui=args.sim_gui,
     )
     config = _reset_config(args, repo_root=repo_root, vgn_repo=vgn_repo)
@@ -153,6 +172,27 @@ def _reset_config(
         ),
         metadata={"repo_root": repo_root.as_posix()},
     )
+
+
+def _parse_camera_ids(value: str) -> tuple[str, ...]:
+    camera_ids = tuple(item.strip() for item in value.split(",") if item.strip())
+    if not camera_ids:
+        raise ValueError("--camera-ids must contain at least one camera id")
+    supported = {"top", "wrist"}
+    unknown = sorted(set(camera_ids) - supported)
+    if unknown:
+        raise ValueError(f"unsupported camera ids: {unknown}; supported: {sorted(supported)}")
+    return camera_ids
+
+
+def _parse_rgb(value: str) -> tuple[int, int, int]:
+    parts = [part.strip() for part in value.split(",")]
+    if len(parts) != 3:
+        raise ValueError("--background-rgb must be formatted as R,G,B")
+    rgb = tuple(int(part) for part in parts)
+    if any(channel < 0 or channel > 255 for channel in rgb):
+        raise ValueError(f"--background-rgb channels must be in [0,255], got {rgb}")
+    return rgb
 
 
 if __name__ == "__main__":
