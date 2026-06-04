@@ -7,7 +7,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 
-FloatArray = NDArray[np.floating[Any]]
+FloatArray = NDArray[Any]
 
 
 @dataclass(frozen=True)
@@ -57,7 +57,7 @@ class PointCloudObservation:
     world_T_frame: FloatArray
     colors: FloatArray | None = None
     normals: FloatArray | None = None
-    segmentation: NDArray[np.integer[Any]] | None = None
+    segmentation: NDArray[Any] | None = None
     camera: CameraModel | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
 

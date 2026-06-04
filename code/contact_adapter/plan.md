@@ -568,14 +568,24 @@ Phase 0: interface and assets.
 
 Phase 1a: VGN baseline reproduction and bridge.
 
-- [ ] Add `policies/vgn_policy.py` implementing `PolicyInterface` for VGN.
-- [ ] Normalize VGN grasp pose, width, score, and rank into `GraspCandidate`.
-- [ ] Add a small VGN baseline runner under `scripts/data_collection/`.
-- [ ] Export VGN rollout summaries into the contact-adapter dataset schema.
-- [ ] Save enough metadata to reproduce the VGN command, checkpoint, object set,
+- [x] Add `policies/vgn_policy.py` implementing `PolicyInterface` for VGN.
+- [x] Normalize VGN grasp pose, width, score, and rank into `GraspCandidate`.
+- [x] Add a small VGN baseline runner under `scripts/data_collection/`.
+- [x] Export VGN rollout summaries into a contact-adapter JSONL manifest.
+- [x] Save enough metadata to reproduce the VGN command, checkpoint, object set,
   seed, scene type, and selected candidate.
-- [ ] Decide which VGN signals can be exported immediately and which require a
+- [x] Decide which VGN signals can be exported immediately and which require a
   simulator bridge for contact-sidecars.
+
+Current VGN export boundary:
+
+- Available now from VGN native logs: TSDF grid, high-resolution scene point
+  cloud, selected grasp pose, width, score, success/failure label, integration
+  time, planning time, round id, scene id, scene type, object set, and seed.
+- Not available cleanly from VGN native logs: object-side contact points,
+  per-contact force, contact duration, and contact projection onto visible local
+  partial points. These should be collected by the upcoming
+  `SimBackendInterface` bridge rather than guessed from VGN CSVs.
 
 Phase 1: minimal simulator loop.
 
@@ -798,26 +808,19 @@ Success criterion:
 
 ## Immediate Next Steps
 
-The immediate next step is to bridge VGN into the contact-adapter codebase while
-AnyGrasp licensing is pending.
+The immediate next implementation step is the minimal simulator bridge behind
+`SimBackendInterface`.
 
-1. Create `code/contact_adapter/policies/vgn_policy.py`.
-   - It should implement `PolicyInterface`.
-   - It should use the VGN checkpoint at
-     `data/githubRepo/vgn/data/models/vgn_conv.pth`.
-   - It should map VGN `Grasp.pose`, `Grasp.width`, and grasp score into
-     `GraspCandidate.world_T_gripper`, `width_m`, `score`, and `rank`.
-2. Add a minimal `scripts/data_collection/run_vgn_baseline.py`.
-   - First target: run VGN's own simulated clutter-removal loop and record
-     reproducibility metadata.
-   - Export only fields that are reliably available from VGN now.
-   - Leave full gripper-object contact sidecars for the simulator-backend
-     bridge if VGN's native logs do not expose them cleanly.
-3. Add a tiny verification command for the VGN bridge using:
+1. Add a compact VGN/PyBullet backend wrapper that can load one VGN clutter
+   scene, expose the pre-contact point cloud as `RenderedObservation`, execute a
+   selected `GraspCandidate`, and return `RolloutMetrics`.
+2. Capture object-side contacts from PyBullet during execution and convert them
+   into `ContactRecord`.
+3. Build one debug `RolloutResult` and export it with `DatasetExportConfig`,
+   so the sidecar contains partial points, selected gripper-frame points,
+   candidate arrays, success label, and contact arrays when available.
+4. Verify the loop on one object/seed with
    `/data/home/wjh/miniforge3/envs/vgn/bin/python`.
-4. After the VGN bridge works, implement the minimal simulator loop behind
-   `SimBackendInterface`: load one object, render one partial cloud, execute one
-   selected candidate, compute success, and export one debug episode.
 5. When the AnyGrasp license arrives, implement `AnyGraspPolicy` against the
    same `PolicyInterface` and compare AnyGrasp vs VGN on the same simulator
    loop.

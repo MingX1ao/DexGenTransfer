@@ -8,3 +8,9 @@ Planned commands:
 - collect Policy_A gripper rollouts;
 - export LeRobot-compatible rows and sidecars;
 - validate collected shards and aggregate per-object metrics.
+
+Implemented commands:
+
+- `run_vgn_baseline.py`: runs VGN's native clutter-removal simulator and writes
+  a contact-adapter JSONL manifest beside VGN's own `rounds.csv`, `grasps.csv`,
+  and `scenes/*.npz` logs.
