@@ -171,6 +171,12 @@ def candidate_from_vgn_pose(
     )
 
 
+def contact_adapter_pose_to_vgn_matrix(world_T_gripper: FloatArray) -> np.ndarray:
+    return np.asarray(world_T_gripper, dtype=np.float64) @ np.linalg.inv(
+        _VGN_TCP_T_CONTACT_ADAPTER
+    )
+
+
 def vgn_transform_to_matrix(transform: Any) -> np.ndarray:
     return np.asarray(transform.as_matrix(), dtype=np.float64)
 

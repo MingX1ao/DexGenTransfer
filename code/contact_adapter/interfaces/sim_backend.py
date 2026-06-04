@@ -608,7 +608,7 @@ class RolloutResult:
             "command_waypoints": [
                 waypoint.to_dict() for waypoint in self.command_waypoints
             ],
-            "contacts": [contact.to_dict() for contact in self.contacts],
+            "contacts": _contact_summary(self.contacts),
             "metrics": self.metrics.to_dict(),
             "camera_trajectory": (
                 self.camera_trajectory.to_metadata()
@@ -795,3 +795,18 @@ def _validate_state_matrix(array: FloatArray, name: str, num_states: int) -> Non
         )
     if not np.all(np.isfinite(value)):
         raise ValueError(f"{name} contains non-finite values")
+
+
+def _contact_summary(contacts: Sequence[ContactRecord]) -> dict[str, Any]:
+    phases = sorted({contact.phase for contact in contacts if contact.phase})
+    forces = [float(contact.force_n) for contact in contacts if contact.force_n is not None]
+    timestamps = [float(contact.time_s) for contact in contacts]
+    return {
+        "num_contacts": len(contacts),
+        "phases": phases,
+        "has_force": bool(forces),
+        "max_force_n": max(forces) if forces else None,
+        "first_timestamp_s": min(timestamps) if timestamps else None,
+        "last_timestamp_s": max(timestamps) if timestamps else None,
+        "storage": "sidecar",
+    }

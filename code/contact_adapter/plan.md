@@ -621,11 +621,14 @@ Current VGN export boundary:
 
 Phase 1: minimal simulator loop.
 
-- [ ] Load one object asset and one parallel-jaw gripper.
-- [ ] Render a partial point cloud with camera metadata.
-- [ ] Execute a scripted grasp candidate.
-- [ ] Extract gripper-object contacts and success/failure.
-- [ ] Export one debug episode and visualization.
+- [x] Load one VGN object scene and one Panda parallel-jaw gripper.
+- [x] Render a pre-contact partial point cloud with camera metadata.
+- [x] Execute a selected VGN grasp candidate through the backend.
+- [x] Extract gripper-object contacts and success/failure.
+- [x] Export one debug episode sidecar with camera trajectory, robot
+  trajectory, contact events, candidates, point clouds, and rollout metrics.
+- [ ] Add static debug visualization images and optional low-frame-rate video.
+- [ ] Add batch collection over VGN train/test object sets.
 
 Phase 2: AnyGrasp integration.
 

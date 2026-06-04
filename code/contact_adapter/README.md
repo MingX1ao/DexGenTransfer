@@ -9,6 +9,8 @@ gripper-conditioned hand-adapter data.
 - `interfaces/policy.py`: normalized gripper Policy_A input/output contract.
 - `interfaces/sim_backend.py`: simulator backend contract and contact
   projection utilities.
+- `backends/vgn_pybullet_backend.py`: VGN/PyBullet simulator backend for the
+  first rollout collection loop.
 - `policies/vgn_policy.py`: VGN-to-`PolicyInterface` adapter.
 - `dataset/dataset_schema.py`: LeRobot-compatible row plus sidecar export
   schema.
@@ -37,4 +39,20 @@ PYTHONPATH=code MPLCONFIGDIR=/tmp/mplconfig-vgn \
   --num-objects 1 \
   --num-rounds 1 \
   --seed 7
+```
+
+Collect one VGN/PyBullet rollout sidecar with camera, robot, and contact
+trajectories:
+
+```bash
+PYTHONPATH=code MPLCONFIGDIR=/tmp/mplconfig-vgn \
+/data/home/wjh/miniforge3/envs/vgn/bin/python \
+  code/contact_adapter/scripts/data_collection/collect_vgn_pybullet_rollout.py \
+  --vgn-repo data/githubRepo/vgn \
+  --output-root outputs/contact_adapter/vgn_pybullet_rollout_smoke \
+  --sample-id cli_smoke_000 \
+  --scene pile \
+  --object-set blocks \
+  --object-count 1 \
+  --seed 17
 ```

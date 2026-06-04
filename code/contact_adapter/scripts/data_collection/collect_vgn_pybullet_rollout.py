@@ -1,0 +1,129 @@
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+
+from contact_adapter.backends.vgn_pybullet_backend import VGNPyBulletBackend
+from contact_adapter.dataset.dataset_schema import DatasetExportConfig, write_episode_export
+from contact_adapter.interfaces.sim_backend import (
+    BackendResetConfig,
+    CameraConfig,
+    GripperAsset,
+    ObjectAsset,
+    RolloutRecordingConfig,
+)
+from contact_adapter.policies.vgn_policy import VGNPolicy
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Collect one VGN/PyBullet rollout into the contact-adapter schema."
+    )
+    parser.add_argument("--vgn-repo", type=Path, default=Path("data/githubRepo/vgn"))
+    parser.add_argument("--model", type=Path, default=Path("data/models/vgn_conv.pth"))
+    parser.add_argument(
+        "--output-root",
+        type=Path,
+        default=Path("outputs/contact_adapter/vgn_pybullet_rollouts"),
+    )
+    parser.add_argument("--sample-id", type=str, default="vgn_pybullet_000000")
+    parser.add_argument("--scene", choices=("pile", "packed"), default="pile")
+    parser.add_argument("--object-set", type=str, default="blocks")
+    parser.add_argument("--object-count", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--tsdf-view-count", type=int, default=6)
+    parser.add_argument("--num-candidates", type=int, default=3)
+    parser.add_argument("--camera-fps-hz", type=float, default=3.0)
+    parser.add_argument("--robot-state-hz", type=float, default=15.0)
+    parser.add_argument("--sim-gui", action="store_true")
+    return parser
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
+    export_path = collect_one_rollout(args)
+    print(f"Wrote rollout sidecar: {export_path}")
+
+
+def collect_one_rollout(args: argparse.Namespace) -> Path:
+    repo_root = Path.cwd()
+    vgn_repo = args.vgn_repo.resolve()
+    model_path = args.model if args.model.is_absolute() else vgn_repo / args.model
+    backend = VGNPyBulletBackend(
+        vgn_repo=vgn_repo,
+        scene=args.scene,
+        object_set=args.object_set,
+        object_count=args.object_count,
+        tsdf_view_count=args.tsdf_view_count,
+        sim_gui=args.sim_gui,
+    )
+    config = _reset_config(args, repo_root=repo_root, vgn_repo=vgn_repo)
+    backend.reset(config)
+    try:
+        backend.render_observation(sample_id=args.sample_id)
+        policy = VGNPolicy(model_path)
+        prediction = policy.predict(
+            backend.build_policy_observation(),
+            num_candidates=args.num_candidates,
+        )
+        selected = prediction.selected_candidate
+        if selected is None:
+            raise RuntimeError("VGN produced no grasp candidates")
+        metrics = backend.execute_gripper_candidate(selected)
+        result = backend.build_rollout_result(
+            policy_prediction=prediction,
+            selected_candidate=selected,
+            command_waypoints=(),
+            metrics=metrics,
+        )
+        dataset_config = DatasetExportConfig(args.output_root.resolve())
+        export = write_episode_export(result, config=dataset_config, episode_index=0)
+        return dataset_config.dataset_root / export.row.sidecar_path
+    finally:
+        backend.close()
+
+
+def _reset_config(
+    args: argparse.Namespace,
+    *,
+    repo_root: Path,
+    vgn_repo: Path,
+) -> BackendResetConfig:
+    identity = np.eye(4, dtype=np.float32)
+    return BackendResetConfig(
+        object_asset=ObjectAsset(
+            object_id=f"vgn_{args.object_set}_{args.scene}",
+            asset_dir=vgn_repo / "data" / "urdfs" / args.object_set,
+            urdf_path=vgn_repo / "data" / "urdfs" / args.object_set,
+            split="vgn_native",
+            metadata={
+                "scene": args.scene,
+                "object_set": args.object_set,
+                "object_count": int(args.object_count),
+            },
+        ),
+        gripper_asset=GripperAsset(
+            gripper_id="vgn_panda_hand",
+            urdf_path=vgn_repo / "data" / "urdfs" / "panda" / "hand.urdf",
+            wrist_link_name="tcp",
+            max_width_m=0.08,
+        ),
+        camera=CameraConfig(
+            camera_id="vgn_fixed_debug_camera",
+            world_T_camera=identity,
+            intrinsics=np.eye(3, dtype=np.float32),
+            image_size=(480, 640),
+        ),
+        seed=int(args.seed),
+        recording=RolloutRecordingConfig(
+            camera_fps_hz=float(args.camera_fps_hz),
+            robot_state_hz=float(args.robot_state_hz),
+        ),
+        metadata={"repo_root": repo_root.as_posix()},
+    )
+
+
+if __name__ == "__main__":
+    main()
