@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+from PIL import Image
 
 from contact_adapter.interfaces.policy import (
     FloatArray,
@@ -18,52 +19,118 @@ from contact_adapter.interfaces.policy import (
 from contact_adapter.interfaces.sim_backend import ContactRecord, RolloutResult
 
 
-SCHEMA_VERSION = "contact_adapter_rollout_v0"
+SCHEMA_VERSION = "contact_adapter_rollout_v1"
 
 
 @dataclass(frozen=True)
 class DatasetExportConfig:
-    """Filesystem layout and defaults for rollout dataset export."""
+    """Filesystem layout for episode-directory rollout collections."""
 
-    dataset_root: Path
-    dataset_id: str = "contact_adapter_policy_a_rollouts"
-    sidecar_dir_name: str = "sidecars"
+    output_root: Path
+    collection_id: str = "contact_adapter_policy_a_rollouts"
+    episode_dir_format: str = "episode_{episode_index:06d}"
     manifest_name: str = "episodes.jsonl"
+    collection_metadata_name: str = "collection.json"
+    episode_metadata_name: str = "episode.json"
+    arrays_name: str = "arrays.npz"
+    image_dir_name: str = "images"
+    camera_rgb_dir_name: str = "camera_rgb"
+    preview_name: str = "preview.png"
     schema_version: str = SCHEMA_VERSION
-    sidecar_format: str = "npz"
+    array_format: str = "npz"
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.sidecar_format != "npz":
-            raise ValueError(f"only npz sidecars are supported, got {self.sidecar_format}")
+        if self.array_format != "npz":
+            raise ValueError(f"only npz arrays are supported, got {self.array_format}")
+        if not self.collection_id:
+            raise ValueError("collection_id cannot be empty")
+        if "/" in self.collection_id or "\\" in self.collection_id:
+            raise ValueError(f"collection_id cannot contain path separators: {self.collection_id}")
 
     @property
-    def sidecar_dir(self) -> Path:
-        return self.dataset_root / self.sidecar_dir_name
+    def collection_root(self) -> Path:
+        return self.output_root / self.collection_id
 
     @property
     def manifest_path(self) -> Path:
-        return self.dataset_root / self.manifest_name
+        return self.collection_root / self.manifest_name
 
-    def sidecar_path_for(self, sample_id: str) -> Path:
-        safe_sample_id = sample_id.replace("/", "_")
-        return self.sidecar_dir / f"{safe_sample_id}.npz"
+    @property
+    def collection_metadata_path(self) -> Path:
+        return self.collection_root / self.collection_metadata_name
+
+    def episode_dir_name(self, episode_index: int) -> str:
+        if episode_index < 0:
+            raise ValueError(f"episode_index must be non-negative, got {episode_index}")
+        return self.episode_dir_format.format(episode_index=episode_index)
+
+    def episode_dir(self, episode_index: int) -> Path:
+        return self.collection_root / self.episode_dir_name(episode_index)
+
+    def episode_metadata_path(self, episode_index: int) -> Path:
+        return self.episode_dir(episode_index) / self.episode_metadata_name
+
+    def arrays_path(self, episode_index: int) -> Path:
+        return self.episode_dir(episode_index) / self.arrays_name
+
+    def camera_rgb_dir(self, episode_index: int) -> Path:
+        return (
+            self.episode_dir(episode_index)
+            / self.image_dir_name
+            / self.camera_rgb_dir_name
+        )
+
+    def preview_path(self, episode_index: int) -> Path:
+        return self.episode_dir(episode_index) / self.preview_name
+
+    def next_episode_index(self) -> int:
+        if not self.collection_root.exists():
+            return 0
+        indices: list[int] = []
+        prefix, suffix = self._episode_format_parts()
+        for path in self.collection_root.iterdir():
+            if not path.is_dir():
+                continue
+            name = path.name
+            if not name.startswith(prefix) or not name.endswith(suffix):
+                continue
+            number = name[len(prefix) : len(name) - len(suffix) if suffix else None]
+            if number.isdigit():
+                indices.append(int(number))
+        return max(indices, default=-1) + 1
 
     def to_metadata(self) -> dict[str, Any]:
         return {
-            "dataset_id": self.dataset_id,
-            "dataset_root": self.dataset_root.as_posix(),
-            "sidecar_dir_name": self.sidecar_dir_name,
+            "collection_id": self.collection_id,
+            "output_root": self.output_root.as_posix(),
+            "collection_root": self.collection_root.as_posix(),
+            "episode_dir_format": self.episode_dir_format,
             "manifest_name": self.manifest_name,
+            "collection_metadata_name": self.collection_metadata_name,
+            "episode_metadata_name": self.episode_metadata_name,
+            "arrays_name": self.arrays_name,
+            "image_dir_name": self.image_dir_name,
+            "camera_rgb_dir_name": self.camera_rgb_dir_name,
+            "preview_name": self.preview_name,
             "schema_version": self.schema_version,
-            "sidecar_format": self.sidecar_format,
+            "array_format": self.array_format,
             "metadata": dict(self.metadata),
         }
 
+    def _episode_format_parts(self) -> tuple[str, str]:
+        marker = "{episode_index:06d}"
+        if marker not in self.episode_dir_format:
+            raise ValueError(
+                "episode_dir_format must contain the literal '{episode_index:06d}'"
+            )
+        prefix, suffix = self.episode_dir_format.split(marker, maxsplit=1)
+        return prefix, suffix
+
 
 @dataclass(frozen=True)
-class SidecarPayload:
-    """Heavy arrays saved outside the LeRobot-compatible row metadata."""
+class EpisodeArrayPayload:
+    """Heavy arrays saved inside one episode directory."""
 
     arrays: Mapping[str, np.ndarray]
     metadata: Mapping[str, Any] = field(default_factory=dict)
@@ -72,7 +139,7 @@ class SidecarPayload:
         for name, array in self.arrays.items():
             value = np.asarray(array)
             if value.dtype == object:
-                raise ValueError(f"sidecar array {name} cannot have object dtype")
+                raise ValueError(f"episode array {name} cannot have object dtype")
 
     def write_npz(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -83,8 +150,10 @@ class SidecarPayload:
 
 @dataclass(frozen=True)
 class EpisodeRow:
-    """LeRobot-compatible single-step rollout row plus references to sidecars."""
+    """Lightweight episode metadata with LeRobot-style observation/action keys."""
 
+    collection_id: str
+    episode_id: str
     episode_index: int
     frame_index: int
     timestamp: float
@@ -98,7 +167,13 @@ class EpisodeRow:
     selected_candidate_rank: int | None
     world_T_gripper: FloatArray | None
     gripper_width_m: float | None
-    sidecar_path: Path
+    episode_path: Path
+    arrays_path: Path
+    camera_rgb_path: Path | None = None
+    preview_path: Path | None = None
+    num_camera_frames: int = 0
+    num_robot_states: int = 0
+    num_contacts: int = 0
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -119,11 +194,14 @@ class EpisodeRow:
 
     def to_json_dict(self) -> dict[str, Any]:
         return {
+            "collection_id": self.collection_id,
+            "episode_id": self.episode_id,
             "episode_index": int(self.episode_index),
             "frame_index": int(self.frame_index),
             "timestamp": float(self.timestamp),
             "observation.state": _array_to_list(self.observation_state),
             "action": _array_to_list(self.action),
+            "next.success": bool(self.success),
             "success": bool(self.success),
             "sample_id": self.sample_id,
             "object_id": self.object_id,
@@ -132,21 +210,40 @@ class EpisodeRow:
             "selected_candidate_rank": self.selected_candidate_rank,
             "world_T_gripper": _array_to_list(self.world_T_gripper),
             "gripper_width_m": self.gripper_width_m,
-            "sidecar_path": self.sidecar_path.as_posix(),
+            "episode_path": self.episode_path.as_posix(),
+            "arrays_path": self.arrays_path.as_posix(),
+            "observation.images.camera": (
+                self.camera_rgb_path.as_posix()
+                if self.camera_rgb_path is not None
+                else None
+            ),
+            "preview_path": (
+                self.preview_path.as_posix() if self.preview_path is not None else None
+            ),
+            "num_camera_frames": int(self.num_camera_frames),
+            "num_robot_states": int(self.num_robot_states),
+            "num_contacts": int(self.num_contacts),
             "metadata": dict(self.metadata),
         }
 
 
 @dataclass(frozen=True)
 class EpisodeExport:
-    """Prepared row and sidecar payload for one rollout sample."""
+    """Prepared metadata row and array payload for one rollout episode."""
 
     row: EpisodeRow
-    sidecar: SidecarPayload
+    arrays: EpisodeArrayPayload
 
     def write(self, config: DatasetExportConfig, *, append_manifest: bool = True) -> None:
-        config.dataset_root.mkdir(parents=True, exist_ok=True)
-        self.sidecar.write_npz(config.dataset_root / self.row.sidecar_path)
+        config.collection_root.mkdir(parents=True, exist_ok=True)
+        _write_collection_metadata(config)
+        episode_dir = config.episode_dir(self.row.episode_index)
+        if episode_dir.exists():
+            raise FileExistsError(f"episode directory already exists: {episode_dir}")
+        episode_dir.mkdir(parents=True)
+        self.arrays.write_npz(episode_dir / config.arrays_name)
+        _write_camera_rgb_images(config, self.row.episode_index, self.arrays.arrays)
+        write_json(config.episode_metadata_path(self.row.episode_index), self.row.to_json_dict())
         if append_manifest:
             append_jsonl(config.manifest_path, self.row.to_json_dict())
 
@@ -159,12 +256,21 @@ def build_episode_export(
     frame_index: int = 0,
     timestamp: float | None = None,
 ) -> EpisodeExport:
-    sidecar_rel_path = Path(config.sidecar_dir_name) / config.sidecar_path_for(
-        result.sample_id
-    ).name
-    sidecar = build_sidecar_payload(result)
+    arrays = build_episode_array_payload(result)
     selected = result.selected_candidate
+    episode_dir = Path(config.episode_dir_name(episode_index))
+    arrays_path = episode_dir / config.arrays_name
+    camera_rgb_path = (
+        episode_dir / config.image_dir_name / config.camera_rgb_dir_name
+        if "camera_rgb" in arrays.arrays
+        else None
+    )
+    preview_path = (
+        episode_dir / config.preview_name if "camera_rgb" in arrays.arrays else None
+    )
     row = EpisodeRow(
+        collection_id=config.collection_id,
+        episode_id=config.episode_dir_name(episode_index),
         episode_index=episode_index,
         frame_index=frame_index,
         timestamp=_resolve_timestamp(result, timestamp),
@@ -178,16 +284,22 @@ def build_episode_export(
         selected_candidate_rank=selected.rank if selected is not None else None,
         world_T_gripper=selected.world_T_gripper if selected is not None else None,
         gripper_width_m=selected.width_m if selected is not None else None,
-        sidecar_path=sidecar_rel_path,
+        episode_path=episode_dir,
+        arrays_path=arrays_path,
+        camera_rgb_path=camera_rgb_path,
+        preview_path=preview_path,
+        num_camera_frames=_array_length(arrays.arrays, "camera_rgb"),
+        num_robot_states=_array_length(arrays.arrays, "robot_world_T_gripper"),
+        num_contacts=_array_length(arrays.arrays, "contact_object_points_world"),
         metadata={
             "schema_version": config.schema_version,
-            "dataset_id": config.dataset_id,
+            "collection_id": config.collection_id,
             "reset": result.reset_config.to_metadata(),
             "rollout": result.to_episode_metadata(),
             "export_config": config.to_metadata(),
         },
     )
-    return EpisodeExport(row=row, sidecar=sidecar)
+    return EpisodeExport(row=row, arrays=arrays)
 
 
 def write_episode_export(
@@ -210,7 +322,7 @@ def write_episode_export(
     return export
 
 
-def build_sidecar_payload(result: RolloutResult) -> SidecarPayload:
+def build_episode_array_payload(result: RolloutResult) -> EpisodeArrayPayload:
     observation = result.observation
     point_cloud = observation.point_cloud
     partial_points_world = point_cloud.points_world.astype(np.float32)
@@ -234,13 +346,13 @@ def build_sidecar_payload(result: RolloutResult) -> SidecarPayload:
         arrays["segmentation"] = np.asarray(observation.segmentation)
     arrays.update(_contact_event_arrays(result))
     if result.camera_trajectory is not None:
-        arrays.update(result.camera_trajectory.to_sidecar_arrays())
+        arrays.update(result.camera_trajectory.to_array_payload())
     if result.robot_trajectory is not None:
-        arrays.update(result.robot_trajectory.to_sidecar_arrays())
+        arrays.update(result.robot_trajectory.to_array_payload())
     if result.contact_projection is not None:
-        arrays.update(result.contact_projection.to_sidecar_arrays())
+        arrays.update(result.contact_projection.to_array_payload())
 
-    return SidecarPayload(
+    return EpisodeArrayPayload(
         arrays=arrays,
         metadata={
             "schema_version": SCHEMA_VERSION,
@@ -275,7 +387,7 @@ def build_sidecar_payload(result: RolloutResult) -> SidecarPayload:
 def build_observation_state(result: RolloutResult) -> FloatArray:
     """Compact state vector for the LeRobot row.
 
-    Heavy geometry remains in sidecars. The row state keeps scalar/context values
+    Heavy geometry remains in per-episode arrays. The row state keeps scalar/context values
     that are useful for filtering and lightweight readers.
     """
 
@@ -334,6 +446,13 @@ def append_jsonl(path: Path, row: Mapping[str, Any]) -> None:
         handle.write(json.dumps(row, sort_keys=True) + "\n")
 
 
+def write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+
+
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     with path.open("r", encoding="utf-8") as handle:
@@ -341,6 +460,75 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
             if line.strip():
                 rows.append(json.loads(line))
     return rows
+
+
+def _write_collection_metadata(config: DatasetExportConfig) -> None:
+    if config.collection_metadata_path.exists():
+        return
+    write_json(
+        config.collection_metadata_path,
+        {
+            "schema_version": config.schema_version,
+            "collection_id": config.collection_id,
+            "layout": "collection_episode_directories",
+            "sampling": {
+                "success_only": bool(config.metadata.get("success_only", False)),
+            },
+            "features": {
+                "observation.state": {
+                    "dtype": "float32",
+                    "shape": [18],
+                    "description": "pre-policy gripper pose flattened plus width and max_width",
+                },
+                "action": {
+                    "dtype": "float32",
+                    "shape": [20],
+                    "description": "selected grasp pose flattened plus width, score, rank, num_waypoints",
+                },
+                "next.success": {
+                    "dtype": "bool",
+                    "shape": [],
+                    "description": "whether the selected gripper grasp succeeded in simulation",
+                },
+                "observation.images.camera": {
+                    "dtype": "uint8",
+                    "shape": ["T", "H", "W", "C"],
+                    "storage": f"{config.image_dir_name}/{config.camera_rgb_dir_name}/frame_*.png",
+                },
+            },
+            "arrays": {
+                config.arrays_name: "npz file containing point clouds, candidates, trajectories, contacts, and metadata_json",
+            },
+            "config": config.to_metadata(),
+        },
+    )
+
+
+def _write_camera_rgb_images(
+    config: DatasetExportConfig,
+    episode_index: int,
+    arrays: Mapping[str, np.ndarray],
+) -> None:
+    if "camera_rgb" not in arrays:
+        return
+    rgb = np.asarray(arrays["camera_rgb"])
+    if rgb.ndim != 4 or rgb.shape[-1] not in (3, 4):
+        raise ValueError(f"camera_rgb must have shape (T, H, W, 3/4), got {rgb.shape}")
+
+    image_dir = config.camera_rgb_dir(episode_index)
+    image_dir.mkdir(parents=True, exist_ok=True)
+    for frame_index, frame in enumerate(rgb):
+        frame_rgb = np.asarray(frame[..., :3], dtype=np.uint8)
+        Image.fromarray(frame_rgb).save(image_dir / f"frame_{frame_index:06d}.png")
+
+    preview = np.asarray(rgb[-1, ..., :3], dtype=np.uint8)
+    Image.fromarray(preview).save(config.preview_path(episode_index))
+
+
+def _array_length(arrays: Mapping[str, np.ndarray], name: str) -> int:
+    if name not in arrays:
+        return 0
+    return int(np.asarray(arrays[name]).shape[0])
 
 
 def _points_in_selected_gripper_frame(result: RolloutResult) -> np.ndarray:

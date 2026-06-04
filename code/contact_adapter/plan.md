@@ -262,32 +262,27 @@ depend on Isaac Lab/Isaac Sim until the backend is chosen.
 
 ### Data Format
 
-Use a LeRobot-compatible episode format for actions, observations, metadata, and
-deployment-facing training. Heavy geometry/contact arrays can be stored as
-sidecars referenced by the episode metadata.
+Use a LeRobot-style episode-directory format for actions, observations,
+metadata, and deployment-facing training. Heavy geometry/contact arrays are
+stored as per-episode `.npz` payloads referenced by `episode.json`.
 
 Recommended structure:
 
 ```text
-episode metadata / LeRobot fields:
-  observation.state
-  action
-  success
-  object_id
-  policy_A_id
-  gripper pose/action fields
-  sidecar paths
-
-sidecar arrays:
-  partial_points_world
-  partial_points_gripper
-  gripper_contact_heatmap_partial
-  gripper_contact_force_partial
-  optional hand/contact labels
+collection_id/
+  collection.json
+  episodes.jsonl
+  episode_000000/
+    episode.json
+    arrays.npz
+    preview.png
+    images/camera_rgb/frame_000000.png
 ```
 
-This keeps the dataset compatible with robot-learning tooling while avoiding
-overloading tabular/video storage with large point-cloud arrays.
+`episode.json` uses LeRobot-style keys such as `observation.state`, `action`,
+`next.success`, and `observation.images.camera`. Current collection stores only
+successful grasps; failed attempts should be put into a separate negative-data
+collection later if critic training requires them.
 
 ### Core Environment
 
@@ -392,7 +387,8 @@ Current development focus:
 
 - Select a strong gripper policy baseline as `Policy_A`.
 - Build an automated simulation environment that rolls out `Policy_A`.
-- Export LeRobot-compatible episode data plus point-cloud/contact sidecars.
+- Export LeRobot-style episode directories plus point-cloud/contact array
+  payloads.
 - Use this dataset first for gripper-policy contact prediction, then for the
   downstream hand adapter.
 
@@ -483,7 +479,7 @@ The simulator-independent layer owns:
 - `PolicyObservation` and `PolicyPrediction` schemas;
 - gripper-frame point-cloud crop generation;
 - contact projection onto visible/local points;
-- LeRobot row metadata and sidecar paths;
+- LeRobot-style episode metadata and array payload paths;
 - train/val/test split bookkeeping;
 - reproducibility metadata.
 
@@ -501,33 +497,38 @@ Per rollout:
 7. Record actual gripper-object contacts during approach/close/lift.
 8. Project object-side contacts onto the saved partial/local point cloud.
 9. Compute success/failure and diagnostic metrics.
-10. Export a LeRobot-compatible episode row plus sidecar arrays.
+10. Export a LeRobot-style episode directory plus per-episode array payload only
+    if the rollout succeeds.
 
-For each object/seed, keep both:
-
-- successful grasps;
-- failures, no-contact attempts, unstable grasps, and filtered-out candidates
-  when useful for critic/contact-confidence training.
+For the current data-collection pass, keep only successful grasps. Failures,
+no-contact attempts, unstable grasps, and filtered-out candidates should be
+logged only for console diagnostics or placed into a separate negative-data
+collection later when critic/contact-confidence training needs them.
 
 ### Export Contract
 
-LeRobot-compatible episode fields:
+LeRobot-style episode metadata fields in `episode_XXXXXX/episode.json`:
 
 - `episode_index`
+- `episode_id`
+- `collection_id`
 - `frame_index` or single-step sample index
 - `timestamp`
 - `observation.state`
 - `action`
-- `success`
+- `next.success`
 - `object_id`
 - `object_asset`
 - `policy_A_id`
 - `selected_candidate_rank`
 - `world_T_gripper`
 - `gripper_width_m`
-- `sidecar_path`
+- `episode_path`
+- `arrays_path`
+- `observation.images.camera`
+- `preview_path`
 
-Sidecar arrays:
+Per-episode arrays in `episode_XXXXXX/arrays.npz`:
 
 - `partial_points_world`: `(N, 3) float32`
 - `partial_points_gripper`: `(N, 3) float32`
@@ -540,7 +541,7 @@ Sidecar arrays:
 - `candidate_world_T_gripper`: `(K, 4, 4) float32`
 - `candidate_width_m`: `(K,) float32`
 - `candidate_score`: `(K,) float32`
-- `rollout_metrics`: scalar metadata or JSON sidecar
+- `metadata_json`: scalar metadata, rollout metrics, and trajectory summaries
 
 Trajectory-level arrays:
 
@@ -594,7 +595,7 @@ Phase 0: interface and assets.
 - [x] Decide to use a separate `contact_adapter_sim` environment for AnyGrasp
   and simulator dependencies.
 - [x] Define simulator backend interface.
-- [x] Define dataset episode/sidecar schema in code.
+- [x] Define dataset episode-directory and array-payload schema in code.
 - [x] Verify the VGN environment, pretrained model, and local VGN data folder.
 - [x] Verify a headless VGN simulated grasp smoke test.
 
@@ -607,7 +608,7 @@ Phase 1a: VGN baseline reproduction and bridge.
 - [x] Save enough metadata to reproduce the VGN command, checkpoint, object set,
   seed, scene type, and selected candidate.
 - [x] Decide which VGN signals can be exported immediately and which require a
-  simulator bridge for contact-sidecars.
+  simulator bridge for contact arrays.
 
 Current VGN export boundary:
 
@@ -625,9 +626,10 @@ Phase 1: minimal simulator loop.
 - [x] Render a pre-contact partial point cloud with camera metadata.
 - [x] Execute a selected VGN grasp candidate through the backend.
 - [x] Extract gripper-object contacts and success/failure.
-- [x] Export one debug episode sidecar with camera trajectory, robot
-  trajectory, contact events, candidates, point clouds, and rollout metrics.
-- [ ] Add static debug visualization images and optional low-frame-rate video.
+- [x] Export one successful debug episode directory with camera trajectory,
+  robot trajectory, contact events, candidates, point clouds, and rollout
+  metrics.
+- [x] Add static camera preview frames for headless inspection.
 - [ ] Add batch collection over VGN train/test object sets.
 
 Phase 2: AnyGrasp integration.
@@ -644,8 +646,8 @@ Phase 2: AnyGrasp integration.
 Phase 3: dataset builder.
 
 - [ ] Batch over object split and random seeds.
-- [ ] Save LeRobot rows and `.npz` or `.zarr` sidecars.
-- [ ] Keep success, failure, and no-contact cases.
+- [x] Save LeRobot-style episode metadata and `.npz` array payloads.
+- [x] Keep only successful episodes in the main collection.
 - [ ] Build aggregate dataset summary and per-object statistics.
 - [ ] Add resume/retry behavior for long collection jobs.
 
@@ -854,7 +856,7 @@ The immediate next implementation step is the minimal simulator bridge behind
 3. Record low-frame-rate camera RGB/depth, robot state trajectory, and contact
    event trajectory for the whole approach-close-lift rollout.
 4. Build one debug `RolloutResult` and export it with `DatasetExportConfig`,
-   so the sidecar contains partial points, selected gripper-frame points,
+   so `arrays.npz` contains partial points, selected gripper-frame points,
    candidate arrays, success label, contact arrays, robot state arrays, and
    camera trajectory arrays when available.
 5. Verify the loop on one object/seed with

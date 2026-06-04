@@ -313,7 +313,7 @@ class CameraTrajectory:
                     f"got {segmentation.shape}"
                 )
 
-    def to_sidecar_arrays(self) -> dict[str, np.ndarray]:
+    def to_array_payload(self) -> dict[str, np.ndarray]:
         arrays: dict[str, np.ndarray] = {
             "camera_timestamp_s": np.asarray(self.timestamps_s, dtype=np.float32),
         }
@@ -383,7 +383,7 @@ class RobotStateTrajectory:
             if self.phase_names and np.any(phase_ids >= len(self.phase_names)):
                 raise ValueError("phase_ids refer to missing phase_names entries")
 
-    def to_sidecar_arrays(self) -> dict[str, np.ndarray]:
+    def to_array_payload(self) -> dict[str, np.ndarray]:
         arrays: dict[str, np.ndarray] = {
             "robot_timestamp_s": np.asarray(self.timestamps_s, dtype=np.float32),
             "robot_world_T_gripper": np.asarray(self.world_T_gripper, dtype=np.float32),
@@ -495,7 +495,7 @@ class ContactProjection:
                 f"got {self.projection_threshold_m}"
             )
 
-    def to_sidecar_arrays(self) -> dict[str, np.ndarray]:
+    def to_array_payload(self) -> dict[str, np.ndarray]:
         arrays: dict[str, np.ndarray] = {
             "gripper_contact_heatmap_partial": np.asarray(
                 self.contact_heatmap_partial, dtype=np.float32
@@ -578,7 +578,6 @@ class RolloutResult:
     camera_trajectory: CameraTrajectory | None = None
     robot_trajectory: RobotStateTrajectory | None = None
     contact_projection: ContactProjection | None = None
-    sidecar_path: Path | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -625,7 +624,6 @@ class RolloutResult:
                 if self.contact_projection is not None
                 else None
             ),
-            "sidecar_path": self.sidecar_path.as_posix() if self.sidecar_path else None,
             "metadata": dict(self.metadata),
         }
 
@@ -808,5 +806,5 @@ def _contact_summary(contacts: Sequence[ContactRecord]) -> dict[str, Any]:
         "max_force_n": max(forces) if forces else None,
         "first_timestamp_s": min(timestamps) if timestamps else None,
         "last_timestamp_s": max(timestamps) if timestamps else None,
-        "storage": "sidecar",
+        "storage": "arrays.npz",
     }

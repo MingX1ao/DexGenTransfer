@@ -6,7 +6,7 @@ This folder is reserved for rollout collection commands that connect a
 Planned commands:
 
 - collect Policy_A gripper rollouts;
-- export LeRobot-compatible rows and sidecars;
+- export LeRobot-style episode directories and array payloads;
 - validate collected shards and aggregate per-object metrics.
 
 Implemented commands:
@@ -14,6 +14,7 @@ Implemented commands:
 - `run_vgn_baseline.py`: runs VGN's native clutter-removal simulator and writes
   a contact-adapter JSONL manifest beside VGN's own `rounds.csv`, `grasps.csv`,
   and `scenes/*.npz` logs.
-- `collect_vgn_pybullet_rollout.py`: collects one VGN/PyBullet rollout with
-  camera trajectory, robot trajectory, contact events, and rollout sidecar
-  arrays.
+- `collect_vgn_pybullet_rollout.py`: collects one successful VGN/PyBullet
+  rollout into `collection_id/episode_XXXXXX/` with camera trajectory, robot
+  trajectory, contact events, PNG preview frames, and `arrays.npz`. Failed
+  grasps are skipped.

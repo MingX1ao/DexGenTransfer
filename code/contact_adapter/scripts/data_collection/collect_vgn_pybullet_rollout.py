@@ -28,6 +28,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("outputs/contact_adapter/vgn_pybullet_rollouts"),
     )
+    parser.add_argument(
+        "--collection-id",
+        type=str,
+        default="vgn_pybullet_rollouts",
+        help="Collection directory name under output-root.",
+    )
+    parser.add_argument(
+        "--episode-index",
+        type=int,
+        default=None,
+        help="Episode index to write. Defaults to the next unused episode index.",
+    )
     parser.add_argument("--sample-id", type=str, default="vgn_pybullet_000000")
     parser.add_argument("--scene", choices=("pile", "packed"), default="pile")
     parser.add_argument("--object-set", type=str, default="blocks")
@@ -35,19 +47,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--tsdf-view-count", type=int, default=6)
     parser.add_argument("--num-candidates", type=int, default=3)
-    parser.add_argument("--camera-fps-hz", type=float, default=3.0)
-    parser.add_argument("--robot-state-hz", type=float, default=15.0)
+    parser.add_argument("--camera-fps-hz", type=float, default=15)
+    parser.add_argument("--robot-state-hz", type=float, default=60)
     parser.add_argument("--sim-gui", action="store_true")
     return parser
 
 
 def main() -> None:
     args = build_arg_parser().parse_args()
-    export_path = collect_one_rollout(args)
-    print(f"Wrote rollout sidecar: {export_path}")
+    episode_dir = collect_one_rollout(args)
+    if episode_dir is None:
+        print("Rollout failed; skipped dataset export.")
+    else:
+        print(f"Wrote rollout episode: {episode_dir}")
 
 
-def collect_one_rollout(args: argparse.Namespace) -> Path:
+def collect_one_rollout(args: argparse.Namespace) -> Path | None:
     repo_root = Path.cwd()
     vgn_repo = args.vgn_repo.resolve()
     model_path = args.model if args.model.is_absolute() else vgn_repo / args.model
@@ -78,9 +93,24 @@ def collect_one_rollout(args: argparse.Namespace) -> Path:
             command_waypoints=(),
             metrics=metrics,
         )
-        dataset_config = DatasetExportConfig(args.output_root.resolve())
-        export = write_episode_export(result, config=dataset_config, episode_index=0)
-        return dataset_config.dataset_root / export.row.sidecar_path
+        if not result.metrics.success:
+            return None
+        dataset_config = DatasetExportConfig(
+            output_root=args.output_root.resolve(),
+            collection_id=args.collection_id,
+            metadata={"success_only": True},
+        )
+        episode_index = (
+            dataset_config.next_episode_index()
+            if args.episode_index is None
+            else int(args.episode_index)
+        )
+        export = write_episode_export(
+            result,
+            config=dataset_config,
+            episode_index=episode_index,
+        )
+        return dataset_config.collection_root / export.row.episode_path
     finally:
         backend.close()
 
