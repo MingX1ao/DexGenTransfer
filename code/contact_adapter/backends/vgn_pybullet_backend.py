@@ -271,7 +271,11 @@ class VGNPyBulletBackend:
             self._move_tcp(retreat, phase="lift", abort_on_contact=False)
             self._sample("lift")
             success = bool(_gripper_check_success(sim.gripper))
-            final_width = float(sim.gripper.read()) if success else sim.gripper.max_opening_width
+            final_width = (
+                _safe_gripper_width(sim.gripper)
+                if success
+                else sim.gripper.max_opening_width
+            )
             failure_reason = None if success else _failure_reason(final_width, sim.gripper.max_opening_width, self.contacts)
 
         contact_count = len(self.contacts)
@@ -433,7 +437,7 @@ class VGNPyBulletBackend:
 
     def _close_gripper(self, width_m: float, *, phase: str) -> None:
         sim = self._require_sim()
-        start_width = float(sim.gripper.read())
+        start_width = _safe_gripper_width(sim.gripper)
         target_width = float(np.clip(width_m, 0.0, sim.gripper.max_opening_width))
         close_speed = abs(start_width - target_width) / max(GRIPPER_CLOSE_DURATION_S, sim.world.dt)
         _set_gripper_width(
@@ -458,7 +462,7 @@ class VGNPyBulletBackend:
                     (
                         t,
                         np.asarray(world_T_tcp.as_matrix(), dtype=np.float32),
-                        float(sim.gripper.read()),
+                        _safe_gripper_width(sim.gripper),
                         phase,
                     )
                 )
@@ -1058,7 +1062,18 @@ def _gripper_check_success(gripper: Any) -> bool:
     if hasattr(gripper, "check_success"):
         return bool(gripper.check_success())
     contacts = gripper.world.get_contacts(gripper.body)
-    return bool(contacts and gripper.read() > 0.1 * gripper.max_opening_width)
+    return bool(contacts and _safe_gripper_width(gripper) > 0.1 * gripper.max_opening_width)
+
+
+def _safe_gripper_width(gripper: Any) -> float:
+    max_width = float(getattr(gripper, "max_opening_width", 0.08))
+    try:
+        width = float(gripper.read())
+    except Exception:
+        return max_width
+    if not np.isfinite(width):
+        return max_width
+    return float(np.clip(width, 0.0, max_width))
 
 
 def _set_gripper_width(

@@ -80,7 +80,7 @@ Collect successful rollout episodes for every object URDF in a folder:
   code/contact_adapter/scripts/data_collection/collect_vgn_pybullet_batch.py \
   --vgn-repo data/githubRepo/vgn \
   --output-root /mnt/ceph3/wjh/outputs/contact_adapter \
-  --object-urdf-dir data/githubRepo/vgn/data/urdfs/blocks \
+  --object-urdf-dir data/HandsAndObejects/object/sim_assets \
   --num-success 100 \
   --max-attempts 500 \
   --workers-per-gpu 4 \
@@ -92,10 +92,12 @@ Collect successful rollout episodes for every object URDF in a folder:
 ```
 
 Collection directories are named by `object_id`. For a single `--object-urdf`,
-the default `object_id` is the URDF filename stem. For `--object-urdf-dir`, the
-batch script scans `*.urdf` recursively, sets `object_id` to each URDF filename
-stem, and saves each object's episodes under
-`outputs/contact_adapter/<object_id>/`. Random seeds are drawn from the system
+the default `object_id` is read from the standard sim asset `metadata.json`;
+otherwise it falls back to the asset directory name, then the URDF filename
+stem. For `--object-urdf-dir`, the batch script scans `*.urdf` recursively and
+saves each object's episodes under `outputs/contact_adapter/<object_id>/`.
+The default asset root is `data/HandsAndObejects/object/sim_assets`, which also
+contains the migrated VGN block objects. Random seeds are drawn from the system
 random source by default; pass `--start-seed` only when deterministic sequential
 seeds are needed. `--num-workers` runs different objects in parallel; each
 object is still collected by only one worker so episode numbering remains

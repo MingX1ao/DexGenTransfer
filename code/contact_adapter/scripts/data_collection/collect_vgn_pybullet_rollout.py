@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import re
 import sys
 from pathlib import Path
 
@@ -229,8 +231,32 @@ def resolve_object_id(args: argparse.Namespace) -> str:
     if args.object_id:
         return args.object_id
     if args.object_urdf is not None:
-        return args.object_urdf.resolve().stem
+        return object_id_from_urdf(args.object_urdf)
     return f"vgn_{args.object_set}_{args.scene}"
+
+
+def object_id_from_urdf(urdf_path: Path) -> str:
+    urdf = urdf_path.resolve()
+    asset_dir = sim_asset_dir_from_urdf(urdf)
+    metadata_path = asset_dir / "metadata.json" if asset_dir is not None else None
+    if metadata_path is not None and metadata_path.is_file():
+        try:
+            metadata = json.loads(metadata_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            metadata = {}
+        object_id = str(metadata.get("object_id") or "").strip()
+        if object_id:
+            return object_id
+    if asset_dir is not None:
+        return _strip_leading_object_number(asset_dir.name)
+    return _strip_leading_object_number(urdf.stem)
+
+
+def sim_asset_dir_from_urdf(urdf_path: Path) -> Path | None:
+    urdf = urdf_path.resolve()
+    if urdf.name == "object.urdf" and urdf.parent.name == "urdf":
+        return urdf.parent.parent
+    return None
 
 
 def resolve_collection_id(args: argparse.Namespace) -> str:
@@ -254,10 +280,19 @@ def _reset_config(
             else vgn_repo / "data" / "urdfs" / args.object_set
         )
     )
+    object_asset_dir = (
+        sim_asset_dir_from_urdf(object_asset_path)
+        if object_asset_path.is_file()
+        else object_asset_path
+    )
     return BackendResetConfig(
         object_asset=ObjectAsset(
             object_id=resolve_object_id(args),
-            asset_dir=object_asset_path.parent if object_asset_path.is_file() else object_asset_path,
+            asset_dir=(
+                object_asset_dir
+                if object_asset_dir is not None
+                else object_asset_path.parent
+            ),
             urdf_path=object_asset_path,
             split="vgn_native",
             metadata={
@@ -323,6 +358,11 @@ def _parse_rgb(value: str) -> tuple[int, int, int]:
     if any(channel < 0 or channel > 255 for channel in rgb):
         raise ValueError(f"--background-rgb channels must be in [0,255], got {rgb}")
     return rgb
+
+
+def _strip_leading_object_number(name: str) -> str:
+    match = re.match(r"^\d+(?:-[a-z])?_(.+)$", name)
+    return match.group(1) if match else name
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 from collect_vgn_pybullet_rollout import (
     add_rollout_arguments,
     collect_one_rollout_with_policy,
+    object_id_from_urdf,
     resolve_model_path,
     resolve_object_id,
     resolve_object_urdfs,
@@ -151,7 +152,7 @@ def _make_object_jobs(
             object_args.object_urdf = object_urdf
             object_args.object_urdf_dir = None
             if object_args.object_id is None:
-                object_args.object_id = object_urdf.stem
+                object_args.object_id = object_id_from_urdf(object_urdf)
         object_id = resolve_object_id(object_args)
         object_args.object_id = object_id
         if args.start_seed is not None:
@@ -208,7 +209,7 @@ def _run_sequential(
             progress_queue=None,
             show_progress=True,
         )
-        results.append(_result(job, saved=saved, attempted=attempted, error=None))
+        results.append(_collection_result(job, saved=saved, attempted=attempted))
     return results
 
 
@@ -347,7 +348,7 @@ def _worker_main(
                 progress_queue=progress_queue,
                 show_progress=False,
             )
-            result_queue.put(_result(job, saved=saved, attempted=attempted, error=None))
+            result_queue.put(_collection_result(job, saved=saved, attempted=attempted))
         except Exception as exc:
             result_queue.put(
                 _result(
@@ -371,6 +372,7 @@ def _collect_for_object(
 ) -> tuple[int, int]:
     saved = 0
     attempted = 0
+    last_error: str | None = None
     used_seeds: set[int] = set()
     progress = tqdm(
         total=max_attempts,
@@ -387,7 +389,14 @@ def _collect_for_object(
                 args.object_id,
                 attempt_seed,
             )
-            episode_dir = collect_one_rollout_with_policy(args, policy=policy)
+            try:
+                episode_dir = collect_one_rollout_with_policy(args, policy=policy)
+            except Exception as exc:
+                episode_dir = None
+                last_error = (
+                    f"seed={attempt_seed} sample_id={args.sample_id}: "
+                    f"{exc.__class__.__name__}: {exc}"
+                )
             attempted += 1
             was_saved = episode_dir is not None
             if was_saved:
@@ -406,6 +415,7 @@ def _collect_for_object(
             #     tqdm.write(f"saved {saved}/{num_success}: {episode_dir}")
     finally:
         progress.close()
+    args.last_rollout_error = last_error
     return saved, attempted
 
 
@@ -432,6 +442,21 @@ def _result(
         "ok": error is None and int(saved) >= num_success,
         "error": error,
     }
+
+
+def _collection_result(
+    job: dict[str, Any],
+    *,
+    saved: int,
+    attempted: int,
+) -> dict[str, Any]:
+    num_success = int(job["args"].num_success)
+    error = (
+        getattr(job["args"], "last_rollout_error", None)
+        if int(saved) < num_success
+        else None
+    )
+    return _result(job, saved=saved, attempted=attempted, error=error)
 
 
 def _failure_message(result: dict[str, Any], num_success: int) -> str:
