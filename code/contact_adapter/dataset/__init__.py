@@ -1,5 +1,10 @@
 """Dataset schema and export helpers."""
 
+from contact_adapter.dataset.derived_dataset import (
+    DERIVED_SCHEMA_VERSION,
+    DerivedDatasetConfig,
+    build_derived_dataset,
+)
 from contact_adapter.dataset.dataset_schema import (
     DatasetExportConfig,
     EpisodeArrayPayload,
@@ -11,10 +16,13 @@ from contact_adapter.dataset.dataset_schema import (
 )
 
 __all__ = [
+    "DERIVED_SCHEMA_VERSION",
     "DatasetExportConfig",
+    "DerivedDatasetConfig",
     "EpisodeArrayPayload",
     "EpisodeExport",
     "EpisodeRow",
+    "build_derived_dataset",
     "build_episode_array_payload",
     "build_episode_export",
     "write_episode_export",

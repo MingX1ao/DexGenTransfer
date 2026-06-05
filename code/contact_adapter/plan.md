@@ -4,9 +4,15 @@ Status date: 2026-06-05.
 
 ## Current Direction
 
-Build a data-driven adapter that converts a gripper policy context into a hand
-policy action when triggered. The runtime input should be a partial local point
-cloud plus gripper policy state, not a complete object point cloud.
+Use the gripper-policy rollout data to support two tracks:
+
+1. Keep the gradient-based offline optimization path in
+   `code/offline_baseline` as the current explicit baseline.
+2. Build a later data-driven adapter that converts a gripper policy context
+   into a hand policy action when triggered.
+
+The runtime input for the adapter should be a partial local point cloud plus
+gripper policy state, not a complete object point cloud.
 
 Target pipeline:
 
@@ -17,7 +23,9 @@ partial object cloud + gripper state
   -> critic or confidence head for selection
 ```
 
-No inference-time gradient optimization should be required.
+For the data-driven adapter track, inference-time gradient optimization should
+not be required. Gradient-based optimization remains part of the project as the
+offline baseline in `code/offline_baseline`.
 
 ## Completed
 
@@ -33,8 +41,10 @@ The detailed data contract is maintained in `code/contact_adapter/README.md`.
 ## Current Constraints
 
 - Main collections are success-only; failed/no-candidate attempts are skipped.
-- Raw point clouds are saved in world coordinates; train-time local gripper
-  crops still need to be built as a derived dataset.
+- Raw rollout point clouds are saved in world coordinates. A first derived
+  dataset builder now creates train-time local gripper-frame samples, but the
+  full collection still needs to be rebuilt after ongoing data collection
+  finishes.
 - Current `Policy_A` is VGN. AnyGrasp remains the intended stronger policy once
   licensing and environment setup are ready.
 - Parallel collection is currently one worker per object to avoid concurrent
@@ -44,6 +54,11 @@ The detailed data contract is maintained in `code/contact_adapter/README.md`.
 ## Near-Term Work
 
 ### 1. Derived Training Dataset Builder
+
+Status: v0 implemented in `dataset/derived_dataset.py` with CLI
+`scripts/data_collection/build_derived_training_dataset.py`. It has been
+smoke-tested on current raw rollout data using the `contact_adapter`
+environment.
 
 Goal: convert raw rollout episodes into model-ready local examples.
 
@@ -61,21 +76,30 @@ Per raw episode, produce:
 - `success`: rollout success, currently always true for main collection.
 - `source_episode`: relative path back to the raw episode.
 
-Implementation choices:
+Implemented choices:
 
-- Start with fixed-size point sampling, e.g. `N=2048` or `4096`.
-- Start with nearest-contact heatmap labels on visible points:
-  `label = exp(-d^2 / sigma^2)` with a binary threshold variant saved too.
-- Keep the derived dataset separate from raw rollout directories.
-- Add train/val/test split by object id, not by episode only.
+- Fixed-size point sampling; default `N=2048`.
+- Nearest-contact heatmap labels on visible points:
+  `label = exp(-d^2 / sigma^2)`, plus binary threshold labels.
+- Derived dataset is separate from raw rollout directories:
+  `dataset.json`, `manifest.jsonl`, and `samples/<object_id>/<episode_id>.npz`.
+- Train/val/test split is assigned by object id.
 
-Acceptance:
+Done:
 
 - A derived dataset can be built from current VGN/PyBullet collections.
-- Shape and dtype are stable enough for a PyTorch dataset.
-- A viewer can map a derived sample back to its raw episode for debugging.
+- Sample arrays have stable shapes and dtypes for an initial PyTorch dataset.
+- Manifest rows map each derived sample back to its raw collection and episode.
+
+Remaining:
+
+- Rebuild the derived dataset after the current raw collection run finishes.
+- Add a minimal PyTorch `Dataset` loader when training starts.
+- Add a small sample viewer/debug export if label quality needs inspection.
 
 ### 2. First Gripper-Policy Contact Predictor
+
+Status: not started.
 
 Goal: learn where the original gripper policy will contact the visible object
 surface from local partial geometry and gripper state.
@@ -112,6 +136,9 @@ Acceptance:
 
 ### 3. Negative Data And Critic Data
 
+Status: deferred until the positive derived dataset and first contact predictor
+are stable.
+
 Goal: decide when to start keeping failed/no-contact attempts.
 
 Do not mix this into the current main success-only dataset yet. Add it only
@@ -132,6 +159,8 @@ Acceptance:
 
 ### 4. AnyGrasp Integration
 
+Status: blocked.
+
 Goal: replace or augment VGN as `Policy_A` with a stronger gripper policy.
 
 Blocked on:
@@ -149,7 +178,7 @@ Tasks after unblock:
 
 ## Later Work
 
-- Deterministic local hand adapter baseline: local points + gripper state to
+- Deterministic local hand adapter model: local points + gripper state to
   hand wrist residual and joints.
 - Generative hand adapter: produce multiple hand candidates plus critic.
 - Cross-embodiment conditioning: keep embodiment-specific geometry out of the
@@ -160,7 +189,9 @@ Tasks after unblock:
 ## Immediate Priority Order
 
 1. Finish the current VGN/PyBullet collection run.
-2. Build derived gripper-frame local dataset.
-3. Train the first gripper-policy contact predictor.
+2. Rebuild and audit the derived gripper-frame local dataset on the completed
+   raw collection.
+3. Add the first PyTorch dataset loader and train the first gripper-policy
+   contact predictor.
 4. Add negative-data collection only after the positive pipeline is verified.
 5. Integrate AnyGrasp after licensing and environment setup are unblocked.

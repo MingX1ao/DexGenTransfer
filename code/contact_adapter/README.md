@@ -217,3 +217,31 @@ PLY visualization files are for inspection and are always in world coordinates:
 
 The raw contact points remain in `arrays/contacts.npz`; there is intentionally
 no standalone contact-point PLY.
+
+## Derived Training Dataset
+
+Build fixed-size local gripper-frame training samples from completed raw
+rollout episodes:
+
+```bash
+/data/home/wjh/miniforge3/envs/contact_adapter/bin/python \
+  code/contact_adapter/scripts/data_collection/build_derived_training_dataset.py \
+  --raw-root /mnt/ceph3/wjh/outputs/contact_adapter \
+  --output-root outputs/contact_adapter/derived_local_contact_v0 \
+  --num-points 2048 \
+  --overwrite
+```
+
+The builder reads only rows already present in each raw `episodes.jsonl`, so it
+can be rerun while collection is still ongoing. Output files are:
+
+```text
+derived_local_contact_v0/
+  dataset.json
+  manifest.jsonl
+  samples/<object_id>/<episode_id>.npz
+```
+
+Each sample stores `partial_points_world`, `partial_points_gripper`,
+`point_features`, `contact_label_heatmap`, `contact_label_binary`,
+`gripper_state`, `world_T_gripper`, candidate score/rank, and success.
