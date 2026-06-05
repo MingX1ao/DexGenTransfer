@@ -21,6 +21,7 @@ from collect_vgn_pybullet_rollout import (
     resolve_model_path,
 )
 from contact_adapter.policies.vgn_policy import VGNPolicy
+from tqdm import tqdm
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -77,7 +78,9 @@ def main() -> None:
 
     total_saved = 0
     rng = random.SystemRandom() if args.seed is None else random.Random(int(args.seed))
-    for object_index, object_urdf in enumerate(object_urdfs):
+    for object_index, object_urdf in enumerate(
+        tqdm(object_urdfs, desc="objects", leave=False),
+    ):
         object_args = copy.copy(args)
         if object_urdf is not None:
             object_args.object_urdf = object_urdf
@@ -86,7 +89,7 @@ def main() -> None:
                 object_args.object_id = object_urdf.stem
         object_id = resolve_object_id(object_args)
         object_args.object_id = object_id
-        print(
+        tqdm.write(
             f"Object {object_index + 1}/{len(object_urdfs)}: "
             f"object_id={object_id} collection_id={object_id}"
         )
@@ -103,7 +106,9 @@ def main() -> None:
                 f"{object_id}: saved {saved}/{args.num_success} successful "
                 f"episodes after {attempted} attempts"
             )
-    print(f"Done. Saved {total_saved} successful episodes across {len(object_urdfs)} objects.")
+    tqdm.write(
+        f"Done. Saved {total_saved} successful episodes across {len(object_urdfs)} objects."
+    )
 
 
 def _collect_for_object(
@@ -117,21 +122,31 @@ def _collect_for_object(
     saved = 0
     attempted = 0
     used_seeds: set[int] = set()
-    while saved < num_success and attempted < max_attempts:
-        attempt_seed = _next_seed(args, attempted, rng=rng, used_seeds=used_seeds)
-        args.seed = attempt_seed
-        args.sample_id = _sample_id(args.sample_id_prefix, args.object_id, attempt_seed)
-        print(
-            f"  [{attempted + 1}/{max_attempts}] "
-            f"seed={attempt_seed} sample_id={args.sample_id}"
-        )
-        episode_dir = collect_one_rollout_with_policy(args, policy=policy)
-        attempted += 1
-        if episode_dir is None:
-            print("    failed; skipped")
-            continue
-        saved += 1
-        print(f"    saved {saved}/{num_success}: {episode_dir}")
+    progress = tqdm(
+        total=max_attempts,
+        desc=f"{args.object_id or 'object'} attempts",
+        leave=False,
+    )
+    try:
+        while saved < num_success and attempted < max_attempts:
+            attempt_seed = _next_seed(args, attempted, rng=rng, used_seeds=used_seeds)
+            args.seed = attempt_seed
+            args.sample_id = _sample_id(
+                args.sample_id_prefix,
+                args.object_id,
+                attempt_seed,
+            )
+            episode_dir = collect_one_rollout_with_policy(args, policy=policy)
+            attempted += 1
+            progress.update(1)
+            if episode_dir is None:
+                progress.set_postfix(saved=saved, failed=attempted - saved)
+                continue
+            saved += 1
+            progress.set_postfix(saved=saved, failed=attempted - saved)
+            tqdm.write(f"saved {saved}/{num_success}: {episode_dir}")
+    finally:
+        progress.close()
     return saved, attempted
 
 

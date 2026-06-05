@@ -79,7 +79,7 @@ Collect successful rollout episodes for every object URDF in a folder:
 /data/home/wjh/miniforge3/envs/vgn/bin/python \
   code/contact_adapter/scripts/data_collection/collect_vgn_pybullet_batch.py \
   --vgn-repo data/githubRepo/vgn \
-  --output-root outputs/contact_adapter \
+  --output-root /mnt/ceph3/wjh/outputs/contact_adapter \
   --object-urdf-dir data/githubRepo/vgn/data/urdfs/blocks \
   --num-success 100 \
   --max-attempts 500 \
