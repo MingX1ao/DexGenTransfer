@@ -62,8 +62,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--num-workers",
         type=int,
-        default=1,
-        help="Number of parallel object workers. Each object is handled by one worker.",
+        default=None,
+        help="Number of parallel object workers. Overrides --workers-per-gpu.",
+    )
+    parser.add_argument(
+        "--workers-per-gpu",
+        type=int,
+        default=4,
+        help="Workers to launch per GPU when --gpu-ids is set.",
     )
     parser.add_argument(
         "--gpu-ids",
@@ -83,7 +89,18 @@ def main() -> None:
     jobs = _make_object_jobs(args, object_urdfs, max_attempts)
     _validate_unique_object_ids(jobs)
 
-    num_workers = min(int(args.num_workers), len(jobs))
+    gpu_ids = _parse_gpu_ids(args.gpu_ids)
+    num_workers = _resolve_num_workers(
+        args.num_workers,
+        args.workers_per_gpu,
+        len(jobs),
+        gpu_ids,
+    )
+    tqdm.write(
+        f"Batch collection: objects={len(jobs)} workers={num_workers} "
+        f"gpu_ids={','.join(gpu_ids) if gpu_ids else 'inherit'} "
+        f"workers_per_gpu={args.workers_per_gpu if gpu_ids else 'n/a'}"
+    )
     if num_workers <= 1:
         results = _run_sequential(jobs, max_attempts=max_attempts)
     else:
@@ -91,7 +108,7 @@ def main() -> None:
             jobs,
             max_attempts=max_attempts,
             num_workers=num_workers,
-            gpu_ids=_parse_gpu_ids(args.gpu_ids),
+            gpu_ids=gpu_ids,
         )
 
     total_saved = sum(int(result["saved"]) for result in results)
@@ -112,8 +129,10 @@ def _validate_args(args: argparse.Namespace) -> int:
         max_attempts = 5 * args.num_success
     if max_attempts <= 0:
         raise ValueError("--max-attempts must be positive")
-    if args.num_workers <= 0:
+    if args.num_workers is not None and args.num_workers <= 0:
         raise ValueError("--num-workers must be positive")
+    if args.workers_per_gpu <= 0:
+        raise ValueError("--workers-per-gpu must be positive")
     if args.object_urdf_dir is not None and args.object_id is not None:
         raise ValueError("--object-id cannot be used with --object-urdf-dir")
     return int(max_attempts)
@@ -237,7 +256,13 @@ def _run_parallel(
         while len(results) < len(jobs):
             try:
                 message = progress_queue.get(timeout=0.2)
-                if message["type"] == "attempt":
+                if message["type"] == "start":
+                    tqdm.write(
+                        f"worker {message['worker_index']} "
+                        f"gpu={message['gpu_id'] or 'inherit'} "
+                        f"object_id={message['object_id']}"
+                    )
+                elif message["type"] == "attempt":
                     attempts += 1
                     attempts_bar.update(1)
                     if message["saved"]:
@@ -300,6 +325,14 @@ def _worker_main(
         if job is None:
             return
         try:
+            progress_queue.put(
+                {
+                    "type": "start",
+                    "worker_index": worker_index,
+                    "gpu_id": gpu_id,
+                    "object_id": job["object_id"],
+                }
+            )
             if policy is None:
                 args = job["args"]
                 policy = VGNPolicy(
@@ -369,8 +402,8 @@ def _collect_for_object(
                         "saved": was_saved,
                     }
                 )
-            elif was_saved:
-                tqdm.write(f"saved {saved}/{num_success}: {episode_dir}")
+            # elif was_saved:
+            #     tqdm.write(f"saved {saved}/{num_success}: {episode_dir}")
     finally:
         progress.close()
     return saved, attempted
@@ -431,6 +464,19 @@ def _parse_gpu_ids(value: str | None) -> tuple[str, ...]:
     if value is None or not value.strip():
         return ()
     return tuple(item.strip() for item in value.split(",") if item.strip())
+
+
+def _resolve_num_workers(
+    requested: int | None,
+    workers_per_gpu: int,
+    num_jobs: int,
+    gpu_ids: tuple[str, ...],
+) -> int:
+    if requested is not None:
+        return min(int(requested), num_jobs)
+    if gpu_ids:
+        return min(len(gpu_ids) * int(workers_per_gpu), num_jobs)
+    return num_jobs
 
 
 def _sample_id(prefix: str, object_id: str | None, seed: int) -> str:

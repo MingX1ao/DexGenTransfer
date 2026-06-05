@@ -83,7 +83,7 @@ Collect successful rollout episodes for every object URDF in a folder:
   --object-urdf-dir data/githubRepo/vgn/data/urdfs/blocks \
   --num-success 100 \
   --max-attempts 500 \
-  --num-workers 5 \
+  --workers-per-gpu 4 \
   --gpu-ids 0,1,2,3,4 \
   --scene pile \
   --object-count 1 \
