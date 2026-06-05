@@ -32,6 +32,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     add_rollout_arguments(parser)
     parser.add_argument(
+        "--collection-id",
+        type=str,
+        default=None,
+        help="Collection directory name under output-root. Defaults to object_id.",
+    )
+    parser.add_argument(
         "--episode-index",
         type=int,
         default=None,
@@ -163,7 +169,7 @@ def collect_one_rollout_with_policy(
         )
         selected = prediction.selected_candidate
         if selected is None:
-            raise RuntimeError("VGN produced no grasp candidates")
+            return None
         metrics = backend.execute_gripper_candidate(selected)
         result = backend.build_rollout_result(
             policy_prediction=prediction,
@@ -228,7 +234,7 @@ def resolve_object_id(args: argparse.Namespace) -> str:
 
 
 def resolve_collection_id(args: argparse.Namespace) -> str:
-    return resolve_object_id(args)
+    return getattr(args, "collection_id", None) or resolve_object_id(args)
 
 
 def _reset_config(

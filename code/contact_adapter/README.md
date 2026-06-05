@@ -83,6 +83,8 @@ Collect successful rollout episodes for every object URDF in a folder:
   --object-urdf-dir data/githubRepo/vgn/data/urdfs/blocks \
   --num-success 100 \
   --max-attempts 500 \
+  --num-workers 5 \
+  --gpu-ids 0,1,2,3,4 \
   --scene pile \
   --object-count 1 \
   --camera-ids top,wrist \
@@ -95,7 +97,9 @@ batch script scans `*.urdf` recursively, sets `object_id` to each URDF filename
 stem, and saves each object's episodes under
 `outputs/contact_adapter/<object_id>/`. Random seeds are drawn from the system
 random source by default; pass `--start-seed` only when deterministic sequential
-seeds are needed.
+seeds are needed. `--num-workers` runs different objects in parallel; each
+object is still collected by only one worker so episode numbering remains
+simple. `--gpu-ids` assigns GPUs to workers round-robin via `CUDA_VISIBLE_DEVICES`.
 
 Each successful rollout writes a new `episode_XXXXXX/`. Failed grasps are
 skipped and do not append `episodes.jsonl`. The default documented

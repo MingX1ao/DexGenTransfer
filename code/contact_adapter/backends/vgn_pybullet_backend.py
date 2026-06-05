@@ -40,7 +40,7 @@ DEFAULT_CAMERA_INTRINSICS = (
 )
 FULL_ARM_OVERVIEW_CAMERA_ID = "overview"
 PREGRASP_APPROACH_OFFSET_M = 0.30
-GRIPPER_CLOSE_DURATION_S = 1.5
+GRIPPER_CLOSE_DURATION_S = 0.5
 GRIPPER_CLOSE_FORCE_N = 100.0
 PANDA_ARM_JOINT_NAMES = tuple(f"panda_joint{index}" for index in range(1, 8))
 PANDA_FINGER_JOINT_NAMES = ("panda_finger_joint1", "panda_finger_joint2")
@@ -769,21 +769,7 @@ class FullArmPandaGripper:
 
     def reset(self, T_world_tcp: Any) -> None:
         base_pose = _panda_full_arm_base_pose()
-        self.body = self.world.load_urdf(
-            self.urdf_path,
-            base_pose,
-        )
-        self.body.set_pose(base_pose)
-        self.world.add_constraint(
-            self.body,
-            None,
-            None,
-            None,
-            _fixed_joint_type(),
-            [0.0, 0.0, 0.0],
-            _identity_transform(),
-            base_pose,
-        ).change(maxForce=1000)
+        self.body = _load_fixed_base_urdf(self.world, self.urdf_path, base_pose)
         self._tcp_link_index = self.body.links[self.tcp_link_name].link_index
         self._hand_link_indices = {
             self.body.links[name].link_index
@@ -1025,6 +1011,20 @@ def _panda_full_arm_base_pose() -> Any:
     )
 
 
+def _load_fixed_base_urdf(world: Any, urdf_path: Path, pose: Any) -> Any:
+    from vgn.utils.btsim import Body
+
+    body_uid = world.p.loadURDF(
+        str(urdf_path),
+        pose.translation,
+        pose.rotation.as_quat(),
+        useFixedBase=True,
+    )
+    body = Body(world.p, body_uid)
+    world.bodies[body.uid] = body
+    return body
+
+
 def _link_name(body: Any | None, link_index: int) -> str | None:
     if body is None:
         return None
@@ -1034,12 +1034,6 @@ def _link_name(body: Any | None, link_index: int) -> str | None:
         if int(link.link_index) == int(link_index):
             return str(name)
     return None
-
-
-def _fixed_joint_type() -> int:
-    import pybullet
-
-    return int(pybullet.JOINT_FIXED)
 
 
 def _robot_joint_state(gripper: Any) -> tuple[np.ndarray, np.ndarray] | None:
