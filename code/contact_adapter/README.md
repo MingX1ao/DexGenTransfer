@@ -95,17 +95,75 @@ outputs/contact_adapter/vgn_pybullet_smoke/
     images/wrist/frame_000000.png
 ```
 
-Useful array shards include `arrays/cameras.npz` for top/wrist RGB-D
-trajectories, camera poses, and first-frame observed partial object point clouds
-such as `camera_top_partial_points_world` and
-`camera_wrist_partial_points_world`. These point clouds are filtered by PyBullet
-object segmentation and saved in world coordinates. The merged observed object
-cloud is exported as `ply/observed_partial_points_world.ply`.
+## Data Contract
 
-`arrays/contacts.npz` stores raw gripper-object contact points as
-`gripper_object_contact_points_world` plus contact timestamps, normals, forces,
-and phases. `ply/gripper_contact_heatmap_world.ply` visualizes those contacts as
-colors on the merged observed partial object cloud. `arrays/robot.npz` stores
-the floating gripper TCP pose, gripper width, and phase trajectory. The
-VGN/PyBullet backend does not load a full Panda arm, so full arm joints are not
-available.
+The rollout export is an episode-directory dataset. `collection.json` describes
+the collection-level schema and `episodes.jsonl` contains one JSON row per saved
+successful rollout. Each `episode_XXXXXX/episode.json` stores lightweight
+metadata and relative paths to the heavy files.
+
+Episode-level path fields:
+
+- `arrays`: map from shard id to `episode_XXXXXX/arrays/<shard>.npz`.
+- `point_clouds`: map for `observed_partial_points_world` and
+  `gripper_contact_heatmap_world`.
+- `observation.images`: map from camera id, currently `top` and `wrist`, to the
+  PNG frame directory.
+- `preview_path`: single PNG preview path.
+
+`arrays/cameras.npz` stores recorded RGB-D camera trajectories and the
+first-frame visible object point clouds:
+
+- `camera_timestamp_s`: `(T,) float32`.
+- `camera_<camera_id>_rgb`: `(T, H, W, 3) uint8`.
+- `camera_<camera_id>_depth_m`: `(T, H, W) float32`, meters.
+- `camera_<camera_id>_world_T_camera`: `(T, 4, 4) float32`.
+- `camera_<camera_id>_partial_points_world`: `(N, 3) float32`, first-frame
+  visible object points in world coordinates.
+- `camera_<camera_id>_partial_colors`: `(N, 3) uint8`.
+
+The partial point clouds are filtered by PyBullet object segmentation. They are
+not full-scene depth backprojections and should not include table/background or
+gripper geometry. The current supported camera ids are `top` and `wrist`; the
+wrist camera follows the commanded gripper TCP.
+
+`arrays/contacts.npz` stores raw gripper-object contact events from the rollout:
+
+- `gripper_object_contact_points_world`: `(M, 3) float32`.
+- `contact_timestamp_s`: `(M,) float32`.
+- `contact_normal_world`: `(M, 3) float32`.
+- `contact_force_n`: `(M,) float32`.
+- `contact_phase_id`: `(M,) int32`.
+- `contact_phase_name`: `(P,) unicode string array`.
+
+`arrays/candidates.npz` stores Policy_A grasp candidates:
+
+- `candidate_world_T_gripper`: `(K, 4, 4) float32`.
+- `candidate_width_m`: `(K,) float32`.
+- `candidate_score`: `(K,) float32`.
+
+`arrays/robot.npz` stores the available gripper trajectory:
+
+- `robot_timestamp_s`: `(R,) float32`.
+- `robot_world_T_gripper`: `(R, 4, 4) float32`.
+- `robot_gripper_width_m`: `(R,) float32`.
+- `robot_phase_id`: `(R,) int32`.
+
+The VGN/PyBullet backend loads only the Panda hand, not a full Panda arm, so arm
+joint actions are not available in this backend. Treat `robot_world_T_gripper`
+as the executed gripper/TCP pose trajectory.
+
+`arrays/metadata.npz` contains:
+
+- `metadata_json`: scalar unicode JSON with rollout metrics, trajectory
+  summaries, object id, policy id, and collection schema metadata.
+
+PLY visualization files are for inspection and are always in world coordinates:
+
+- `ply/observed_partial_points_world.ply`: merged top+wrist visible object point
+  cloud. The vertex count equals the sum of the per-camera partial point counts.
+- `ply/gripper_contact_heatmap_world.ply`: the same merged partial object point
+  cloud, with vertex colors encoding nearest gripper-object contact intensity.
+
+The raw contact points remain in `arrays/contacts.npz`; there is intentionally
+no standalone contact-point PLY.
