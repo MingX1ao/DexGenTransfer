@@ -39,6 +39,9 @@ DEFAULT_CAMERA_INTRINSICS = (
     (0.0, 0.0, 1.0),
 )
 FULL_ARM_OVERVIEW_CAMERA_ID = "overview"
+PREGRASP_APPROACH_OFFSET_M = 0.30
+GRIPPER_CLOSE_DURATION_S = 1.5
+GRIPPER_CLOSE_FORCE_N = 100.0
 PANDA_ARM_JOINT_NAMES = tuple(f"panda_joint{index}" for index in range(1, 8))
 PANDA_FINGER_JOINT_NAMES = ("panda_finger_joint1", "panda_finger_joint2")
 PANDA_FULL_ARM_JOINT_NAMES = PANDA_ARM_JOINT_NAMES + PANDA_FINGER_JOINT_NAMES
@@ -56,6 +59,8 @@ class VGNPyBulletBackend:
         scene: str = "pile",
         object_set: str = "blocks",
         object_count: int = 1,
+        object_id: str | None = None,
+        object_urdf_paths: Sequence[str | Path] | None = None,
         tsdf_view_count: int = 6,
         camera_ids: Sequence[str] = DEFAULT_CAMERA_IDS,
         background_rgb: Sequence[int] = DEFAULT_BACKGROUND_RGB,
@@ -66,6 +71,12 @@ class VGNPyBulletBackend:
         self.scene = scene
         self.object_set = object_set
         self.object_count = int(object_count)
+        self.object_id = object_id or f"vgn_{object_set}_{scene}"
+        self.object_urdf_paths = (
+            tuple(Path(path).resolve() for path in object_urdf_paths)
+            if object_urdf_paths is not None
+            else None
+        )
         self.tsdf_view_count = int(tsdf_view_count)
         self.camera_ids = tuple(camera_ids)
         self.background_rgb = _rgb_tuple(background_rgb)
@@ -115,15 +126,23 @@ class VGNPyBulletBackend:
         with pushd(self.vgn_repo):
             from vgn.simulation import ClutterRemovalSim
 
+            sim_object_set = "blocks" if self.object_urdf_paths else self.object_set
             self.sim = ClutterRemovalSim(
                 self.scene,
-                self.object_set,
+                sim_object_set,
                 gui=self.sim_gui,
                 seed=config.seed,
             )
             self._set_camera_intrinsics()
             self.sim.urdf_root = self.vgn_repo / "data" / "urdfs"
-            self.sim.object_urdfs = [path.resolve() for path in self.sim.object_urdfs]
+            if self.object_urdf_paths is None:
+                self.sim.object_urdfs = [
+                    path.resolve() for path in self.sim.object_urdfs
+                ]
+            else:
+                self.sim.object_set = self.object_set
+                self.sim.object_urdfs = list(self.object_urdf_paths)
+                self.sim.global_scaling = 1.0
             self.sim.gripper.urdf_path = (
                 self.vgn_repo
                 / (
@@ -158,6 +177,11 @@ class VGNPyBulletBackend:
                 "source": "vgn_high_res_tsdf_cloud",
                 "tsdf_view_count": self.tsdf_view_count,
                 "integration_time_s": float(integration_time_s),
+                "object_urdf_count": (
+                    len(self.object_urdf_paths)
+                    if self.object_urdf_paths is not None
+                    else len(sim.object_urdfs)
+                ),
             },
         )
         gripper_state = GripperState(
@@ -171,11 +195,19 @@ class VGNPyBulletBackend:
             sample_id=sample_id,
             point_cloud=point_cloud,
             gripper_state=gripper_state,
-            object_id=f"{self.object_set}:{self.scene}",
+            object_id=self.object_id,
             timestamp_s=float(sim.world.sim_time),
             metadata={
                 "backend_id": self.backend_id,
                 "has_vgn_state": True,
+                "object_urdf_paths": [
+                    path.as_posix()
+                    for path in (
+                        self.object_urdf_paths
+                        if self.object_urdf_paths is not None
+                        else sim.object_urdfs
+                    )
+                ],
             },
         )
         return self.observation
@@ -220,7 +252,9 @@ class VGNPyBulletBackend:
         target = Transform.from_matrix(
             contact_adapter_pose_to_vgn_matrix(candidate.world_T_gripper)
         )
-        pregrasp = target * Transform.from_list([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -0.05])
+        pregrasp = target * Transform.from_list(
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -PREGRASP_APPROACH_OFFSET_M]
+        )
         retreat = _retreat_pose(target)
 
         self._commanded_world_T_tcp = _copy_transform(pregrasp)
@@ -399,12 +433,19 @@ class VGNPyBulletBackend:
 
     def _close_gripper(self, width_m: float, *, phase: str) -> None:
         sim = self._require_sim()
-        if hasattr(sim.gripper, "_set_finger_width"):
-            sim.gripper._set_finger_width(width_m, kinematics=False)
-        else:
-            sim.gripper.joint1.set_position(0.5 * width_m)
-            sim.gripper.joint2.set_position(0.5 * width_m)
-        self._step_for_duration(0.5, phase=phase)
+        start_width = float(sim.gripper.read())
+        target_width = float(np.clip(width_m, 0.0, sim.gripper.max_opening_width))
+        close_speed = abs(start_width - target_width) / max(GRIPPER_CLOSE_DURATION_S, sim.world.dt)
+        _set_gripper_width(
+            sim.gripper,
+            target_width,
+            max_speed_m_s=close_speed,
+            force_n=GRIPPER_CLOSE_FORCE_N,
+        )
+        steps = max(1, int(GRIPPER_CLOSE_DURATION_S / sim.world.dt))
+        for _ in range(steps):
+            sim.world.step()
+            self._sample(phase)
 
     def _sample(self, phase: str) -> None:
         sim = self._require_sim()
@@ -857,10 +898,28 @@ class FullArmPandaGripper:
         for name, position in zip(self.arm_joint_names, positions):
             self.body.joints[name].set_position(float(position), kinematics=kinematics)
 
-    def _set_finger_width(self, width: float, *, kinematics: bool) -> None:
+    def _set_finger_width(
+        self,
+        width: float,
+        *,
+        kinematics: bool,
+        max_speed_m_s: float | None = None,
+        force_n: float | None = None,
+    ) -> None:
         width = float(np.clip(width, 0.0, self.max_opening_width))
         for name in self.finger_joint_names:
-            self.body.joints[name].set_position(0.5 * width, kinematics=kinematics)
+            joint = self.body.joints[name]
+            if kinematics or max_speed_m_s is None:
+                joint.set_position(0.5 * width, kinematics=kinematics)
+            else:
+                self.world.p.setJointMotorControl2(
+                    joint.body_uid,
+                    joint.joint_index,
+                    _position_control_type(),
+                    targetPosition=0.5 * width,
+                    force=joint.effort if force_n is None else 0.5 * float(force_n),
+                    maxVelocity=max(1e-6, 0.5 * float(max_speed_m_s)),
+                )
 
     def _disable_base_collisions(self) -> None:
         for body in self.world.bodies.values():
@@ -1006,6 +1065,43 @@ def _gripper_check_success(gripper: Any) -> bool:
         return bool(gripper.check_success())
     contacts = gripper.world.get_contacts(gripper.body)
     return bool(contacts and gripper.read() > 0.1 * gripper.max_opening_width)
+
+
+def _set_gripper_width(
+    gripper: Any,
+    width_m: float,
+    *,
+    kinematics: bool = False,
+    max_speed_m_s: float | None = None,
+    force_n: float | None = None,
+) -> None:
+    if hasattr(gripper, "_set_finger_width"):
+        gripper._set_finger_width(
+            width_m,
+            kinematics=kinematics,
+            max_speed_m_s=max_speed_m_s,
+            force_n=force_n,
+        )
+        return
+    if kinematics or max_speed_m_s is None:
+        gripper.joint1.set_position(0.5 * width_m, kinematics=kinematics)
+        gripper.joint2.set_position(0.5 * width_m, kinematics=kinematics)
+        return
+    for joint in (gripper.joint1, gripper.joint2):
+        gripper.world.p.setJointMotorControl2(
+            joint.body_uid,
+            joint.joint_index,
+            _position_control_type(),
+            targetPosition=0.5 * width_m,
+            force=joint.effort if force_n is None else 0.5 * float(force_n),
+            maxVelocity=max(1e-6, 0.5 * float(max_speed_m_s)),
+        )
+
+
+def _position_control_type() -> int:
+    import pybullet
+
+    return int(pybullet.POSITION_CONTROL)
 
 
 def _tcp_T_wrist_camera() -> np.ndarray:

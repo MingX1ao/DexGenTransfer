@@ -48,17 +48,22 @@ Data collection commands live under `scripts/data_collection/`:
   and `scenes/*.npz` logs.
 - `collect_vgn_pybullet_rollout.py`: collects one successful VGN/PyBullet
   rollout episode with camera trajectory, gripper TCP trajectory, contact
-  events, PNG preview frames, split array shards, and PLY point clouds. Failed
-  grasps are skipped.
+  events, MP4 videos, split array shards, robot joint states, and PLY point
+  clouds. The documented default collection path uses the Panda arm+hand model;
+  hand-only rollout is kept as a debug mode. Failed grasps are skipped.
+- `collect_vgn_pybullet_batch.py`: repeats the same rollout collection until a
+  requested number of successful episodes has been saved for each object. When
+  an object URDF directory is provided, each URDF gets its own collection named
+  by that URDF's object id.
 
-Collect one successful VGN/PyBullet rollout episode:
+Collect one successful VGN/PyBullet rollout episode with the Panda arm+hand:
 
 ```bash
 /data/home/wjh/miniforge3/envs/vgn/bin/python \
   code/contact_adapter/scripts/data_collection/collect_vgn_pybullet_rollout.py \
   --vgn-repo data/githubRepo/vgn \
+  --use-full-arm \
   --output-root outputs/contact_adapter \
-  --collection-id vgn_pybullet_smoke \
   --sample-id cli_smoke_000 \
   --scene pile \
   --object-set blocks \
@@ -68,15 +73,42 @@ Collect one successful VGN/PyBullet rollout episode:
   --background-rgb 70,105,130
 ```
 
-This command writes a new `episode_XXXXXX/` only if the grasp succeeds. Failed
-grasps are skipped and do not append `episodes.jsonl`. By default the rollout
-records a fixed top camera and a wrist camera that follows the gripper TCP. The
-background color is gray so white objects remain visible in headless exports.
+Collect successful rollout episodes for every object URDF in a folder:
+
+```bash
+/data/home/wjh/miniforge3/envs/vgn/bin/python \
+  code/contact_adapter/scripts/data_collection/collect_vgn_pybullet_batch.py \
+  --vgn-repo data/githubRepo/vgn \
+  --output-root outputs/contact_adapter \
+  --object-urdf-dir data/githubRepo/vgn/data/urdfs/blocks \
+  --num-success 100 \
+  --max-attempts 500 \
+  --scene pile \
+  --object-count 1 \
+  --camera-ids top,wrist \
+  --background-rgb 70,105,130
+```
+
+Collection directories are named by `object_id`. For a single `--object-urdf`,
+the default `object_id` is the URDF filename stem. For `--object-urdf-dir`, the
+batch script scans `*.urdf` recursively, sets `object_id` to each URDF filename
+stem, and saves each object's episodes under
+`outputs/contact_adapter/<object_id>/`. Random seeds are drawn from the system
+random source by default; pass `--start-seed` only when deterministic sequential
+seeds are needed.
+
+Each successful rollout writes a new `episode_XXXXXX/`. Failed grasps are
+skipped and do not append `episodes.jsonl`. The default documented
+configuration uses the full Panda arm, records a fixed top camera, a wrist
+camera that follows the gripper TCP, and an image-only overview camera for
+checking the whole arm. Add `--hand-only` only for hand-only debug collection.
+The background color is gray so white objects remain visible in headless
+exports.
 
 The resulting layout is:
 
 ```text
-outputs/contact_adapter/vgn_pybullet_smoke/
+outputs/contact_adapter/<object_id>/
   collection.json
   episodes.jsonl
   episode_000000/
@@ -148,16 +180,22 @@ wrist camera follows the commanded gripper TCP.
 - `candidate_width_m`: `(K,) float32`.
 - `candidate_score`: `(K,) float32`.
 
-`arrays/robot.npz` stores the available gripper trajectory:
+`arrays/robot.npz` stores the robot trajectory:
 
 - `robot_timestamp_s`: `(R,) float32`.
 - `robot_world_T_gripper`: `(R, 4, 4) float32`.
 - `robot_gripper_width_m`: `(R,) float32`.
 - `robot_phase_id`: `(R,) int32`.
+- `robot_joint_positions`: `(R, 9) float32` in full-arm runs.
+- `robot_joint_velocities`: `(R, 9) float32` in full-arm runs.
+- `robot_joint_name`: `(9,) unicode string array` in full-arm runs:
+  `panda_joint1` ... `panda_joint7`, `panda_finger_joint1`,
+  `panda_finger_joint2`.
 
-The VGN/PyBullet backend loads only the Panda hand, not a full Panda arm, so arm
-joint actions are not available in this backend. Treat `robot_world_T_gripper`
-as the executed gripper/TCP pose trajectory.
+The default documented VGN/PyBullet collection uses the Panda arm+hand URDF, so
+the joint arrays above are available. If `--use-full-arm` is omitted for a
+hand-only debug run, only the gripper/TCP pose and width trajectory should be
+expected.
 
 `arrays/metadata.npz` contains:
 
