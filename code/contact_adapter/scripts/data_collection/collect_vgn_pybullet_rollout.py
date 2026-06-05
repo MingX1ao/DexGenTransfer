@@ -70,6 +70,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--camera-fps-hz", type=float, default=15)
     parser.add_argument("--robot-state-hz", type=float, default=60)
+    parser.add_argument(
+        "--use-full-arm",
+        action="store_true",
+        help="Load Panda arm+hand URDF and record full arm/finger joint states.",
+    )
+    parser.add_argument(
+        "--export-failures",
+        action="store_true",
+        help="Write failed rollouts too for debugging.",
+    )
     parser.add_argument("--sim-gui", action="store_true")
     return parser
 
@@ -95,6 +105,7 @@ def collect_one_rollout(args: argparse.Namespace) -> Path | None:
         tsdf_view_count=args.tsdf_view_count,
         camera_ids=_parse_camera_ids(args.camera_ids),
         background_rgb=_parse_rgb(args.background_rgb),
+        use_full_arm=args.use_full_arm,
         sim_gui=args.sim_gui,
     )
     config = _reset_config(args, repo_root=repo_root, vgn_repo=vgn_repo)
@@ -116,12 +127,15 @@ def collect_one_rollout(args: argparse.Namespace) -> Path | None:
             command_waypoints=(),
             metrics=metrics,
         )
-        if not result.metrics.success:
+        if not result.metrics.success and not args.export_failures:
             return None
         dataset_config = DatasetExportConfig(
             output_root=args.output_root.resolve(),
             collection_id=args.collection_id,
-            metadata={"success_only": True},
+            metadata={
+                "success_only": not bool(args.export_failures),
+                "export_failures": bool(args.export_failures),
+            },
         )
         episode_index = (
             dataset_config.next_episode_index()
@@ -158,9 +172,13 @@ def _reset_config(
             },
         ),
         gripper_asset=GripperAsset(
-            gripper_id="vgn_panda_hand",
-            urdf_path=vgn_repo / "data" / "urdfs" / "panda" / "hand.urdf",
-            wrist_link_name="tcp",
+            gripper_id="vgn_panda_arm_hand" if args.use_full_arm else "vgn_panda_hand",
+            urdf_path=(
+                vgn_repo / "data" / "urdfs" / "panda" / "arm_hand.urdf"
+                if args.use_full_arm
+                else vgn_repo / "data" / "urdfs" / "panda" / "hand.urdf"
+            ),
+            wrist_link_name="panda_tcp" if args.use_full_arm else "tcp",
             max_width_m=0.08,
         ),
         camera=CameraConfig(
@@ -174,7 +192,10 @@ def _reset_config(
             camera_fps_hz=float(args.camera_fps_hz),
             robot_state_hz=float(args.robot_state_hz),
         ),
-        metadata={"repo_root": repo_root.as_posix()},
+        metadata={
+            "repo_root": repo_root.as_posix(),
+            "use_full_arm": bool(args.use_full_arm),
+        },
     )
 
 

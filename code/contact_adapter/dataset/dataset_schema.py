@@ -160,6 +160,7 @@ class EpisodeArrayPayload:
     """Heavy arrays saved inside one episode directory."""
 
     arrays: Mapping[str, np.ndarray]
+    image_only_arrays: Mapping[str, np.ndarray] = field(default_factory=dict)
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -167,6 +168,10 @@ class EpisodeArrayPayload:
             value = np.asarray(array)
             if value.dtype == object:
                 raise ValueError(f"episode array {name} cannot have object dtype")
+        for name, array in self.image_only_arrays.items():
+            value = np.asarray(array)
+            if value.dtype == object:
+                raise ValueError(f"image-only array {name} cannot have object dtype")
 
     def write_shards(self, arrays_dir: Path) -> None:
         _write_array_npz_shards(arrays_dir, self.arrays, self.metadata)
@@ -195,6 +200,7 @@ class EpisodeRow:
     arrays_dir: Path
     camera_rgb_path: Path | None = None
     camera_rgb_paths: Mapping[str, Path] = field(default_factory=dict)
+    image_only_rgb_paths: Mapping[str, Path] = field(default_factory=dict)
     preview_path: Path | None = None
     point_cloud_paths: Mapping[str, Path] = field(default_factory=dict)
     array_paths: Mapping[str, Path] = field(default_factory=dict)
@@ -248,6 +254,10 @@ class EpisodeRow:
                 camera_id: path.as_posix()
                 for camera_id, path in self.camera_rgb_paths.items()
             },
+            "observation.image_only_images": {
+                camera_id: path.as_posix()
+                for camera_id, path in self.image_only_rgb_paths.items()
+            },
             "preview_path": (
                 self.preview_path.as_posix() if self.preview_path is not None else None
             ),
@@ -282,6 +292,11 @@ class EpisodeExport:
         episode_dir.mkdir(parents=True)
         self.arrays.write_shards(config.arrays_dir(self.row.episode_index))
         _write_camera_rgb_images(config, self.row.episode_index, self.arrays.arrays)
+        _write_image_only_rgb_images(
+            config,
+            self.row.episode_index,
+            self.arrays.image_only_arrays,
+        )
         _write_point_cloud_plys(config, self.row.episode_index, self.arrays.arrays)
         write_json(config.episode_metadata_path(self.row.episode_index), self.row.to_json_dict())
         if append_manifest:
@@ -301,6 +316,11 @@ def build_episode_export(
     episode_dir = Path(config.episode_dir_name(episode_index))
     arrays_dir = episode_dir / config.arrays_dir_name
     camera_rgb_paths = _camera_rgb_paths(config, episode_dir, arrays.arrays)
+    image_only_rgb_paths = _image_only_rgb_paths(
+        config,
+        episode_dir,
+        arrays.image_only_arrays,
+    )
     camera_rgb_path = camera_rgb_paths.get(config.camera_rgb_dir_name)
     if camera_rgb_path is None and camera_rgb_paths:
         camera_rgb_path = next(iter(camera_rgb_paths.values()))
@@ -334,6 +354,7 @@ def build_episode_export(
         arrays_dir=arrays_dir,
         camera_rgb_path=camera_rgb_path,
         camera_rgb_paths=camera_rgb_paths,
+        image_only_rgb_paths=image_only_rgb_paths,
         preview_path=preview_path,
         point_cloud_paths=point_cloud_paths,
         array_paths=array_paths,
@@ -382,11 +403,15 @@ def build_episode_array_payload(result: RolloutResult) -> EpisodeArrayPayload:
     arrays.update(_contact_event_arrays(result))
     if result.camera_trajectory is not None:
         arrays.update(result.camera_trajectory.to_array_payload())
+        image_only_arrays = _image_only_camera_rgb_arrays(result.camera_trajectory)
+    else:
+        image_only_arrays = {}
     if result.robot_trajectory is not None:
         arrays.update(result.robot_trajectory.to_array_payload())
 
     return EpisodeArrayPayload(
         arrays=arrays,
+        image_only_arrays=image_only_arrays,
         metadata={
             "schema_version": SCHEMA_VERSION,
             "sample_id": result.sample_id,
@@ -580,6 +605,25 @@ def _write_camera_rgb_images(
     Image.fromarray(preview).save(config.preview_path(episode_index))
 
 
+def _write_image_only_rgb_images(
+    config: DatasetExportConfig,
+    episode_index: int,
+    image_only_arrays: Mapping[str, np.ndarray],
+) -> None:
+    for camera_id, rgb in image_only_arrays.items():
+        rgb = np.asarray(rgb)
+        if rgb.ndim != 4 or rgb.shape[-1] not in (3, 4):
+            raise ValueError(
+                f"image-only camera {camera_id} rgb must have shape "
+                f"(T, H, W, 3/4), got {rgb.shape}"
+            )
+        image_dir = config.camera_image_dir(episode_index, camera_id)
+        image_dir.mkdir(parents=True, exist_ok=True)
+        for frame_index, frame in enumerate(rgb):
+            frame_rgb = np.asarray(frame[..., :3], dtype=np.uint8)
+            Image.fromarray(frame_rgb).save(image_dir / f"frame_{frame_index:06d}.png")
+
+
 def _write_point_cloud_plys(
     config: DatasetExportConfig,
     episode_index: int,
@@ -662,6 +706,17 @@ def _camera_rgb_paths(
     return paths
 
 
+def _image_only_rgb_paths(
+    config: DatasetExportConfig,
+    episode_dir: Path,
+    image_only_arrays: Mapping[str, np.ndarray],
+) -> dict[str, Path]:
+    return {
+        camera_id: episode_dir / config.image_dir_name / camera_id
+        for camera_id in image_only_arrays
+    }
+
+
 def _array_paths(
     config: DatasetExportConfig,
     episode_dir: Path,
@@ -706,6 +761,13 @@ def _camera_rgb_arrays(arrays: Mapping[str, np.ndarray]) -> dict[str, np.ndarray
             if camera_id:
                 camera_arrays[camera_id] = np.asarray(value)
     return camera_arrays
+
+
+def _image_only_camera_rgb_arrays(result: Any) -> dict[str, np.ndarray]:
+    return {
+        camera_id: np.asarray(rgb, dtype=np.uint8)
+        for camera_id, rgb in result.image_only_rgb_by_camera.items()
+    }
 
 
 def _camera_partial_point_arrays(arrays: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:

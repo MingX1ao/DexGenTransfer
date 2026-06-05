@@ -38,6 +38,12 @@ DEFAULT_CAMERA_INTRINSICS = (
     (0.0, 450.0, 200.0),
     (0.0, 0.0, 1.0),
 )
+FULL_ARM_OVERVIEW_CAMERA_ID = "overview"
+PANDA_ARM_JOINT_NAMES = tuple(f"panda_joint{index}" for index in range(1, 8))
+PANDA_FINGER_JOINT_NAMES = ("panda_finger_joint1", "panda_finger_joint2")
+PANDA_FULL_ARM_JOINT_NAMES = PANDA_ARM_JOINT_NAMES + PANDA_FINGER_JOINT_NAMES
+PANDA_FULL_ARM_BASE_POSITION_WORLD = (-0.45, 0.15, 0.0)
+VGN_WORKSPACE_CENTER_WORLD = (0.15, 0.15, 0.05)
 
 
 class VGNPyBulletBackend:
@@ -53,6 +59,7 @@ class VGNPyBulletBackend:
         tsdf_view_count: int = 6,
         camera_ids: Sequence[str] = DEFAULT_CAMERA_IDS,
         background_rgb: Sequence[int] = DEFAULT_BACKGROUND_RGB,
+        use_full_arm: bool = False,
         sim_gui: bool = False,
     ) -> None:
         self.vgn_repo = Path(vgn_repo).resolve()
@@ -62,6 +69,7 @@ class VGNPyBulletBackend:
         self.tsdf_view_count = int(tsdf_view_count)
         self.camera_ids = tuple(camera_ids)
         self.background_rgb = _rgb_tuple(background_rgb)
+        self.use_full_arm = bool(use_full_arm)
         self.sim_gui = sim_gui
         self.sim: Any | None = None
         self.reset_config: BackendResetConfig | None = None
@@ -81,7 +89,9 @@ class VGNPyBulletBackend:
                 dict[str, np.ndarray],
             ]
         ] = []
+        self.image_only_camera_samples: list[dict[str, np.ndarray]] = []
         self.robot_samples: list[tuple[float, np.ndarray, float, str]] = []
+        self.joint_samples: list[tuple[np.ndarray, np.ndarray]] = []
         self._last_camera_time = -np.inf
         self._last_robot_time = -np.inf
 
@@ -96,7 +106,9 @@ class VGNPyBulletBackend:
         self.partial_points_world_by_camera = {}
         self.partial_colors_by_camera = {}
         self.camera_samples = []
+        self.image_only_camera_samples = []
         self.robot_samples = []
+        self.joint_samples = []
         self._commanded_world_T_tcp = None
         self._last_camera_time = -np.inf
         self._last_robot_time = -np.inf
@@ -113,8 +125,18 @@ class VGNPyBulletBackend:
             self.sim.urdf_root = self.vgn_repo / "data" / "urdfs"
             self.sim.object_urdfs = [path.resolve() for path in self.sim.object_urdfs]
             self.sim.gripper.urdf_path = (
-                self.vgn_repo / self.sim.gripper.urdf_path
+                self.vgn_repo
+                / (
+                    "data/urdfs/panda/arm_hand.urdf"
+                    if self.use_full_arm
+                    else self.sim.gripper.urdf_path
+                )
             ).resolve()
+            if self.use_full_arm:
+                self.sim.gripper = FullArmPandaGripper(self.sim.world)
+                self.sim.gripper.urdf_path = (
+                    self.vgn_repo / "data/urdfs/panda/arm_hand.urdf"
+                ).resolve()
             self.sim.reset(self.object_count)
             self._object_body_ids = self._current_object_body_ids()
             self._set_static_background_color()
@@ -186,7 +208,9 @@ class VGNPyBulletBackend:
         self.partial_points_world_by_camera = {}
         self.partial_colors_by_camera = {}
         self.camera_samples = []
+        self.image_only_camera_samples = []
         self.robot_samples = []
+        self.joint_samples = []
         self._last_camera_time = -np.inf
         self._last_robot_time = -np.inf
 
@@ -202,7 +226,7 @@ class VGNPyBulletBackend:
         self._commanded_world_T_tcp = _copy_transform(pregrasp)
         sim.gripper.reset(_copy_transform(pregrasp))
         self._sample("pregrasp")
-        if sim.gripper.detect_contact():
+        if _gripper_detect_contact(sim.gripper):
             success = False
             final_width = sim.gripper.max_opening_width
             failure_reason = "pregrasp_collision"
@@ -212,7 +236,7 @@ class VGNPyBulletBackend:
             self._close_gripper(0.0, phase="close")
             self._move_tcp(retreat, phase="lift", abort_on_contact=False)
             self._sample("lift")
-            success = bool(sim.check_success(sim.gripper))
+            success = bool(_gripper_check_success(sim.gripper))
             final_width = float(sim.gripper.read()) if success else sim.gripper.max_opening_width
             failure_reason = None if success else _failure_reason(final_width, sim.gripper.max_opening_width, self.contacts)
 
@@ -248,6 +272,7 @@ class VGNPyBulletBackend:
         rgb_by_camera: dict[str, np.ndarray] = {}
         depth_by_camera: dict[str, np.ndarray] = {}
         world_T_camera_by_camera: dict[str, np.ndarray] = {}
+        image_only_rgb_by_camera: dict[str, np.ndarray] = {}
         for camera_id in self.camera_ids:
             if all(camera_id in sample[1] for sample in self.camera_samples):
                 rgb_by_camera[camera_id] = np.stack(
@@ -264,6 +289,12 @@ class VGNPyBulletBackend:
                     [sample[3][camera_id] for sample in self.camera_samples],
                     axis=0,
                 )
+        for camera_id in self._image_only_camera_ids():
+            if all(camera_id in sample for sample in self.image_only_camera_samples):
+                image_only_rgb_by_camera[camera_id] = np.stack(
+                    [sample[camera_id] for sample in self.image_only_camera_samples],
+                    axis=0,
+                )
         return CameraTrajectory(
             timestamps_s=timestamps,
             rgb_by_camera=rgb_by_camera,
@@ -271,6 +302,7 @@ class VGNPyBulletBackend:
             world_T_camera_by_camera=world_T_camera_by_camera,
             partial_points_world_by_camera=self.partial_points_world_by_camera,
             partial_colors_by_camera=self.partial_colors_by_camera,
+            image_only_rgb_by_camera=image_only_rgb_by_camera,
             camera_models={
                 camera_id: self._camera_model(camera_id)
                 for camera_id in self.camera_ids
@@ -292,9 +324,23 @@ class VGNPyBulletBackend:
             timestamps_s=np.asarray([sample[0] for sample in self.robot_samples], dtype=np.float32),
             world_T_gripper=np.stack([sample[1] for sample in self.robot_samples], axis=0),
             gripper_width_m=np.asarray([sample[2] for sample in self.robot_samples], dtype=np.float32),
+            joint_positions=(
+                np.stack([sample[0] for sample in self.joint_samples], axis=0)
+                if self.joint_samples
+                else None
+            ),
+            joint_velocities=(
+                np.stack([sample[1] for sample in self.joint_samples], axis=0)
+                if self.joint_samples
+                else None
+            ),
+            joint_names=PANDA_FULL_ARM_JOINT_NAMES if self.joint_samples else (),
             phase_ids=np.asarray([phase_to_id[sample[3]] for sample in self.robot_samples], dtype=np.int32),
             phase_names=phase_names,
-            metadata={"backend_id": self.backend_id},
+            metadata={
+                "backend_id": self.backend_id,
+                "robot_model": "panda_arm_hand" if self.use_full_arm else "panda_hand",
+            },
         )
 
     def build_rollout_result(
@@ -341,7 +387,7 @@ class VGNPyBulletBackend:
             self._commanded_world_T_tcp = _copy_transform(tcp)
             sim.gripper.update_tcp_constraint(tcp)
             self._step_for_duration(0.002 / 0.10, phase=phase)
-            if abort_on_contact and sim.gripper.detect_contact():
+            if abort_on_contact and _gripper_detect_contact(sim.gripper):
                 return
 
     def _step_for_duration(self, duration_s: float, *, phase: str) -> None:
@@ -353,8 +399,11 @@ class VGNPyBulletBackend:
 
     def _close_gripper(self, width_m: float, *, phase: str) -> None:
         sim = self._require_sim()
-        sim.gripper.joint1.set_position(0.5 * width_m)
-        sim.gripper.joint2.set_position(0.5 * width_m)
+        if hasattr(sim.gripper, "_set_finger_width"):
+            sim.gripper._set_finger_width(width_m, kinematics=False)
+        else:
+            sim.gripper.joint1.set_position(0.5 * width_m)
+            sim.gripper.joint2.set_position(0.5 * width_m)
         self._step_for_duration(0.5, phase=phase)
 
     def _sample(self, phase: str) -> None:
@@ -363,7 +412,7 @@ class VGNPyBulletBackend:
         recording = self._recording()
         if t - self._last_robot_time >= 1.0 / recording.robot_state_hz:
             if hasattr(sim.gripper, "body"):
-                world_T_tcp = sim.gripper.body.get_pose() * sim.gripper.T_body_tcp
+                world_T_tcp = _gripper_tcp_pose(sim.gripper)
                 self.robot_samples.append(
                     (
                         t,
@@ -372,11 +421,15 @@ class VGNPyBulletBackend:
                         phase,
                     )
                 )
+                joint_state = _robot_joint_state(sim.gripper)
+                if joint_state is not None:
+                    self.joint_samples.append(joint_state)
                 self._last_robot_time = t
         if t - self._last_camera_time >= 1.0 / recording.camera_fps_hz:
             rgb_by_camera: dict[str, np.ndarray] = {}
             depth_by_camera: dict[str, np.ndarray] = {}
             pose_by_camera: dict[str, np.ndarray] = {}
+            image_only_rgb_by_camera: dict[str, np.ndarray] = {}
             for camera_id in self.camera_ids:
                 rgb, depth, world_T_camera, segmentation = (
                     self._render_camera_with_pose(camera_id)
@@ -393,15 +446,23 @@ class VGNPyBulletBackend:
                     )
                     self.partial_points_world_by_camera[camera_id] = points
                     self.partial_colors_by_camera[camera_id] = colors
+            for camera_id in self._image_only_camera_ids():
+                rgb, _, _, _ = self._render_camera_with_pose(camera_id)
+                image_only_rgb_by_camera[camera_id] = rgb
             self.camera_samples.append((t, rgb_by_camera, depth_by_camera, pose_by_camera))
+            self.image_only_camera_samples.append(image_only_rgb_by_camera)
             self._last_camera_time = t
         if recording.record_contacts and hasattr(sim.gripper, "body"):
             self.contacts.extend(self._current_contacts(phase))
 
     def _current_contacts(self, phase: str) -> list[ContactRecord]:
         sim = self._require_sim()
+        if hasattr(sim.gripper, "contact_records"):
+            return sim.gripper.contact_records(phase, float(sim.world.sim_time))
         records: list[ContactRecord] = []
         for contact in sim.world.get_contacts(sim.gripper.body):
+            if hasattr(sim.gripper, "is_object_hand_contact") and not sim.gripper.is_object_hand_contact(contact):
+                continue
             records.append(
                 ContactRecord(
                     time_s=float(sim.world.sim_time),
@@ -525,6 +586,11 @@ class VGNPyBulletBackend:
         from vgn.utils.transform import Rotation, Transform
 
         if camera_id == "top":
+            if self.use_full_arm:
+                eye = np.asarray([0.25, 0.95, 0.32], dtype=np.float64)
+                target = np.asarray([0.15, 0.15, 0.08], dtype=np.float64)
+                up = np.asarray([0.0, 0.0, 1.0], dtype=np.float64)
+                return Transform.look_at(eye, target, up)
             origin = Transform(
                 Rotation.identity(),
                 np.r_[sim.size / 2, sim.size / 2, 0.0],
@@ -534,6 +600,11 @@ class VGNPyBulletBackend:
             return self._wrist_camera_extrinsic_from_matrix(
                 self._require_commanded_tcp().as_matrix()
             )
+        if camera_id == FULL_ARM_OVERVIEW_CAMERA_ID and self.use_full_arm:
+            eye = np.asarray([0.65, -0.85, 1.10], dtype=np.float64)
+            target = np.asarray([0.05, 0.05, 0.08], dtype=np.float64)
+            up = np.asarray([0.0, 0.0, 1.0], dtype=np.float64)
+            return Transform.look_at(eye, target, up)
         raise ValueError(f"unknown VGN camera id: {camera_id}")
 
     def _apply_background_color(self, rgb: np.ndarray, depth: np.ndarray) -> np.ndarray:
@@ -630,6 +701,229 @@ class VGNPyBulletBackend:
             raise RuntimeError("wrist camera requested before a commanded TCP exists")
         return self._commanded_world_T_tcp
 
+    def _image_only_camera_ids(self) -> tuple[str, ...]:
+        if self.use_full_arm:
+            return (FULL_ARM_OVERVIEW_CAMERA_ID,)
+        return ()
+
+
+class FullArmPandaGripper:
+    """Panda arm+hand wrapper matching VGN's minimal Gripper API."""
+
+    def __init__(self, world: Any) -> None:
+        self.world = world
+        self.urdf_path = Path("data/urdfs/panda/arm_hand.urdf")
+        self.max_opening_width = 0.08
+        self.finger_depth = 0.05
+        self.T_body_tcp = _identity_transform()
+        self.T_tcp_body = _identity_transform()
+        self.body: Any | None = None
+        self.arm_joint_names = PANDA_ARM_JOINT_NAMES
+        self.finger_joint_names = PANDA_FINGER_JOINT_NAMES
+        self.control_joint_names = PANDA_FULL_ARM_JOINT_NAMES
+        self.tcp_link_name = "panda_tcp"
+        self._tcp_link_index = -1
+        self.hand_link_names = ("panda_hand", "panda_leftfinger", "panda_rightfinger")
+        self._hand_link_indices: set[int] = set()
+
+    def reset(self, T_world_tcp: Any) -> None:
+        base_pose = _panda_full_arm_base_pose()
+        self.body = self.world.load_urdf(
+            self.urdf_path,
+            base_pose,
+        )
+        self.body.set_pose(base_pose)
+        self.world.add_constraint(
+            self.body,
+            None,
+            None,
+            None,
+            _fixed_joint_type(),
+            [0.0, 0.0, 0.0],
+            _identity_transform(),
+            base_pose,
+        ).change(maxForce=1000)
+        self._tcp_link_index = self.body.links[self.tcp_link_name].link_index
+        self._hand_link_indices = {
+            self.body.links[name].link_index
+            for name in self.hand_link_names
+            if name in self.body.links
+        }
+        self._disable_base_collisions()
+        self._set_default_arm_pose()
+        self._set_finger_width(self.max_opening_width, kinematics=True)
+        self.update_tcp_constraint(T_world_tcp, kinematics=True)
+
+        import pybullet
+
+        self.world.add_constraint(
+            self.body,
+            self.body.links["panda_leftfinger"],
+            self.body,
+            self.body.links["panda_rightfinger"],
+            pybullet.JOINT_GEAR,
+            [1.0, 0.0, 0.0],
+            _identity_transform(),
+            _identity_transform(),
+        ).change(gearRatio=-1, erp=0.1, maxForce=50)
+        self.joint1 = self.body.joints["panda_finger_joint1"]
+        self.joint2 = self.body.joints["panda_finger_joint2"]
+
+    def update_tcp_constraint(self, T_world_tcp: Any, *, kinematics: bool = False) -> None:
+        positions = self._ik(T_world_tcp)
+        self._set_arm_positions(positions, kinematics=kinematics)
+
+    def detect_contact(self, threshold: float = 5.0) -> bool:
+        return bool(self._hand_contact_points())
+
+    def check_success(self) -> bool:
+        return bool(
+            self._hand_contact_points()
+            and self.read() > 0.1 * self.max_opening_width
+        )
+
+    def read(self) -> float:
+        return float(
+            self.body.joints["panda_finger_joint1"].get_position()
+            + self.body.joints["panda_finger_joint2"].get_position()
+        )
+
+    def get_tcp_pose(self) -> Any:
+        from vgn.utils.transform import Rotation, Transform
+
+        link_state = self.world.p.getLinkState(self.body.uid, self._tcp_link_index)
+        return Transform(
+            Rotation.from_quat(link_state[1]),
+            np.asarray(link_state[0], dtype=np.float64),
+        )
+
+    def get_joint_state(self) -> tuple[np.ndarray, np.ndarray]:
+        positions = []
+        velocities = []
+        for name in self.control_joint_names:
+            joint = self.body.joints[name]
+            state = self.world.p.getJointState(joint.body_uid, joint.joint_index)
+            positions.append(float(state[0]))
+            velocities.append(float(state[1]))
+        return (
+            np.asarray(positions, dtype=np.float32),
+            np.asarray(velocities, dtype=np.float32),
+        )
+
+    def _ik(self, T_world_tcp: Any) -> np.ndarray:
+        lower = np.asarray(
+            [self.body.joints[name].lower_limit for name in self.arm_joint_names],
+            dtype=np.float64,
+        )
+        upper = np.asarray(
+            [self.body.joints[name].upper_limit for name in self.arm_joint_names],
+            dtype=np.float64,
+        )
+        current = np.asarray(
+            [self.body.joints[name].get_position() for name in self.arm_joint_names],
+            dtype=np.float64,
+        )
+        ranges = upper - lower
+        result = self.world.p.calculateInverseKinematics(
+            self.body.uid,
+            self._tcp_link_index,
+            targetPosition=np.asarray(T_world_tcp.translation, dtype=np.float64),
+            targetOrientation=T_world_tcp.rotation.as_quat(),
+            lowerLimits=lower.tolist(),
+            upperLimits=upper.tolist(),
+            jointRanges=ranges.tolist(),
+            restPoses=current.tolist(),
+            maxNumIterations=80,
+            residualThreshold=1e-4,
+        )
+        return np.asarray(result[: len(self.arm_joint_names)], dtype=np.float64)
+
+    def _set_default_arm_pose(self) -> None:
+        defaults = {
+            "panda_joint1": 0.0,
+            "panda_joint2": -0.785,
+            "panda_joint3": 0.0,
+            "panda_joint4": -2.356,
+            "panda_joint5": 0.0,
+            "panda_joint6": 1.571,
+            "panda_joint7": 0.785,
+        }
+        self._set_arm_positions(
+            np.asarray([defaults[name] for name in self.arm_joint_names], dtype=np.float64),
+            kinematics=True,
+        )
+
+    def _set_arm_positions(self, positions: np.ndarray, *, kinematics: bool) -> None:
+        for name, position in zip(self.arm_joint_names, positions):
+            self.body.joints[name].set_position(float(position), kinematics=kinematics)
+
+    def _set_finger_width(self, width: float, *, kinematics: bool) -> None:
+        width = float(np.clip(width, 0.0, self.max_opening_width))
+        for name in self.finger_joint_names:
+            self.body.joints[name].set_position(0.5 * width, kinematics=kinematics)
+
+    def _disable_base_collisions(self) -> None:
+        for body in self.world.bodies.values():
+            if body is self.body:
+                continue
+            self.world.p.setCollisionFilterPair(self.body.uid, body.uid, -1, -1, 0)
+
+    def is_object_hand_contact(self, contact: Any) -> bool:
+        names = {
+            getattr(contact.bodyA, "name", ""),
+            getattr(contact.bodyB, "name", ""),
+        }
+        return self.body.name in names and not (names & {"plane", "box"})
+
+    def contact_records(self, phase: str, time_s: float) -> list[ContactRecord]:
+        records: list[ContactRecord] = []
+        for point in self._hand_contact_points():
+            robot_is_a = int(point[1]) == self.body.uid
+            object_uid = int(point[2] if robot_is_a else point[1])
+            object_body = self.world.bodies.get(object_uid)
+            robot_link_index = int(point[3] if robot_is_a else point[4])
+            object_link_index = int(point[4] if robot_is_a else point[3])
+            object_point = np.asarray(point[6] if robot_is_a else point[5], dtype=np.float32)
+            gripper_point = np.asarray(point[5] if robot_is_a else point[6], dtype=np.float32)
+            normal = np.asarray(point[7], dtype=np.float32)
+            if not robot_is_a:
+                normal = -normal
+            records.append(
+                ContactRecord(
+                    time_s=float(time_s),
+                    object_point_world=object_point,
+                    gripper_point_world=gripper_point,
+                    normal_world=normal,
+                    force_n=float(point[9]),
+                    object_link_name=(
+                        getattr(object_body, "name", None)
+                        if object_link_index < 0
+                        else _link_name(object_body, object_link_index)
+                    ),
+                    gripper_link_name=_link_name(self.body, robot_link_index),
+                    phase=phase,
+                    metadata={"depth": float(point[8])},
+                )
+            )
+        return records
+
+    def _hand_contact_points(self) -> list[Any]:
+        setup_names = {"plane", "box"}
+        points: list[Any] = []
+        for point in self.world.p.getContactPoints(bodyA=self.body.uid):
+            robot_is_a = int(point[1]) == self.body.uid
+            robot_link_index = int(point[3] if robot_is_a else point[4])
+            other_uid = int(point[2] if robot_is_a else point[1])
+            other_body = self.world.bodies.get(other_uid)
+            if other_body is None or other_body is self.body:
+                continue
+            if getattr(other_body, "name", "") in setup_names:
+                continue
+            if robot_link_index not in self._hand_link_indices:
+                continue
+            points.append(point)
+        return points
+
 
 def _retreat_pose(target: Any) -> Any:
     from vgn.utils.transform import Rotation, Transform
@@ -651,6 +945,67 @@ def _failure_reason(final_width: float, max_width: float, contacts: Sequence[Con
 
 def _copy_transform(transform: Any) -> Any:
     return transform.__class__.from_matrix(transform.as_matrix())
+
+
+def _identity_transform() -> Any:
+    from vgn.utils.transform import Transform
+
+    return Transform.identity()
+
+
+def _panda_full_arm_base_pose() -> Any:
+    from vgn.utils.transform import Rotation, Transform
+
+    position = np.asarray(PANDA_FULL_ARM_BASE_POSITION_WORLD, dtype=np.float64)
+    target = np.asarray(VGN_WORKSPACE_CENTER_WORLD, dtype=np.float64)
+    direction = target[:2] - position[:2]
+    yaw = 0.0 if np.linalg.norm(direction) <= 1e-9 else float(np.arctan2(direction[1], direction[0]))
+    return Transform(
+        Rotation.from_rotvec(yaw * np.asarray([0.0, 0.0, 1.0], dtype=np.float64)),
+        position,
+    )
+
+
+def _link_name(body: Any | None, link_index: int) -> str | None:
+    if body is None:
+        return None
+    if link_index < 0:
+        return getattr(body, "name", None)
+    for name, link in getattr(body, "links", {}).items():
+        if int(link.link_index) == int(link_index):
+            return str(name)
+    return None
+
+
+def _fixed_joint_type() -> int:
+    import pybullet
+
+    return int(pybullet.JOINT_FIXED)
+
+
+def _robot_joint_state(gripper: Any) -> tuple[np.ndarray, np.ndarray] | None:
+    if hasattr(gripper, "get_joint_state"):
+        return gripper.get_joint_state()
+    return None
+
+
+def _gripper_tcp_pose(gripper: Any) -> Any:
+    if hasattr(gripper, "get_tcp_pose"):
+        return gripper.get_tcp_pose()
+    return gripper.body.get_pose() * gripper.T_body_tcp
+
+
+def _gripper_detect_contact(gripper: Any) -> bool:
+    if hasattr(gripper, "detect_contact"):
+        return bool(gripper.detect_contact())
+    return False
+
+
+def _gripper_check_success(gripper: Any) -> bool:
+    if hasattr(gripper, "check_success"):
+        return bool(gripper.check_success())
+    contacts = gripper.world.get_contacts(gripper.body)
+    return bool(contacts and gripper.read() > 0.1 * gripper.max_opening_width)
 
 
 def _tcp_T_wrist_camera() -> np.ndarray:

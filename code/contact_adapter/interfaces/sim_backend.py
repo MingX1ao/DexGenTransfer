@@ -288,6 +288,7 @@ class CameraTrajectory:
     world_T_camera_by_camera: Mapping[str, FloatArray] = field(default_factory=dict)
     partial_points_world_by_camera: Mapping[str, FloatArray] = field(default_factory=dict)
     partial_colors_by_camera: Mapping[str, FloatArray] = field(default_factory=dict)
+    image_only_rgb_by_camera: Mapping[str, np.ndarray] = field(default_factory=dict)
     camera_models: Mapping[str, CameraModel] = field(default_factory=dict)
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
@@ -320,6 +321,18 @@ class CameraTrajectory:
                 raise ValueError(
                     f"rgb_by_camera[{camera_id}] must have shape (T, H, W, 3/4), "
                     f"got {rgb_array.shape} for T={num_frames}"
+                )
+        for camera_id, rgb in self.image_only_rgb_by_camera.items():
+            _validate_camera_id(camera_id)
+            rgb_array = np.asarray(rgb)
+            if (
+                rgb_array.ndim != 4
+                or rgb_array.shape[0] != num_frames
+                or rgb_array.shape[-1] not in (3, 4)
+            ):
+                raise ValueError(
+                    f"image_only_rgb_by_camera[{camera_id}] must have shape "
+                    f"(T, H, W, 3/4), got {rgb_array.shape} for T={num_frames}"
                 )
         for camera_id, depth in self.depth_m_by_camera.items():
             _validate_camera_id(camera_id)
@@ -405,6 +418,7 @@ class CameraTrajectory:
                 | set(self.world_T_camera_by_camera)
                 | set(self.partial_points_world_by_camera)
             ),
+            "image_only_camera_ids": sorted(self.image_only_rgb_by_camera),
             "cameras": camera_models,
             "partial_point_cloud_camera_ids": sorted(self.partial_points_world_by_camera),
             "metadata": dict(self.metadata),
@@ -420,6 +434,7 @@ class RobotStateTrajectory:
     gripper_width_m: FloatArray
     joint_positions: FloatArray | None = None
     joint_velocities: FloatArray | None = None
+    joint_names: tuple[str, ...] = field(default_factory=tuple)
     phase_ids: np.ndarray | None = None
     phase_names: tuple[str, ...] = field(default_factory=tuple)
     metadata: Mapping[str, Any] = field(default_factory=dict)
@@ -444,8 +459,12 @@ class RobotStateTrajectory:
             raise ValueError("gripper_width_m must be finite and non-negative")
         if self.joint_positions is not None:
             _validate_state_matrix(self.joint_positions, "joint_positions", num_states)
+            if self.joint_names and np.asarray(self.joint_positions).shape[1] != len(self.joint_names):
+                raise ValueError("joint_names length must match joint_positions width")
         if self.joint_velocities is not None:
             _validate_state_matrix(self.joint_velocities, "joint_velocities", num_states)
+            if self.joint_names and np.asarray(self.joint_velocities).shape[1] != len(self.joint_names):
+                raise ValueError("joint_names length must match joint_velocities width")
         if self.phase_ids is not None:
             phase_ids = np.asarray(self.phase_ids)
             if phase_ids.shape != (num_states,):
@@ -468,6 +487,8 @@ class RobotStateTrajectory:
                 self.joint_positions,
                 dtype=np.float32,
             )
+            if self.joint_names:
+                arrays["robot_joint_name"] = np.asarray(self.joint_names)
         if self.joint_velocities is not None:
             arrays["robot_joint_velocities"] = np.asarray(
                 self.joint_velocities,
@@ -483,6 +504,7 @@ class RobotStateTrajectory:
             "num_states": int(timestamps.shape[0]),
             "has_joint_positions": self.joint_positions is not None,
             "has_joint_velocities": self.joint_velocities is not None,
+            "joint_names": list(self.joint_names),
             "has_phase_ids": self.phase_ids is not None,
             "phase_names": list(self.phase_names),
             "metadata": dict(self.metadata),

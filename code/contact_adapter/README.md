@@ -108,7 +108,12 @@ Episode-level path fields:
 - `point_clouds`: map for `observed_partial_points_world` and
   `gripper_contact_heatmap_world`.
 - `observation.images`: map from camera id, currently `top` and `wrist`, to the
-  PNG frame directory.
+  PNG frame directory. These cameras are saved in `arrays/cameras.npz` and may
+  be used for training/point-cloud reconstruction.
+- `observation.image_only_images`: optional map from image-only camera id to a
+  PNG frame directory. In full-arm VGN/PyBullet runs, `overview` is a whole-scene
+  inspection view. It is not saved in `arrays/cameras.npz`, has no depth/pose or
+  partial point cloud arrays, and is not intended for training.
 - `preview_path`: single PNG preview path.
 
 `arrays/cameras.npz` stores recorded RGB-D camera trajectories and the
