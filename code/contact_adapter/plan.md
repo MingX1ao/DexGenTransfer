@@ -274,7 +274,15 @@ collection_id/
   episodes.jsonl
   episode_000000/
     episode.json
-    arrays.npz
+    arrays/
+      candidates.npz
+      contacts.npz
+      cameras.npz
+      robot.npz
+      metadata.npz
+    ply/
+      observed_partial_points_world.ply
+      gripper_contact_heatmap_world.ply
     preview.png
     images/top/frame_000000.png
     images/wrist/frame_000000.png
@@ -346,11 +354,6 @@ Required fields:
 
 Recommended fields:
 
-- `contact_heatmap_partial`
-- `contact_binary_partial`
-- `gripper_contact_heatmap_partial`
-- `gripper_contact_binary_partial`
-- `gripper_contact_force_partial`
 - `hand_surface_contact_points`
 - `object_contact_points`
 - `gripper_object_contact_points`
@@ -525,50 +528,55 @@ LeRobot-style episode metadata fields in `episode_XXXXXX/episode.json`:
 - `world_T_gripper`
 - `gripper_width_m`
 - `episode_path`
-- `arrays_path`
+- `arrays_dir`
 - `observation.images.camera`
 - `observation.images`
 - `preview_path`
 
-Per-episode arrays in `episode_XXXXXX/arrays.npz`:
+Candidate arrays in `episode_XXXXXX/arrays/candidates.npz`:
 
-- `partial_points_world`: `(N, 3) float32`
-- `partial_points_gripper`: `(N, 3) float32`
-- `partial_colors`: optional `(N, 3)`
-- `partial_normals`: optional `(N, 3)`
-- `gripper_contact_heatmap_partial`: `(N,) float32`
-- `gripper_contact_binary_partial`: `(N,) bool`
-- `gripper_contact_force_partial`: optional `(N,) float32`
-- `gripper_object_contact_points_world`: `(M, 3) float32`
 - `candidate_world_T_gripper`: `(K, 4, 4) float32`
 - `candidate_width_m`: `(K,) float32`
 - `candidate_score`: `(K,) float32`
+
+Metadata arrays in `episode_XXXXXX/arrays/metadata.npz`:
+
 - `metadata_json`: scalar metadata, rollout metrics, and trajectory summaries
 
-Trajectory-level arrays:
+Trajectory-level arrays in `episode_XXXXXX/arrays/cameras.npz`,
+`episode_XXXXXX/arrays/robot.npz`, and `episode_XXXXXX/arrays/contacts.npz`:
 
 - `camera_<camera_id>_rgb`: optional `(T, H, W, 3) uint8`, low-frame-rate
   camera view across approach, close, lift, and settle.
 - `camera_<camera_id>_depth_m`: optional `(T, H, W) float32`.
 - `camera_<camera_id>_world_T_camera`: `(T, 4, 4) float32`, including dynamic
   wrist-camera poses.
+- `camera_<camera_id>_partial_points_world`: optional `(N, 3) float32`,
+  first-frame visible object points from that camera in world coordinates,
+  filtered by simulator object segmentation.
+- `camera_<camera_id>_partial_colors`: optional `(N, 3) uint8`.
 - `camera_timestamp_s`: `(T,) float32`.
 - `robot_timestamp_s`: `(R,) float32`.
-- `robot_world_T_gripper`: `(R, 4, 4) float32`.
+- `robot_world_T_gripper`: `(R, 4, 4) float32`, floating gripper TCP pose trajectory.
 - `robot_gripper_width_m`: `(R,) float32`.
-- `robot_joint_positions`: optional `(R, J) float32`.
-- `robot_joint_velocities`: optional `(R, J) float32`.
+- `robot_joint_positions`: optional `(R, J) float32`; absent for the current
+  VGN/PyBullet backend because it loads only the Panda hand, not a full arm.
+- `robot_joint_velocities`: optional `(R, J) float32`; absent for the current
+  VGN/PyBullet backend.
 - `robot_command_phase`: optional string/JSON metadata for pregrasp, approach,
   close, lift, and settle phases.
 - `contact_timestamp_s`: `(C,) float32`.
-- `contact_object_points_world`: `(C, 3) float32`.
-- `contact_object_points_gripper`: `(C, 3) float32`.
-- `contact_gripper_points_world`: optional `(C, 3) float32`.
-- `contact_gripper_points_gripper`: optional `(C, 3) float32`.
+- `gripper_object_contact_points_world`: `(M, 3) float32`
 - `contact_normal_world`: optional `(C, 3) float32`.
 - `contact_force_n`: optional `(C,) float32`.
-- `contact_object_link_id` / `contact_gripper_link_id`: optional integer or
-  string metadata.
+- `contact_phase_id`: `(C,) int32`.
+
+Per-episode PLY files in `episode_XXXXXX/ply/`:
+
+- `observed_partial_points_world.ply`: merged top+wrist observed partial point
+  cloud in world coordinates.
+- `gripper_contact_heatmap_world.ply`: gripper-object contact heatmap colored
+  on the merged observed partial object cloud.
 
 These trajectory arrays can be downsampled aggressively. The first target is
 debuggable and reproducible rollouts, not high-frequency control learning.

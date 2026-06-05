@@ -69,7 +69,10 @@ class VGNPyBulletBackend:
         self.tsdf: Any | None = None
         self.pc: Any | None = None
         self._commanded_world_T_tcp: Any | None = None
+        self._object_body_ids: set[int] = set()
         self.contacts: list[ContactRecord] = []
+        self.partial_points_world_by_camera: dict[str, np.ndarray] = {}
+        self.partial_colors_by_camera: dict[str, np.ndarray] = {}
         self.camera_samples: list[
             tuple[
                 float,
@@ -90,6 +93,8 @@ class VGNPyBulletBackend:
         self.close()
         self.reset_config = config
         self.contacts = []
+        self.partial_points_world_by_camera = {}
+        self.partial_colors_by_camera = {}
         self.camera_samples = []
         self.robot_samples = []
         self._commanded_world_T_tcp = None
@@ -111,6 +116,7 @@ class VGNPyBulletBackend:
                 self.vgn_repo / self.sim.gripper.urdf_path
             ).resolve()
             self.sim.reset(self.object_count)
+            self._object_body_ids = self._current_object_body_ids()
             self._set_static_background_color()
 
     def render_observation(self, *, sample_id: str) -> RenderedObservation:
@@ -121,7 +127,6 @@ class VGNPyBulletBackend:
 
         points = np.asarray(pc.points, dtype=np.float32)
         camera_model = self._camera_model("top")
-        rgb, depth = self._render_camera("top")
         point_cloud = PointCloudObservation(
             points=points,
             frame_id="vgn_task",
@@ -145,8 +150,6 @@ class VGNPyBulletBackend:
             point_cloud=point_cloud,
             gripper_state=gripper_state,
             object_id=f"{self.object_set}:{self.scene}",
-            rgb=rgb,
-            depth_m=depth,
             timestamp_s=float(sim.world.sim_time),
             metadata={
                 "backend_id": self.backend_id,
@@ -180,6 +183,8 @@ class VGNPyBulletBackend:
     ) -> RolloutMetrics:
         sim = self._require_sim()
         self.contacts = []
+        self.partial_points_world_by_camera = {}
+        self.partial_colors_by_camera = {}
         self.camera_samples = []
         self.robot_samples = []
         self._last_camera_time = -np.inf
@@ -264,6 +269,8 @@ class VGNPyBulletBackend:
             rgb_by_camera=rgb_by_camera,
             depth_m_by_camera=depth_by_camera,
             world_T_camera_by_camera=world_T_camera_by_camera,
+            partial_points_world_by_camera=self.partial_points_world_by_camera,
+            partial_colors_by_camera=self.partial_colors_by_camera,
             camera_models={
                 camera_id: self._camera_model(camera_id)
                 for camera_id in self.camera_ids
@@ -300,6 +307,7 @@ class VGNPyBulletBackend:
     ) -> RolloutResult:
         if self.reset_config is None or self.observation is None:
             raise RuntimeError("reset and render_observation must run before export")
+        contacts = self.collect_contacts()
         return RolloutResult(
             sample_id=self.observation.sample_id,
             reset_config=self.reset_config,
@@ -307,7 +315,7 @@ class VGNPyBulletBackend:
             policy_prediction=policy_prediction,
             selected_candidate=selected_candidate,
             command_waypoints=command_waypoints,
-            contacts=self.collect_contacts(),
+            contacts=contacts,
             metrics=metrics,
             camera_trajectory=self.collect_camera_trajectory(),
             robot_trajectory=self.collect_robot_trajectory(),
@@ -370,13 +378,22 @@ class VGNPyBulletBackend:
             depth_by_camera: dict[str, np.ndarray] = {}
             pose_by_camera: dict[str, np.ndarray] = {}
             for camera_id in self.camera_ids:
-                rgb, depth, world_T_camera = self._render_camera_with_pose(camera_id)
+                rgb, depth, world_T_camera, segmentation = (
+                    self._render_camera_with_pose(camera_id)
+                )
                 rgb_by_camera[camera_id] = rgb
                 depth_by_camera[camera_id] = depth
                 pose_by_camera[camera_id] = world_T_camera
-            self.camera_samples.append(
-                (t, rgb_by_camera, depth_by_camera, pose_by_camera)
-            )
+                if camera_id not in self.partial_points_world_by_camera:
+                    points, colors = self._visible_object_points_from_depth(
+                        rgb=rgb,
+                        depth=depth,
+                        world_T_camera=world_T_camera,
+                        segmentation=segmentation,
+                    )
+                    self.partial_points_world_by_camera[camera_id] = points
+                    self.partial_colors_by_camera[camera_id] = colors
+            self.camera_samples.append((t, rgb_by_camera, depth_by_camera, pose_by_camera))
             self._last_camera_time = t
         if recording.record_contacts and hasattr(sim.gripper, "body"):
             self.contacts.extend(self._current_contacts(phase))
@@ -400,24 +417,107 @@ class VGNPyBulletBackend:
             )
         return records
 
-    def _render_camera(self, camera_id: str) -> tuple[np.ndarray, np.ndarray]:
-        rgb, depth, _ = self._render_camera_with_pose(camera_id)
-        return rgb, depth
-
     def _render_camera_with_pose(
         self,
         camera_id: str,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         sim = self._require_sim()
         extrinsic = self._camera_extrinsic(camera_id)
-        rgb, depth = sim.camera.render(extrinsic)
+        rgb, depth, segmentation = self._render_rgb_depth_segmentation(extrinsic)
         rgb = self._apply_background_color(rgb, depth)
         world_T_camera = extrinsic.inverse().as_matrix()
         return (
             np.asarray(rgb, dtype=np.uint8),
             np.asarray(depth, dtype=np.float32),
             np.asarray(world_T_camera, dtype=np.float32),
+            np.asarray(segmentation, dtype=np.int32),
         )
+
+    def _render_rgb_depth_segmentation(
+        self,
+        extrinsic: Any,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        sim = self._require_sim()
+        import pybullet
+
+        height = int(sim.camera.intrinsic.height)
+        width = int(sim.camera.intrinsic.width)
+        gl_view_matrix = np.asarray(extrinsic.as_matrix(), dtype=np.float64).copy()
+        gl_view_matrix[2, :] *= -1.0
+        gl_view_matrix = gl_view_matrix.flatten(order="F")
+        gl_proj_matrix = np.asarray(sim.camera.proj_matrix, dtype=np.float64).flatten(
+            order="F"
+        )
+        result = sim.world.p.getCameraImage(
+            width=width,
+            height=height,
+            viewMatrix=gl_view_matrix,
+            projectionMatrix=gl_proj_matrix,
+            renderer=pybullet.ER_TINY_RENDERER,
+        )
+        rgba = np.asarray(result[2], dtype=np.uint8).reshape(height, width, 4)
+        z_buffer = np.asarray(result[3], dtype=np.float64).reshape(height, width)
+        segmentation = np.asarray(result[4], dtype=np.int32).reshape(height, width)
+        depth = (
+            float(sim.camera.far)
+            * float(sim.camera.near)
+            / (
+                float(sim.camera.far)
+                - (float(sim.camera.far) - float(sim.camera.near)) * z_buffer
+            )
+        )
+        return rgba[:, :, :3], depth, segmentation
+
+    def _visible_object_points_from_depth(
+        self,
+        *,
+        rgb: np.ndarray,
+        depth: np.ndarray,
+        world_T_camera: np.ndarray,
+        segmentation: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        sim = self._require_sim()
+        intrinsics = np.asarray(sim.camera.intrinsic.K, dtype=np.float64)
+        depth = np.asarray(depth, dtype=np.float64)
+        rgb = np.asarray(rgb, dtype=np.uint8)
+        segmentation = np.asarray(segmentation, dtype=np.int64)
+        height, width = depth.shape
+        u, v = np.meshgrid(np.arange(width), np.arange(height))
+        valid = np.isfinite(depth)
+        valid &= depth > float(sim.camera.near)
+        valid &= depth < 0.99 * float(sim.camera.far)
+        valid &= self._object_segmentation_mask(segmentation)
+
+        z = depth[valid]
+        x = (u[valid].astype(np.float64) - intrinsics[0, 2]) * z / intrinsics[0, 0]
+        y = (v[valid].astype(np.float64) - intrinsics[1, 2]) * z / intrinsics[1, 1]
+        points_camera = np.stack([x, y, z], axis=1)
+        points_world = points_camera @ np.asarray(world_T_camera, dtype=np.float64)[:3, :3].T
+        points_world += np.asarray(world_T_camera, dtype=np.float64)[:3, 3]
+
+        colors = rgb[valid][:, :3]
+        return points_world.astype(np.float32), colors.astype(np.uint8)
+
+    def _object_segmentation_mask(self, segmentation: np.ndarray) -> np.ndarray:
+        if not self._object_body_ids:
+            return np.zeros_like(segmentation, dtype=bool)
+        object_ids = np.asarray(sorted(self._object_body_ids), dtype=np.int64)
+        segmentation = np.asarray(segmentation, dtype=np.int64)
+        foreground = segmentation >= 0
+        decoded_body_ids = segmentation & ((1 << 24) - 1)
+        return foreground & (
+            np.isin(segmentation, object_ids)
+            | np.isin(decoded_body_ids, object_ids)
+        )
+
+    def _current_object_body_ids(self) -> set[int]:
+        sim = self._require_sim()
+        setup_names = {"plane", "box"}
+        return {
+            int(uid)
+            for uid, body in sim.world.bodies.items()
+            if getattr(body, "name", "") not in setup_names
+        }
 
     def _camera_extrinsic(self, camera_id: str) -> Any:
         sim = self._require_sim()

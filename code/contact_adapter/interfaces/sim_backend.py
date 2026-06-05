@@ -16,6 +16,7 @@ from contact_adapter.interfaces.policy import (
     PolicyObservation,
     PolicyPrediction,
     _array_to_list,
+    _validate_point_features,
     _validate_points,
     _validate_transform,
     invert_transform,
@@ -162,7 +163,6 @@ class RolloutRecordingConfig:
     robot_state_hz: float = 20.0
     record_rgb: bool = True
     record_depth: bool = True
-    record_segmentation: bool = False
     record_contacts: bool = True
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
@@ -178,7 +178,6 @@ class RolloutRecordingConfig:
             "robot_state_hz": float(self.robot_state_hz),
             "record_rgb": bool(self.record_rgb),
             "record_depth": bool(self.record_depth),
-            "record_segmentation": bool(self.record_segmentation),
             "record_contacts": bool(self.record_contacts),
             "metadata": dict(self.metadata),
         }
@@ -283,12 +282,12 @@ class CameraTrajectory:
     timestamps_s: FloatArray
     rgb: np.ndarray | None = None
     depth_m: FloatArray | None = None
-    segmentation: np.ndarray | None = None
     camera: CameraModel | None = None
     rgb_by_camera: Mapping[str, np.ndarray] = field(default_factory=dict)
     depth_m_by_camera: Mapping[str, FloatArray] = field(default_factory=dict)
-    segmentation_by_camera: Mapping[str, np.ndarray] = field(default_factory=dict)
     world_T_camera_by_camera: Mapping[str, FloatArray] = field(default_factory=dict)
+    partial_points_world_by_camera: Mapping[str, FloatArray] = field(default_factory=dict)
+    partial_colors_by_camera: Mapping[str, FloatArray] = field(default_factory=dict)
     camera_models: Mapping[str, CameraModel] = field(default_factory=dict)
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
@@ -310,13 +309,6 @@ class CameraTrajectory:
                 )
             if not np.all(np.isfinite(depth)):
                 raise ValueError("depth_m contains non-finite values")
-        if self.segmentation is not None:
-            segmentation = np.asarray(self.segmentation)
-            if segmentation.ndim != 3 or segmentation.shape[0] != num_frames:
-                raise ValueError(
-                    "segmentation must have shape (T, H, W), "
-                    f"got {segmentation.shape}"
-                )
         for camera_id, rgb in self.rgb_by_camera.items():
             _validate_camera_id(camera_id)
             rgb_array = np.asarray(rgb)
@@ -339,14 +331,6 @@ class CameraTrajectory:
                 )
             if not np.all(np.isfinite(depth_array)):
                 raise ValueError(f"depth_m_by_camera[{camera_id}] contains non-finite values")
-        for camera_id, segmentation in self.segmentation_by_camera.items():
-            _validate_camera_id(camera_id)
-            segmentation_array = np.asarray(segmentation)
-            if segmentation_array.ndim != 3 or segmentation_array.shape[0] != num_frames:
-                raise ValueError(
-                    f"segmentation_by_camera[{camera_id}] must have shape (T, H, W), "
-                    f"got {segmentation_array.shape}"
-                )
         for camera_id, poses in self.world_T_camera_by_camera.items():
             _validate_camera_id(camera_id)
             pose_array = np.asarray(poses)
@@ -357,6 +341,24 @@ class CameraTrajectory:
                 )
             for index, pose in enumerate(pose_array):
                 _validate_transform(pose, f"world_T_camera_by_camera[{camera_id}][{index}]")
+        for camera_id, points in self.partial_points_world_by_camera.items():
+            _validate_camera_id(camera_id)
+            _validate_points(points, f"partial_points_world_by_camera[{camera_id}]")
+        for camera_id, colors in self.partial_colors_by_camera.items():
+            _validate_camera_id(camera_id)
+            if camera_id not in self.partial_points_world_by_camera:
+                raise ValueError(
+                    f"partial_colors_by_camera[{camera_id}] has no matching points"
+                )
+            n_points = int(
+                np.asarray(self.partial_points_world_by_camera[camera_id]).shape[0]
+            )
+            _validate_point_features(
+                colors,
+                f"partial_colors_by_camera[{camera_id}]",
+                n_points,
+                feature_dim=3,
+            )
 
     def to_array_payload(self) -> dict[str, np.ndarray]:
         arrays: dict[str, np.ndarray] = {
@@ -366,20 +368,24 @@ class CameraTrajectory:
             arrays["camera_rgb"] = np.asarray(self.rgb, dtype=np.uint8)
         if self.depth_m is not None:
             arrays["camera_depth_m"] = np.asarray(self.depth_m, dtype=np.float32)
-        if self.segmentation is not None:
-            arrays["camera_segmentation"] = np.asarray(self.segmentation)
         for camera_id, rgb in self.rgb_by_camera.items():
             safe_id = _validate_camera_id(camera_id)
             arrays[f"camera_{safe_id}_rgb"] = np.asarray(rgb, dtype=np.uint8)
         for camera_id, depth in self.depth_m_by_camera.items():
             safe_id = _validate_camera_id(camera_id)
             arrays[f"camera_{safe_id}_depth_m"] = np.asarray(depth, dtype=np.float32)
-        for camera_id, segmentation in self.segmentation_by_camera.items():
-            safe_id = _validate_camera_id(camera_id)
-            arrays[f"camera_{safe_id}_segmentation"] = np.asarray(segmentation)
         for camera_id, poses in self.world_T_camera_by_camera.items():
             safe_id = _validate_camera_id(camera_id)
             arrays[f"camera_{safe_id}_world_T_camera"] = np.asarray(poses, dtype=np.float32)
+        for camera_id, points in self.partial_points_world_by_camera.items():
+            safe_id = _validate_camera_id(camera_id)
+            arrays[f"camera_{safe_id}_partial_points_world"] = np.asarray(
+                points,
+                dtype=np.float32,
+            )
+        for camera_id, colors in self.partial_colors_by_camera.items():
+            safe_id = _validate_camera_id(camera_id)
+            arrays[f"camera_{safe_id}_partial_colors"] = np.asarray(colors, dtype=np.uint8)
         return arrays
 
     def to_metadata(self) -> dict[str, Any]:
@@ -392,15 +398,15 @@ class CameraTrajectory:
             "num_frames": int(timestamps.shape[0]),
             "has_rgb": self.rgb is not None,
             "has_depth_m": self.depth_m is not None,
-            "has_segmentation": self.segmentation is not None,
             "camera": self.camera.to_metadata() if self.camera is not None else None,
             "camera_ids": sorted(
                 set(self.rgb_by_camera)
                 | set(self.depth_m_by_camera)
-                | set(self.segmentation_by_camera)
                 | set(self.world_T_camera_by_camera)
+                | set(self.partial_points_world_by_camera)
             ),
             "cameras": camera_models,
+            "partial_point_cloud_camera_ids": sorted(self.partial_points_world_by_camera),
             "metadata": dict(self.metadata),
         }
 
@@ -523,76 +529,6 @@ class ContactRecord:
 
 
 @dataclass(frozen=True)
-class ContactProjection:
-    """Object-side contacts projected onto the saved partial point cloud."""
-
-    contact_heatmap_partial: FloatArray
-    contact_binary_partial: np.ndarray
-    contact_force_partial: FloatArray | None = None
-    nearest_point_indices: np.ndarray | None = None
-    projection_threshold_m: float | None = None
-    metadata: Mapping[str, Any] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        heatmap = np.asarray(self.contact_heatmap_partial)
-        if heatmap.ndim != 1:
-            raise ValueError(
-                "contact_heatmap_partial must be 1-D, "
-                f"got {heatmap.shape}"
-            )
-        binary = np.asarray(self.contact_binary_partial)
-        if binary.shape != heatmap.shape:
-            raise ValueError(
-                "contact_binary_partial must match contact_heatmap_partial, "
-                f"got {binary.shape} vs {heatmap.shape}"
-            )
-        if self.contact_force_partial is not None:
-            force = np.asarray(self.contact_force_partial)
-            if force.shape != heatmap.shape:
-                raise ValueError(
-                    "contact_force_partial must match contact_heatmap_partial, "
-                    f"got {force.shape} vs {heatmap.shape}"
-                )
-        if self.nearest_point_indices is not None:
-            indices = np.asarray(self.nearest_point_indices)
-            if indices.ndim != 1:
-                raise ValueError(f"nearest_point_indices must be 1-D, got {indices.shape}")
-        if self.projection_threshold_m is not None and self.projection_threshold_m < 0.0:
-            raise ValueError(
-                "projection_threshold_m must be non-negative, "
-                f"got {self.projection_threshold_m}"
-            )
-
-    def to_array_payload(self) -> dict[str, np.ndarray]:
-        arrays: dict[str, np.ndarray] = {
-            "gripper_contact_heatmap_partial": np.asarray(
-                self.contact_heatmap_partial, dtype=np.float32
-            ),
-            "gripper_contact_binary_partial": np.asarray(
-                self.contact_binary_partial, dtype=bool
-            ),
-        }
-        if self.contact_force_partial is not None:
-            arrays["gripper_contact_force_partial"] = np.asarray(
-                self.contact_force_partial, dtype=np.float32
-            )
-        if self.nearest_point_indices is not None:
-            arrays["contact_nearest_point_indices"] = np.asarray(
-                self.nearest_point_indices, dtype=np.int64
-            )
-        return arrays
-
-    def to_metadata(self) -> dict[str, Any]:
-        return {
-            "num_partial_points": int(np.asarray(self.contact_heatmap_partial).shape[0]),
-            "num_contact_points": int(np.asarray(self.contact_binary_partial).sum()),
-            "projection_threshold_m": self.projection_threshold_m,
-            "has_force": self.contact_force_partial is not None,
-            "metadata": dict(self.metadata),
-        }
-
-
-@dataclass(frozen=True)
 class RolloutMetrics:
     """Backend-independent metrics from one executed gripper candidate."""
 
@@ -645,7 +581,6 @@ class RolloutResult:
     metrics: RolloutMetrics
     camera_trajectory: CameraTrajectory | None = None
     robot_trajectory: RobotStateTrajectory | None = None
-    contact_projection: ContactProjection | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -685,11 +620,6 @@ class RolloutResult:
             "robot_trajectory": (
                 self.robot_trajectory.to_metadata()
                 if self.robot_trajectory is not None
-                else None
-            ),
-            "contact_projection": (
-                self.contact_projection.to_metadata()
-                if self.contact_projection is not None
                 else None
             ),
             "metadata": dict(self.metadata),
@@ -783,55 +713,6 @@ def crop_points_around_gripper(
     )
 
 
-def project_contacts_to_partial_points(
-    *,
-    partial_points_world: FloatArray,
-    contacts: Sequence[ContactRecord],
-    projection_threshold_m: float,
-    force_scale_n: float | None = None,
-) -> ContactProjection:
-    """Project simulator object-side contacts onto visible partial points."""
-
-    _validate_points(partial_points_world, "partial_points_world")
-    if projection_threshold_m < 0.0:
-        raise ValueError(
-            f"projection_threshold_m must be non-negative, got {projection_threshold_m}"
-        )
-    if force_scale_n is not None and force_scale_n <= 0.0:
-        raise ValueError(f"force_scale_n must be positive, got {force_scale_n}")
-
-    points = np.asarray(partial_points_world, dtype=np.float64)
-    heatmap = np.zeros((points.shape[0],), dtype=np.float32)
-    binary = np.zeros((points.shape[0],), dtype=bool)
-    force = np.zeros((points.shape[0],), dtype=np.float32)
-    nearest_indices: list[int] = []
-
-    for contact in contacts:
-        query = np.asarray(contact.object_point_world, dtype=np.float64)
-        distances = np.linalg.norm(points - query[None, :], axis=1)
-        nearest = int(np.argmin(distances))
-        if distances[nearest] > projection_threshold_m:
-            continue
-        nearest_indices.append(nearest)
-        binary[nearest] = True
-        if contact.force_n is not None and force_scale_n is not None:
-            value = min(float(contact.force_n) / force_scale_n, 1.0)
-        else:
-            value = 1.0
-        heatmap[nearest] = max(float(heatmap[nearest]), value)
-        if contact.force_n is not None:
-            force[nearest] = max(float(force[nearest]), float(contact.force_n))
-
-    return ContactProjection(
-        contact_heatmap_partial=heatmap,
-        contact_binary_partial=binary,
-        contact_force_partial=force if any(c.force_n is not None for c in contacts) else None,
-        nearest_point_indices=np.asarray(nearest_indices, dtype=np.int64),
-        projection_threshold_m=float(projection_threshold_m),
-        metadata={"num_input_contacts": len(contacts)},
-    )
-
-
 def _validate_vector3(vector: FloatArray, name: str) -> None:
     array = np.asarray(vector)
     if array.shape != (3,):
@@ -884,5 +765,5 @@ def _contact_summary(contacts: Sequence[ContactRecord]) -> dict[str, Any]:
         "max_force_n": max(forces) if forces else None,
         "first_timestamp_s": min(timestamps) if timestamps else None,
         "last_timestamp_s": max(timestamps) if timestamps else None,
-        "storage": "arrays.npz",
+        "storage": "arrays/contacts.npz",
     }

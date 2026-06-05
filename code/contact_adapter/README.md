@@ -7,8 +7,7 @@ gripper-conditioned hand-adapter data.
 
 - `plan.md`: active project plan and progress checklist.
 - `interfaces/policy.py`: normalized gripper Policy_A input/output contract.
-- `interfaces/sim_backend.py`: simulator backend contract and contact
-  projection utilities.
+- `interfaces/sim_backend.py`: simulator backend contract and rollout records.
 - `backends/vgn_pybullet_backend.py`: VGN/PyBullet simulator backend for the
   first rollout collection loop.
 - `policies/vgn_policy.py`: VGN-to-`PolicyInterface` adapter.
@@ -42,6 +41,16 @@ PYTHONPATH=code MPLCONFIGDIR=/tmp/mplconfig-vgn \
   --seed 7
 ```
 
+Data collection commands live under `scripts/data_collection/`:
+
+- `run_vgn_baseline.py`: runs VGN's native clutter-removal simulator and writes
+  a contact-adapter JSONL manifest beside VGN's own `rounds.csv`, `grasps.csv`,
+  and `scenes/*.npz` logs.
+- `collect_vgn_pybullet_rollout.py`: collects one successful VGN/PyBullet
+  rollout episode with camera trajectory, gripper TCP trajectory, contact
+  events, PNG preview frames, split array shards, and PLY point clouds. Failed
+  grasps are skipped.
+
 Collect one successful VGN/PyBullet rollout episode:
 
 ```bash
@@ -72,12 +81,31 @@ outputs/contact_adapter/vgn_pybullet_smoke/
   episodes.jsonl
   episode_000000/
     episode.json
-    arrays.npz
+    arrays/
+      candidates.npz
+      contacts.npz
+      cameras.npz
+      robot.npz
+      metadata.npz
+    ply/
+      observed_partial_points_world.ply
+      gripper_contact_heatmap_world.ply
     preview.png
     images/top/frame_000000.png
     images/wrist/frame_000000.png
 ```
 
-Useful `arrays.npz` keys include `camera_top_rgb`, `camera_wrist_rgb`,
-`camera_top_depth_m`, `camera_wrist_depth_m`, `camera_top_world_T_camera`, and
-`camera_wrist_world_T_camera`.
+Useful array shards include `arrays/cameras.npz` for top/wrist RGB-D
+trajectories, camera poses, and first-frame observed partial object point clouds
+such as `camera_top_partial_points_world` and
+`camera_wrist_partial_points_world`. These point clouds are filtered by PyBullet
+object segmentation and saved in world coordinates. The merged observed object
+cloud is exported as `ply/observed_partial_points_world.ply`.
+
+`arrays/contacts.npz` stores raw gripper-object contact points as
+`gripper_object_contact_points_world` plus contact timestamps, normals, forces,
+and phases. `ply/gripper_contact_heatmap_world.ply` visualizes those contacts as
+colors on the merged observed partial object cloud. `arrays/robot.npz` stores
+the floating gripper TCP pose, gripper width, and phase trajectory. The
+VGN/PyBullet backend does not load a full Panda arm, so full arm joints are not
+available.
