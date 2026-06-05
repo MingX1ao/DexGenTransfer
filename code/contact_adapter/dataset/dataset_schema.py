@@ -35,6 +35,7 @@ class DatasetExportConfig:
     ply_dir_name: str = "ply"
     camera_rgb_dir_name: str = "top"
     preview_name: str = "preview.png"
+    camera_video_fps_hz: float = 15.0
     observed_partial_points_world_ply_name: str = "observed_partial_points_world.ply"
     gripper_contact_heatmap_world_ply_name: str = "gripper_contact_heatmap_world.ply"
     contact_heatmap_threshold_m: float = 0.01
@@ -73,17 +74,14 @@ class DatasetExportConfig:
     def arrays_dir(self, episode_index: int) -> Path:
         return self.episode_dir(episode_index) / self.arrays_dir_name
 
-    def camera_rgb_dir(self, episode_index: int) -> Path:
-        return self.camera_image_dir(episode_index, self.camera_rgb_dir_name)
-
     def ply_dir(self, episode_index: int) -> Path:
         return self.episode_dir(episode_index) / self.ply_dir_name
 
-    def camera_image_dir(self, episode_index: int, camera_id: str) -> Path:
+    def camera_video_path(self, episode_index: int, camera_id: str) -> Path:
         return (
             self.episode_dir(episode_index)
             / self.image_dir_name
-            / camera_id
+            / f"{camera_id}.mp4"
         )
 
     def preview_path(self, episode_index: int) -> Path:
@@ -134,6 +132,7 @@ class DatasetExportConfig:
             "ply_dir_name": self.ply_dir_name,
             "camera_rgb_dir_name": self.camera_rgb_dir_name,
             "preview_name": self.preview_name,
+            "camera_video_fps_hz": float(self.camera_video_fps_hz),
             "observed_partial_points_world_ply_name": (
                 self.observed_partial_points_world_ply_name
             ),
@@ -199,8 +198,8 @@ class EpisodeRow:
     episode_path: Path
     arrays_dir: Path
     camera_rgb_path: Path | None = None
-    camera_rgb_paths: Mapping[str, Path] = field(default_factory=dict)
-    image_only_rgb_paths: Mapping[str, Path] = field(default_factory=dict)
+    camera_video_paths: Mapping[str, Path] = field(default_factory=dict)
+    image_only_video_paths: Mapping[str, Path] = field(default_factory=dict)
     preview_path: Path | None = None
     point_cloud_paths: Mapping[str, Path] = field(default_factory=dict)
     array_paths: Mapping[str, Path] = field(default_factory=dict)
@@ -252,11 +251,11 @@ class EpisodeRow:
             ),
             "observation.images": {
                 camera_id: path.as_posix()
-                for camera_id, path in self.camera_rgb_paths.items()
+                for camera_id, path in self.camera_video_paths.items()
             },
             "observation.image_only_images": {
                 camera_id: path.as_posix()
-                for camera_id, path in self.image_only_rgb_paths.items()
+                for camera_id, path in self.image_only_video_paths.items()
             },
             "preview_path": (
                 self.preview_path.as_posix() if self.preview_path is not None else None
@@ -291,8 +290,8 @@ class EpisodeExport:
             raise FileExistsError(f"episode directory already exists: {episode_dir}")
         episode_dir.mkdir(parents=True)
         self.arrays.write_shards(config.arrays_dir(self.row.episode_index))
-        _write_camera_rgb_images(config, self.row.episode_index, self.arrays.arrays)
-        _write_image_only_rgb_images(
+        _write_camera_rgb_videos(config, self.row.episode_index, self.arrays.arrays)
+        _write_image_only_rgb_videos(
             config,
             self.row.episode_index,
             self.arrays.image_only_arrays,
@@ -315,17 +314,17 @@ def build_episode_export(
     selected = result.selected_candidate
     episode_dir = Path(config.episode_dir_name(episode_index))
     arrays_dir = episode_dir / config.arrays_dir_name
-    camera_rgb_paths = _camera_rgb_paths(config, episode_dir, arrays.arrays)
-    image_only_rgb_paths = _image_only_rgb_paths(
+    camera_video_paths = _camera_video_paths(config, episode_dir, arrays.arrays)
+    image_only_video_paths = _image_only_video_paths(
         config,
         episode_dir,
         arrays.image_only_arrays,
     )
-    camera_rgb_path = camera_rgb_paths.get(config.camera_rgb_dir_name)
-    if camera_rgb_path is None and camera_rgb_paths:
-        camera_rgb_path = next(iter(camera_rgb_paths.values()))
+    camera_rgb_path = camera_video_paths.get(config.camera_rgb_dir_name)
+    if camera_rgb_path is None and camera_video_paths:
+        camera_rgb_path = next(iter(camera_video_paths.values()))
     preview_path = (
-        episode_dir / config.preview_name if camera_rgb_paths else None
+        episode_dir / config.preview_name if camera_video_paths else None
     )
     point_cloud_paths = _point_cloud_ply_paths(config, episode_dir, arrays.arrays)
     array_paths = _array_paths(
@@ -353,8 +352,8 @@ def build_episode_export(
         episode_path=episode_dir,
         arrays_dir=arrays_dir,
         camera_rgb_path=camera_rgb_path,
-        camera_rgb_paths=camera_rgb_paths,
-        image_only_rgb_paths=image_only_rgb_paths,
+        camera_video_paths=camera_video_paths,
+        image_only_video_paths=image_only_video_paths,
         preview_path=preview_path,
         point_cloud_paths=point_cloud_paths,
         array_paths=array_paths,
@@ -550,7 +549,8 @@ def _write_collection_metadata(config: DatasetExportConfig) -> None:
                 "observation.images.camera": {
                     "dtype": "uint8",
                     "shape": ["T", "H", "W", "C"],
-                    "storage": f"{config.image_dir_name}/<camera_id>/frame_*.png",
+                    "storage": f"{config.image_dir_name}/<camera_id>.mp4",
+                    "fps_hz": float(config.camera_video_fps_hz),
                 },
             },
             "arrays": {
@@ -577,7 +577,7 @@ def _write_collection_metadata(config: DatasetExportConfig) -> None:
     )
 
 
-def _write_camera_rgb_images(
+def _write_camera_rgb_videos(
     config: DatasetExportConfig,
     episode_index: int,
     arrays: Mapping[str, np.ndarray],
@@ -591,11 +591,11 @@ def _write_camera_rgb_images(
             raise ValueError(
                 f"camera {camera_id} rgb must have shape (T, H, W, 3/4), got {rgb.shape}"
             )
-        image_dir = config.camera_image_dir(episode_index, camera_id)
-        image_dir.mkdir(parents=True, exist_ok=True)
-        for frame_index, frame in enumerate(rgb):
-            frame_rgb = np.asarray(frame[..., :3], dtype=np.uint8)
-            Image.fromarray(frame_rgb).save(image_dir / f"frame_{frame_index:06d}.png")
+        _write_rgb_video(
+            config.camera_video_path(episode_index, camera_id),
+            rgb,
+            fps_hz=config.camera_video_fps_hz,
+        )
         if camera_id == config.camera_rgb_dir_name or preview_rgb is None:
             preview_rgb = np.asarray(rgb[-1, ..., :3], dtype=np.uint8)
 
@@ -605,7 +605,7 @@ def _write_camera_rgb_images(
     Image.fromarray(preview).save(config.preview_path(episode_index))
 
 
-def _write_image_only_rgb_images(
+def _write_image_only_rgb_videos(
     config: DatasetExportConfig,
     episode_index: int,
     image_only_arrays: Mapping[str, np.ndarray],
@@ -617,11 +617,33 @@ def _write_image_only_rgb_images(
                 f"image-only camera {camera_id} rgb must have shape "
                 f"(T, H, W, 3/4), got {rgb.shape}"
             )
-        image_dir = config.camera_image_dir(episode_index, camera_id)
-        image_dir.mkdir(parents=True, exist_ok=True)
-        for frame_index, frame in enumerate(rgb):
-            frame_rgb = np.asarray(frame[..., :3], dtype=np.uint8)
-            Image.fromarray(frame_rgb).save(image_dir / f"frame_{frame_index:06d}.png")
+        _write_rgb_video(
+            config.camera_video_path(episode_index, camera_id),
+            rgb,
+            fps_hz=config.camera_video_fps_hz,
+        )
+
+
+def _write_rgb_video(path: Path, rgb: np.ndarray, *, fps_hz: float) -> None:
+    try:
+        import imageio.v2 as imageio
+    except ImportError as exc:
+        raise RuntimeError(
+            "MP4 export requires imageio and imageio-ffmpeg in the active environment"
+        ) from exc
+
+    frames = np.asarray(rgb)
+    if frames.ndim != 4 or frames.shape[-1] not in (3, 4):
+        raise ValueError(f"video frames must have shape (T, H, W, 3/4), got {frames.shape}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    imageio.mimsave(
+        path,
+        [np.asarray(frame[..., :3], dtype=np.uint8) for frame in frames],
+        fps=float(fps_hz),
+        codec="libx264",
+        quality=8,
+        macro_block_size=16,
+    )
 
 
 def _write_point_cloud_plys(
@@ -695,24 +717,24 @@ def split_episode_arrays(
     return {name: values for name, values in shards.items() if values}
 
 
-def _camera_rgb_paths(
+def _camera_video_paths(
     config: DatasetExportConfig,
     episode_dir: Path,
     arrays: Mapping[str, np.ndarray],
 ) -> dict[str, Path]:
     paths: dict[str, Path] = {}
     for camera_id in _camera_rgb_arrays(arrays):
-        paths[camera_id] = episode_dir / config.image_dir_name / camera_id
+        paths[camera_id] = episode_dir / config.image_dir_name / f"{camera_id}.mp4"
     return paths
 
 
-def _image_only_rgb_paths(
+def _image_only_video_paths(
     config: DatasetExportConfig,
     episode_dir: Path,
     image_only_arrays: Mapping[str, np.ndarray],
 ) -> dict[str, Path]:
     return {
-        camera_id: episode_dir / config.image_dir_name / camera_id
+        camera_id: episode_dir / config.image_dir_name / f"{camera_id}.mp4"
         for camera_id in image_only_arrays
     }
 

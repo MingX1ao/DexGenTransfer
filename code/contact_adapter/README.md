@@ -91,8 +91,9 @@ outputs/contact_adapter/vgn_pybullet_smoke/
       observed_partial_points_world.ply
       gripper_contact_heatmap_world.ply
     preview.png
-    images/top/frame_000000.png
-    images/wrist/frame_000000.png
+    images/top.mp4
+    images/wrist.mp4
+    images/overview.mp4  # full-arm image-only inspection view
 ```
 
 ## Data Contract
@@ -108,10 +109,10 @@ Episode-level path fields:
 - `point_clouds`: map for `observed_partial_points_world` and
   `gripper_contact_heatmap_world`.
 - `observation.images`: map from camera id, currently `top` and `wrist`, to the
-  PNG frame directory. These cameras are saved in `arrays/cameras.npz` and may
-  be used for training/point-cloud reconstruction.
+  MP4 video file. These cameras are saved in `arrays/cameras.npz` and may be
+  used for training/point-cloud reconstruction.
 - `observation.image_only_images`: optional map from image-only camera id to a
-  PNG frame directory. In full-arm VGN/PyBullet runs, `overview` is a whole-scene
+  MP4 video file. In full-arm VGN/PyBullet runs, `overview` is a whole-scene
   inspection view. It is not saved in `arrays/cameras.npz`, has no depth/pose or
   partial point cloud arrays, and is not intended for training.
 - `preview_path`: single PNG preview path.
