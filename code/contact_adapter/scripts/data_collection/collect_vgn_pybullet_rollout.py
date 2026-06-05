@@ -162,8 +162,8 @@ def collect_one_rollout_with_policy(
         sim_gui=args.sim_gui,
     )
     config = _reset_config(args, repo_root=repo_root, vgn_repo=vgn_repo)
-    backend.reset(config)
     try:
+        backend.reset(config)
         backend.render_observation(sample_id=args.sample_id)
         prediction = policy.predict(
             backend.build_policy_observation(),

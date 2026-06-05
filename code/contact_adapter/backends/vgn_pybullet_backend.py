@@ -47,6 +47,10 @@ PANDA_FINGER_JOINT_NAMES = ("panda_finger_joint1", "panda_finger_joint2")
 PANDA_FULL_ARM_JOINT_NAMES = PANDA_ARM_JOINT_NAMES + PANDA_FINGER_JOINT_NAMES
 PANDA_FULL_ARM_BASE_POSITION_WORLD = (-0.45, 0.15, 0.0)
 VGN_WORKSPACE_CENTER_WORLD = (0.15, 0.15, 0.05)
+POST_RESET_SETTLE_TIMEOUT_S = 8.0
+POST_RESET_SETTLE_STABLE_S = 0.75
+OBJECT_LINEAR_REST_SPEED_M_S = 0.003
+OBJECT_ANGULAR_REST_SPEED_RAD_S = 0.03
 
 
 class VGNPyBulletBackend:
@@ -158,6 +162,7 @@ class VGNPyBulletBackend:
                 ).resolve()
             self.sim.reset(self.object_count)
             self._object_body_ids = self._current_object_body_ids()
+            self._wait_for_scene_to_settle()
             self._set_static_background_color()
 
     def render_observation(self, *, sample_id: str) -> RenderedObservation:
@@ -624,6 +629,49 @@ class VGNPyBulletBackend:
             for uid, body in sim.world.bodies.items()
             if getattr(body, "name", "") not in setup_names
         }
+
+    def _wait_for_scene_to_settle(self) -> None:
+        sim = self._require_sim()
+        if not self._object_body_ids:
+            return
+        stable_steps_required = max(
+            1,
+            int(np.ceil(POST_RESET_SETTLE_STABLE_S / sim.world.dt)),
+        )
+        max_steps = max(1, int(np.ceil(POST_RESET_SETTLE_TIMEOUT_S / sim.world.dt)))
+        stable_steps = 0
+        last_linear = np.inf
+        last_angular = np.inf
+        for _ in range(max_steps):
+            sim.world.step()
+            last_linear, last_angular = self._object_motion_stats()
+            if (
+                last_linear <= OBJECT_LINEAR_REST_SPEED_M_S
+                and last_angular <= OBJECT_ANGULAR_REST_SPEED_RAD_S
+            ):
+                stable_steps += 1
+                if stable_steps >= stable_steps_required:
+                    return
+            else:
+                stable_steps = 0
+        raise RuntimeError(
+            "objects did not settle before rollout start: "
+            f"max_linear_speed_m_s={last_linear:.6f}, "
+            f"max_angular_speed_rad_s={last_angular:.6f}"
+        )
+
+    def _object_motion_stats(self) -> tuple[float, float]:
+        sim = self._require_sim()
+        max_linear = 0.0
+        max_angular = 0.0
+        for uid in self._object_body_ids:
+            body = sim.world.bodies.get(uid)
+            if body is None:
+                continue
+            linear, angular = body.get_velocity()
+            max_linear = max(max_linear, float(np.linalg.norm(linear)))
+            max_angular = max(max_angular, float(np.linalg.norm(angular)))
+        return max_linear, max_angular
 
     def _camera_extrinsic(self, camera_id: str) -> Any:
         sim = self._require_sim()

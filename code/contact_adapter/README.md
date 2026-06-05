@@ -85,7 +85,7 @@ Collect successful rollout episodes for every object URDF in a folder:
   --max-attempts 500 \
   --workers-per-gpu 4 \
   --gpu-ids 0,1,2,3,4 \
-  --scene pile \
+  --scene packed \
   --object-count 1 \
   --camera-ids top,wrist \
   --background-rgb 70,105,130
