@@ -61,7 +61,7 @@ The detailed data contract is maintained in `code/contact_adapter/README.md`.
 ### 1. Derived Training Dataset Builder
 
 Status: v1 implemented in `dataset/derived_dataset.py` with unified CLI
-`scripts/data_collection/manage_training_dataset.py pipeline`. It has been
+`scripts/manage_training_dataset.py pipeline`. It has been
 smoke-tested on current raw rollout data using
 `/data/home/wjh/miniforge3/envs/contact_adapter/bin/python`.
 

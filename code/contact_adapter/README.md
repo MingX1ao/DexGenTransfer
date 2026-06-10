@@ -5,17 +5,15 @@ gripper-conditioned hand-adapter data.
 
 ## Layout
 
-- `plan.md`: active project plan and progress checklist.
-- `interfaces/policy.py`: normalized gripper Policy_A input/output contract.
-- `interfaces/sim_backend.py`: simulator backend contract and rollout records.
-- `backends/vgn_pybullet_backend.py`: VGN/PyBullet simulator backend for the
-  first rollout collection loop.
-- `policies/vgn_policy.py`: VGN-to-`PolicyInterface` adapter.
-- `dataset/dataset_schema.py`: LeRobot-style episode-directory export schema.
-- `scripts/sim/`: simulation asset and backend utilities.
-- `scripts/data_collection/`: rollout collection and dataset export utilities.
-- `env/`: environment setup notes and dependency files, including AnyGrasp and
-  VGN setup.
+- `interfaces/`: shared contracts for gripper policies, simulator backends, and
+  rollout records.
+- `policies/`: gripper policy adapters, currently VGN.
+- `backends/`: simulator backends, currently VGN/PyBullet.
+- `dataset/`: raw rollout export schema, derived dataset builder, eligibility,
+  and audit utilities.
+- `scripts/`: CLI entry points for asset preparation, rollout collection, and
+  training dataset management.
+- `docs/`: active plan plus environment setup notes and requirement files.
 
 ## Usage Examples
 
@@ -25,7 +23,7 @@ Run package imports from the repository root:
 PYTHONPATH=code python -c "from contact_adapter.interfaces.policy import PolicyInterface"
 ```
 
-Data collection commands live under `scripts/data_collection/`:
+Data collection commands live under `scripts/`:
 
 - `collect_vgn_pybullet_rollout.py`: collects one successful VGN/PyBullet
   rollout episode with camera trajectory, gripper TCP trajectory, contact
@@ -44,7 +42,7 @@ Collect one successful VGN/PyBullet rollout episode with the Panda arm+hand:
 
 ```bash
 /data/home/wjh/miniforge3/envs/vgn/bin/python \
-  code/contact_adapter/scripts/data_collection/collect_vgn_pybullet_rollout.py \
+  code/contact_adapter/scripts/collect_vgn_pybullet_rollout.py \
   --vgn-repo data/githubRepo/vgn \
   --use-full-arm \
   --output-root outputs/contact_adapter \
@@ -61,7 +59,7 @@ Collect successful rollout episodes for every object URDF in a folder:
 
 ```bash
 /data/home/wjh/miniforge3/envs/vgn/bin/python \
-  code/contact_adapter/scripts/data_collection/collect_vgn_pybullet_batch.py \
+  code/contact_adapter/scripts/collect_vgn_pybullet_batch.py \
   --vgn-repo data/githubRepo/vgn \
   --output-root /mnt/ceph3/wjh/outputs/contact_adapter \
   --object-urdf-dir data/HandsAndObejects/object/sim_assets \
@@ -223,7 +221,7 @@ rollout episodes and audit the result:
 
 ```bash
 /data/home/wjh/miniforge3/envs/contact_adapter/bin/python \
-  code/contact_adapter/scripts/data_collection/manage_training_dataset.py \
+  code/contact_adapter/scripts/manage_training_dataset.py \
   pipeline \
   --raw-root /mnt/ceph3/wjh/outputs/contact_adapter/vgn_data_collection \
   --output-root /mnt/ceph3/wjh/outputs/contact_adapter/vgn_derived_local_contact \

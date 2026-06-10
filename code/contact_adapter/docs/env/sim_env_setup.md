@@ -80,12 +80,12 @@ Install core, AnyGrasp runtime, and simulator Python packages:
 
 ```bash
 SKLEARN_ALLOW_DEPRECATED_SKLEARN_PACKAGE_INSTALL=True \
-pip install -r code/contact_adapter/env/requirements/sim.txt
+pip install -r code/contact_adapter/docs/env/requirements/sim.txt
 ```
 
 `graspnetAPI` currently depends on the deprecated PyPI package name `sklearn`.
 The environment variable allows that compatibility package to install. Do not
-replace this with only `scikit-learn` in `env/requirements/sim.txt`; pip will still
+replace this with only `scikit-learn` in `docs/env/requirements/sim.txt`; pip will still
 try to resolve the transitive `sklearn` dependency from `graspnetAPI`.
 
 Install the modified MinkowskiEngine required by AnyGrasp:

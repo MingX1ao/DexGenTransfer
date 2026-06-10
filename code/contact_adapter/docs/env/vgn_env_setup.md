@@ -58,7 +58,7 @@ Install VGN's Python dependencies:
 
 ```bash
 cd /data/home/wjh/Gripper-Hand-Adapter
-pip install -r code/contact_adapter/env/requirements/vgn.txt
+pip install -r code/contact_adapter/docs/env/requirements/vgn.txt
 ```
 
 Install VGN in editable mode:
