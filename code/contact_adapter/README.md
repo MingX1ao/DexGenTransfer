@@ -25,27 +25,8 @@ Run package imports from the repository root:
 PYTHONPATH=code python -c "from contact_adapter.interfaces.policy import PolicyInterface"
 ```
 
-Run a minimal VGN baseline smoke test:
-
-```bash
-PYTHONPATH=code MPLCONFIGDIR=/tmp/mplconfig-vgn \
-/data/home/wjh/miniforge3/envs/vgn/bin/python \
-  code/contact_adapter/scripts/data_collection/run_vgn_baseline.py \
-  --vgn-repo data/githubRepo/vgn \
-  --output-root outputs/contact_adapter/vgn_baseline_smoke \
-  --description smoke \
-  --scene pile \
-  --object-set blocks \
-  --num-objects 1 \
-  --num-rounds 1 \
-  --seed 7
-```
-
 Data collection commands live under `scripts/data_collection/`:
 
-- `run_vgn_baseline.py`: runs VGN's native clutter-removal simulator and writes
-  a contact-adapter JSONL manifest beside VGN's own `rounds.csv`, `grasps.csv`,
-  and `scenes/*.npz` logs.
 - `collect_vgn_pybullet_rollout.py`: collects one successful VGN/PyBullet
   rollout episode with camera trajectory, gripper TCP trajectory, contact
   events, MP4 videos, split array shards, robot joint states, and PLY point
@@ -125,8 +106,8 @@ and `excluded_object_ids`. Objects below the threshold are treated as unsuitable
 for the current gripper policy and are filtered out by the derived dataset
 builder by default. Use `--min-eligible-success-episodes` during batch
 collection to override the default threshold, or run
-`build_object_eligibility.py` on an existing raw collection to regenerate the
-file.
+`manage_training_dataset.py eligibility` on an existing raw collection to
+regenerate the file.
 
 The resulting layout is:
 
@@ -238,24 +219,23 @@ no standalone contact-point PLY.
 ## Derived Training Dataset
 
 Build fixed-size local gripper-frame training samples from completed raw
-rollout episodes:
+rollout episodes and audit the result:
 
 ```bash
 /data/home/wjh/miniforge3/envs/contact_adapter/bin/python \
-  code/contact_adapter/scripts/data_collection/build_derived_training_dataset.py \
-  --raw-root /mnt/ceph3/wjh/outputs/contact_adapter/<collection_id> \
-  --output-root outputs/contact_adapter/derived_local_contact_v0 \
+  code/contact_adapter/scripts/data_collection/manage_training_dataset.py \
+  pipeline \
+  --raw-root /mnt/ceph3/wjh/outputs/contact_adapter/vgn_data_collection \
+  --output-root /mnt/ceph3/wjh/outputs/contact_adapter/vgn_derived_local_contact \
   --label-device cuda \
   --num-points 4096 \
   --overwrite
 ```
 
-The builder reads only rows already present in each raw `episodes.jsonl`, so it
-can be rerun while collection is still ongoing. If
-`<raw-root>/object_eligibility.json` exists, only eligible objects are included.
-Pass `--ignore-object-eligibility` to build from all objects, or
-`--object-eligibility-path` to use a different eligibility file. Output files
-are:
+The `pipeline` command runs object eligibility, derived sample build, and audit
+in one pass. The standalone subcommands `eligibility`, `build`, and `audit` are
+available for debugging or partial reruns. If `<raw-root>/object_eligibility.json`
+exists, only eligible objects are included by default.
 
 Contact label projection supports `--label-device auto|numpy|cpu|cuda|cuda:<id>`.
 The default `auto` uses CUDA when available and otherwise keeps the NumPy CPU
@@ -281,6 +261,7 @@ Key builder parameters:
 derived_local_contact_v0/
   dataset.json
   manifest.jsonl
+  audit_summary.json
   samples/<object_id>/<episode_id>.npz
 ```
 

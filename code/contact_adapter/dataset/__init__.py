@@ -5,6 +5,7 @@ from contact_adapter.dataset.derived_dataset import (
     DerivedDatasetConfig,
     build_derived_dataset,
 )
+from contact_adapter.dataset.derived_audit import audit_dataset
 from contact_adapter.dataset.object_eligibility import (
     OBJECT_ELIGIBILITY_FILENAME,
     OBJECT_ELIGIBILITY_SCHEMA_VERSION,
@@ -37,6 +38,7 @@ __all__ = [
     "build_episode_array_payload",
     "build_episode_export",
     "build_object_eligibility",
+    "audit_dataset",
     "count_successful_episodes",
     "load_eligible_object_ids",
     "write_episode_export",
