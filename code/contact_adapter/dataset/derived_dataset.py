@@ -8,6 +8,10 @@ from typing import Any, Iterable, Mapping
 import numpy as np
 
 from contact_adapter.interfaces.policy import invert_transform, transform_points
+from contact_adapter.dataset.object_eligibility import (
+    OBJECT_ELIGIBILITY_FILENAME,
+    load_eligible_object_ids,
+)
 
 
 DERIVED_SCHEMA_VERSION = "contact_adapter_local_contact_v0"
@@ -17,10 +21,18 @@ DERIVED_SCHEMA_VERSION = "contact_adapter_local_contact_v0"
 class DerivedDatasetConfig:
     raw_root: Path
     output_root: Path
+    object_eligibility_path: Path | None = None
+    ignore_object_eligibility: bool = False
     num_points: int = 2048
     crop_radius_m: float | None = 0.20
     heatmap_sigma_m: float = 0.01
     binary_contact_threshold_m: float = 0.005
+    label_device: str = "auto"
+    label_point_chunk_size: int = 8192
+    label_contact_chunk_size: int = 8192
+    save_compressed: bool = True
+    show_progress: bool = True
+    max_samples: int | None = None
     seed: int = 0
     val_ratio: float = 0.1
     test_ratio: float = 0.1
@@ -28,7 +40,22 @@ class DerivedDatasetConfig:
 
 
 def build_derived_dataset(config: DerivedDatasetConfig) -> dict[str, Any]:
-    rows = list(iter_raw_episode_rows(config.raw_root))
+    eligible_object_ids = resolve_eligible_object_ids(config)
+    rows = list(
+        iter_raw_episode_rows(
+            config.raw_root,
+            eligible_object_ids=eligible_object_ids,
+        )
+    )
+    if config.max_samples is not None:
+        if config.max_samples <= 0:
+            raise ValueError("max_samples must be positive when set")
+        rows = rows[: int(config.max_samples)]
+    label_computer = ContactLabelComputer(
+        device_request=config.label_device,
+        point_chunk_size=config.label_point_chunk_size,
+        contact_chunk_size=config.label_contact_chunk_size,
+    )
     split_by_object = make_object_splits(
         [str(row["object_id"]) for row in rows],
         val_ratio=config.val_ratio,
@@ -46,47 +73,59 @@ def build_derived_dataset(config: DerivedDatasetConfig) -> dict[str, Any]:
 
     written = 0
     skipped = 0
-    with manifest_path.open("a", encoding="utf-8") as manifest:
-        for index, row in enumerate(rows):
-            rng = np.random.default_rng(config.seed + index)
-            try:
-                sample = build_derived_sample(row, config=config, rng=rng)
-            except ValueError:
-                skipped += 1
-                continue
+    with sample_progress(rows, enabled=config.show_progress) as progress:
+        with manifest_path.open("a", encoding="utf-8") as manifest:
+            for index, row in enumerate(progress):
+                rng = np.random.default_rng(config.seed + index)
+                try:
+                    sample = build_derived_sample(
+                        row,
+                        config=config,
+                        rng=rng,
+                        label_computer=label_computer,
+                    )
+                except ValueError:
+                    skipped += 1
+                    set_progress_postfix(progress, written=written, skipped=skipped)
+                    continue
 
-            object_id = str(row["object_id"])
-            sample_rel_path = (
-                Path("samples")
-                / _safe_name(object_id)
-                / f"{_safe_name(str(row['episode_id']))}.npz"
-            )
-            sample_path = config.output_root / sample_rel_path
-            sample_path.parent.mkdir(parents=True, exist_ok=True)
-            if sample_path.exists() and not config.overwrite:
-                raise FileExistsError(f"sample already exists: {sample_path}")
-            np.savez_compressed(sample_path, **sample.arrays)
-
-            manifest.write(
-                json.dumps(
-                    {
-                        "sample_path": sample_rel_path.as_posix(),
-                        "split": split_by_object[object_id],
-                        "object_id": object_id,
-                        "source_collection": row["_collection_root"].name,
-                        "source_episode": row["episode_path"],
-                        "source_manifest_row": int(row["_row_index"]),
-                        "num_points": int(config.num_points),
-                        "num_raw_points": int(sample.metadata["num_raw_points"]),
-                        "num_cropped_points": int(sample.metadata["num_cropped_points"]),
-                        "num_contacts": int(sample.metadata["num_contacts"]),
-                        "success": bool(row.get("success", True)),
-                    },
-                    sort_keys=True,
+                object_id = str(row["object_id"])
+                sample_rel_path = (
+                    Path("samples")
+                    / _safe_name(object_id)
+                    / f"{_safe_name(str(row['episode_id']))}.npz"
                 )
-                + "\n"
-            )
-            written += 1
+                sample_path = config.output_root / sample_rel_path
+                sample_path.parent.mkdir(parents=True, exist_ok=True)
+                if sample_path.exists() and not config.overwrite:
+                    raise FileExistsError(f"sample already exists: {sample_path}")
+                write_sample_npz(
+                    sample_path,
+                    sample.arrays,
+                    compressed=config.save_compressed,
+                )
+
+                manifest.write(
+                    json.dumps(
+                        {
+                            "sample_path": sample_rel_path.as_posix(),
+                            "split": split_by_object[object_id],
+                            "object_id": object_id,
+                            "source_collection": row["_collection_root"].name,
+                            "source_episode": row["episode_path"],
+                            "source_manifest_row": int(row["_row_index"]),
+                            "num_points": int(config.num_points),
+                            "num_raw_points": int(sample.metadata["num_raw_points"]),
+                            "num_cropped_points": int(sample.metadata["num_cropped_points"]),
+                            "num_contacts": int(sample.metadata["num_contacts"]),
+                            "success": bool(row.get("success", True)),
+                        },
+                        sort_keys=True,
+                    )
+                    + "\n"
+                )
+                written += 1
+                set_progress_postfix(progress, written=written, skipped=skipped)
 
     dataset_metadata = {
         "schema_version": DERIVED_SCHEMA_VERSION,
@@ -97,6 +136,20 @@ def build_derived_dataset(config: DerivedDatasetConfig) -> dict[str, Any]:
         "crop_radius_m": config.crop_radius_m,
         "heatmap_sigma_m": float(config.heatmap_sigma_m),
         "binary_contact_threshold_m": float(config.binary_contact_threshold_m),
+        "label_backend": label_computer.backend,
+        "label_device": label_computer.device_label,
+        "label_point_chunk_size": int(config.label_point_chunk_size),
+        "label_contact_chunk_size": int(config.label_contact_chunk_size),
+        "save_compressed": bool(config.save_compressed),
+        "max_samples": config.max_samples,
+        "object_eligibility_path": (
+            resolved_object_eligibility_path(config).as_posix()
+            if eligible_object_ids is not None
+            else None
+        ),
+        "num_eligible_objects": (
+            len(eligible_object_ids) if eligible_object_ids is not None else None
+        ),
         "splits": _split_counts(split_by_object),
         "split_by_object": split_by_object,
     }
@@ -115,6 +168,7 @@ def build_derived_sample(
     *,
     config: DerivedDatasetConfig,
     rng: np.random.Generator,
+    label_computer: "ContactLabelComputer | None" = None,
 ) -> DerivedSample:
     world_T_gripper = np.asarray(row["world_T_gripper"], dtype=np.float32)
     gripper_T_world = invert_transform(world_T_gripper).astype(np.float32)
@@ -140,7 +194,8 @@ def build_derived_sample(
     colors = colors[indices]
     source_ids = source_ids[indices]
 
-    heatmap, binary = contact_labels(
+    label_computer = label_computer or ContactLabelComputer(config.label_device)
+    heatmap, binary = label_computer.compute(
         points_world,
         contacts_world,
         sigma_m=config.heatmap_sigma_m,
@@ -182,17 +237,46 @@ def build_derived_sample(
     )
 
 
-def iter_raw_episode_rows(raw_root: Path) -> Iterable[dict[str, Any]]:
+def iter_raw_episode_rows(
+    raw_root: Path,
+    *,
+    eligible_object_ids: set[str] | None = None,
+) -> Iterable[dict[str, Any]]:
     for manifest_path in sorted(raw_root.glob("*/episodes.jsonl")):
         collection_root = manifest_path.parent
+        if (
+            eligible_object_ids is not None
+            and collection_root.name not in eligible_object_ids
+        ):
+            continue
         with manifest_path.open("r", encoding="utf-8") as handle:
             for row_index, line in enumerate(handle):
                 if not line.strip():
                     continue
                 row = json.loads(line)
+                if (
+                    eligible_object_ids is not None
+                    and str(row.get("object_id", "")) not in eligible_object_ids
+                ):
+                    continue
                 row["_collection_root"] = collection_root
                 row["_row_index"] = row_index
                 yield row
+
+
+def resolve_eligible_object_ids(config: DerivedDatasetConfig) -> set[str] | None:
+    if config.ignore_object_eligibility:
+        return None
+    path = resolved_object_eligibility_path(config)
+    if not path.exists():
+        return None
+    return load_eligible_object_ids(path)
+
+
+def resolved_object_eligibility_path(config: DerivedDatasetConfig) -> Path:
+    return config.object_eligibility_path or (
+        config.raw_root / OBJECT_ELIGIBILITY_FILENAME
+    )
 
 
 def load_partial_points(row: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -244,6 +328,21 @@ def contact_labels(
     sigma_m: float,
     binary_threshold_m: float,
 ) -> tuple[np.ndarray, np.ndarray]:
+    return contact_labels_numpy(
+        points_world,
+        contacts_world,
+        sigma_m=sigma_m,
+        binary_threshold_m=binary_threshold_m,
+    )
+
+
+def contact_labels_numpy(
+    points_world: np.ndarray,
+    contacts_world: np.ndarray,
+    *,
+    sigma_m: float,
+    binary_threshold_m: float,
+) -> tuple[np.ndarray, np.ndarray]:
     if contacts_world.shape[0] == 0:
         zeros = np.zeros((points_world.shape[0],), dtype=np.float32)
         return zeros, zeros
@@ -256,6 +355,191 @@ def contact_labels(
     heatmap = np.exp(-(nearest_sq / float(sigma_m * sigma_m))).astype(np.float32)
     binary = (nearest <= float(binary_threshold_m)).astype(np.float32)
     return heatmap, binary
+
+
+class ContactLabelComputer:
+    def __init__(
+        self,
+        device_request: str = "auto",
+        *,
+        point_chunk_size: int = 8192,
+        contact_chunk_size: int = 8192,
+    ) -> None:
+        if point_chunk_size <= 0:
+            raise ValueError("point_chunk_size must be positive")
+        if contact_chunk_size <= 0:
+            raise ValueError("contact_chunk_size must be positive")
+        self.point_chunk_size = int(point_chunk_size)
+        self.contact_chunk_size = int(contact_chunk_size)
+        self._torch = None
+        self._device = None
+        self.backend = "numpy"
+        self.device_label = "numpy"
+        self._resolve_device(device_request)
+
+    def compute(
+        self,
+        points_world: np.ndarray,
+        contacts_world: np.ndarray,
+        *,
+        sigma_m: float,
+        binary_threshold_m: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if self.backend == "torch":
+            return self._compute_torch(
+                points_world,
+                contacts_world,
+                sigma_m=sigma_m,
+                binary_threshold_m=binary_threshold_m,
+            )
+        return contact_labels_numpy(
+            points_world,
+            contacts_world,
+            sigma_m=sigma_m,
+            binary_threshold_m=binary_threshold_m,
+        )
+
+    def _resolve_device(self, device_request: str) -> None:
+        request = str(device_request).strip().lower()
+        if request in ("", "auto"):
+            torch = _try_import_torch()
+            if torch is None or not bool(torch.cuda.is_available()):
+                return
+            self._set_torch_device(torch, "cuda")
+            return
+        if request in ("numpy", "np"):
+            return
+
+        torch = _try_import_torch()
+        if torch is None:
+            if request == "cpu":
+                return
+            raise RuntimeError(f"torch is required for label_device={device_request}")
+        if request.startswith("cuda") and not bool(torch.cuda.is_available()):
+            raise RuntimeError(
+                f"label_device={device_request} was requested, but torch CUDA is not available"
+            )
+        if request == "cpu" or request.startswith("cuda"):
+            self._set_torch_device(torch, request)
+            return
+        raise ValueError(
+            "label_device must be one of auto, numpy, cpu, cuda, or cuda:<index>; "
+            f"got {device_request}"
+        )
+
+    def _set_torch_device(self, torch: Any, device_label: str) -> None:
+        self._torch = torch
+        self._device = torch.device(device_label)
+        self.backend = "torch"
+        self.device_label = str(self._device)
+
+    def _compute_torch(
+        self,
+        points_world: np.ndarray,
+        contacts_world: np.ndarray,
+        *,
+        sigma_m: float,
+        binary_threshold_m: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if contacts_world.shape[0] == 0:
+            zeros = np.zeros((points_world.shape[0],), dtype=np.float32)
+            return zeros, zeros
+        torch = self._torch
+        if torch is None or self._device is None:
+            raise RuntimeError("torch label backend was not initialized")
+
+        points_np = np.ascontiguousarray(points_world, dtype=np.float32)
+        contacts_np = np.ascontiguousarray(contacts_world, dtype=np.float32)
+        with torch.no_grad():
+            points = torch.as_tensor(points_np, device=self._device)
+            contacts = torch.as_tensor(contacts_np, device=self._device)
+            nearest = torch.full(
+                (points.shape[0],),
+                float("inf"),
+                dtype=torch.float32,
+                device=self._device,
+            )
+            for p_start in range(0, points.shape[0], self.point_chunk_size):
+                p_stop = min(p_start + self.point_chunk_size, points.shape[0])
+                p_chunk = points[p_start:p_stop]
+                chunk_nearest = torch.full(
+                    (p_chunk.shape[0],),
+                    float("inf"),
+                    dtype=torch.float32,
+                    device=self._device,
+                )
+                for c_start in range(0, contacts.shape[0], self.contact_chunk_size):
+                    c_stop = min(c_start + self.contact_chunk_size, contacts.shape[0])
+                    distance = torch.cdist(p_chunk, contacts[c_start:c_stop])
+                    chunk_nearest = torch.minimum(
+                        chunk_nearest,
+                        torch.min(distance, dim=1).values,
+                    )
+                nearest[p_start:p_stop] = chunk_nearest
+            nearest_sq = nearest * nearest
+            heatmap = torch.exp(
+                -(nearest_sq / float(sigma_m * sigma_m))
+            ).to("cpu").numpy()
+            binary = (
+                (nearest <= float(binary_threshold_m))
+                .to(torch.float32)
+                .to("cpu")
+                .numpy()
+            )
+        return heatmap.astype(np.float32), binary.astype(np.float32)
+
+
+def _try_import_torch() -> Any | None:
+    try:
+        import torch
+    except ImportError:
+        return None
+    return torch
+
+
+def write_sample_npz(
+    path: Path,
+    arrays: Mapping[str, np.ndarray],
+    *,
+    compressed: bool,
+) -> None:
+    if compressed:
+        np.savez_compressed(path, **arrays)
+    else:
+        np.savez(path, **arrays)
+
+
+class _NoOpProgress:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = rows
+
+    def __enter__(self) -> "_NoOpProgress":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def __iter__(self) -> Iterable[dict[str, Any]]:
+        return iter(self.rows)
+
+
+def sample_progress(
+    rows: list[dict[str, Any]],
+    *,
+    enabled: bool,
+):
+    if not enabled:
+        return _NoOpProgress(rows)
+    try:
+        from tqdm import tqdm
+    except ImportError:
+        return _NoOpProgress(rows)
+    return tqdm(rows, desc="derived samples", total=len(rows), unit="sample")
+
+
+def set_progress_postfix(progress: Any, *, written: int, skipped: int) -> None:
+    if hasattr(progress, "set_postfix"):
+        progress.set_postfix(written=written, skipped=skipped)
 
 
 def sample_indices(

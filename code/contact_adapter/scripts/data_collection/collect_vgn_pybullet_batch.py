@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import math
 import multiprocessing as mp
 import os
 import queue
@@ -25,6 +26,10 @@ from collect_vgn_pybullet_rollout import (
     resolve_model_path,
     resolve_object_id,
     resolve_object_urdfs,
+)
+from contact_adapter.dataset.object_eligibility import (
+    ObjectEligibilityConfig,
+    build_object_eligibility,
 )
 from contact_adapter.policies.vgn_policy import VGNPolicy
 from tqdm import tqdm
@@ -78,6 +83,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Comma-separated GPU ids assigned round-robin to workers, e.g. 0,1,2,3.",
     )
+    parser.add_argument(
+        "--object-eligibility-path",
+        type=Path,
+        default=None,
+        help=(
+            "Path for object eligibility JSON. Defaults to "
+            "<output-root>/object_eligibility.json."
+        ),
+    )
+    parser.add_argument(
+        "--min-eligible-success-episodes",
+        type=int,
+        default=None,
+        help=(
+            "Minimum successful episodes for an object to be eligible for "
+            "current testing/dataset builds. Defaults to ceil(num-success / 2)."
+        ),
+    )
     return parser
 
 
@@ -114,8 +137,15 @@ def main() -> None:
 
     total_saved = sum(int(result["saved"]) for result in results)
     failures = [result for result in results if not result["ok"]]
+    eligibility = _write_object_eligibility(args)
     tqdm.write(
         f"Done. Saved {total_saved} successful episodes across {len(jobs)} objects."
+    )
+    tqdm.write(
+        "Object eligibility: "
+        f"{eligibility['num_eligible_objects']} eligible, "
+        f"{eligibility['num_excluded_objects']} excluded, "
+        f"min_success={eligibility['min_success_episodes']}"
     )
     if failures:
         messages = [_failure_message(result, args.num_success) for result in failures]
@@ -136,6 +166,11 @@ def _validate_args(args: argparse.Namespace) -> int:
         raise ValueError("--workers-per-gpu must be positive")
     if args.object_urdf_dir is not None and args.object_id is not None:
         raise ValueError("--object-id cannot be used with --object-urdf-dir")
+    if (
+        args.min_eligible_success_episodes is not None
+        and args.min_eligible_success_episodes <= 0
+    ):
+        raise ValueError("--min-eligible-success-episodes must be positive")
     return int(max_attempts)
 
 
@@ -508,6 +543,25 @@ def _sample_id(prefix: str, object_id: str | None, seed: int) -> str:
     if object_id:
         return f"{prefix}_{object_id}_{seed:010d}"
     return f"{prefix}_{seed:010d}"
+
+
+def _write_object_eligibility(args: argparse.Namespace) -> dict[str, Any]:
+    min_success = (
+        int(args.min_eligible_success_episodes)
+        if args.min_eligible_success_episodes is not None
+        else int(math.ceil(float(args.num_success) / 2.0))
+    )
+    config = ObjectEligibilityConfig(
+        raw_root=args.output_root.resolve(),
+        output_path=(
+            args.object_eligibility_path.resolve()
+            if args.object_eligibility_path is not None
+            else None
+        ),
+        min_success_episodes=min_success,
+        target_success_episodes=int(args.num_success),
+    )
+    return build_object_eligibility(config)
 
 
 if __name__ == "__main__":

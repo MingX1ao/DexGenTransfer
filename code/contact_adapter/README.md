@@ -54,7 +54,10 @@ Data collection commands live under `scripts/data_collection/`:
 - `collect_vgn_pybullet_batch.py`: repeats the same rollout collection until a
   requested number of successful episodes has been saved for each object. When
   an object URDF directory is provided, each URDF gets its own collection named
-  by that URDF's object id.
+  by that URDF's object id. At the end of a batch run, it writes
+  `object_eligibility.json` under the output root. By default, an object is
+  eligible for current testing and dataset builds when it has at least
+  `ceil(--num-success / 2)` successful episodes.
 
 Collect one successful VGN/PyBullet rollout episode with the Panda arm+hand:
 
@@ -110,6 +113,20 @@ camera that follows the gripper TCP, and an image-only overview camera for
 checking the whole arm. Add `--hand-only` only for hand-only debug collection.
 The background color is gray so white objects remain visible in headless
 exports.
+
+Batch collection also writes:
+
+```text
+outputs/contact_adapter/object_eligibility.json
+```
+
+This file records each object's successful episode count, `eligible_object_ids`,
+and `excluded_object_ids`. Objects below the threshold are treated as unsuitable
+for the current gripper policy and are filtered out by the derived dataset
+builder by default. Use `--min-eligible-success-episodes` during batch
+collection to override the default threshold, or run
+`build_object_eligibility.py` on an existing raw collection to regenerate the
+file.
 
 The resulting layout is:
 
@@ -226,14 +243,39 @@ rollout episodes:
 ```bash
 /data/home/wjh/miniforge3/envs/contact_adapter/bin/python \
   code/contact_adapter/scripts/data_collection/build_derived_training_dataset.py \
-  --raw-root /mnt/ceph3/wjh/outputs/contact_adapter \
+  --raw-root /mnt/ceph3/wjh/outputs/contact_adapter/<collection_id> \
   --output-root outputs/contact_adapter/derived_local_contact_v0 \
-  --num-points 2048 \
+  --label-device cuda \
+  --num-points 4096 \
   --overwrite
 ```
 
 The builder reads only rows already present in each raw `episodes.jsonl`, so it
-can be rerun while collection is still ongoing. Output files are:
+can be rerun while collection is still ongoing. If
+`<raw-root>/object_eligibility.json` exists, only eligible objects are included.
+Pass `--ignore-object-eligibility` to build from all objects, or
+`--object-eligibility-path` to use a different eligibility file. Output files
+are:
+
+Contact label projection supports `--label-device auto|numpy|cpu|cuda|cuda:<id>`.
+The default `auto` uses CUDA when available and otherwise keeps the NumPy CPU
+path. Use `--no-compress` when build speed is more important than smaller sample
+files.
+
+Key builder parameters:
+
+- `--num-points 4096`: fixed points per sample after cropping. More points keep
+  more geometry but cost more memory and label time.
+- `--crop-radius-m 0.20`: gripper-frame crop radius in meters. Keeps training
+  local to the selected grasp.
+- `--heatmap-sigma-m 0.01`: soft contact label width for
+  `exp(-d^2 / sigma^2)`.
+- `--binary-contact-threshold-m 0.005`: hard contact label threshold in meters.
+- `--label-point-chunk-size 8192` and `--label-contact-chunk-size 8192`: bound
+  nearest-neighbor distance chunks; lower them if GPU memory is tight.
+- `--no-compress`: faster `.npz` writes, larger files.
+- `--val-ratio 0.1`, `--test-ratio 0.1`, `--seed 0`: object-held-out split.
+- `--max-samples`: smoke-test cap.
 
 ```text
 derived_local_contact_v0/

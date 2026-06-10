@@ -5,6 +5,14 @@ from contact_adapter.dataset.derived_dataset import (
     DerivedDatasetConfig,
     build_derived_dataset,
 )
+from contact_adapter.dataset.object_eligibility import (
+    OBJECT_ELIGIBILITY_FILENAME,
+    OBJECT_ELIGIBILITY_SCHEMA_VERSION,
+    ObjectEligibilityConfig,
+    build_object_eligibility,
+    count_successful_episodes,
+    load_eligible_object_ids,
+)
 from contact_adapter.dataset.dataset_schema import (
     DatasetExportConfig,
     EpisodeArrayPayload,
@@ -22,8 +30,14 @@ __all__ = [
     "EpisodeArrayPayload",
     "EpisodeExport",
     "EpisodeRow",
+    "OBJECT_ELIGIBILITY_FILENAME",
+    "OBJECT_ELIGIBILITY_SCHEMA_VERSION",
+    "ObjectEligibilityConfig",
     "build_derived_dataset",
     "build_episode_array_payload",
     "build_episode_export",
+    "build_object_eligibility",
+    "count_successful_episodes",
+    "load_eligible_object_ids",
     "write_episode_export",
 ]
