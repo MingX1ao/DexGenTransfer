@@ -287,3 +287,40 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/contact_adapter/bin/python \
 
 The loss target can be `heatmap` or `binary`; validation AUPRC/top-k metrics use
 the binary contact labels.
+
+## Contact Map Evaluation
+
+Evaluate a trained ContactCVAE checkpoint on object-held-out derived samples:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/contact_adapter/bin/python \
+  code/contact_adapter/scripts/evaluate_contact_cvae_baseline.py \
+  --checkpoint outputs/contact_adapter/train_contact_cvae_baseline/<run_id>/best.pt \
+  --dataset-root /mnt/ceph3/wjh/outputs/contact_adapter/vgn_derived_local_contact \
+  --output-root outputs/contact_adapter/eval_contact_cvae_baseline \
+  --splits val test \
+  --decode-mode prior-mean \
+  --batch-size 16 \
+  --num-workers 4 \
+  --export-visualizations 24 \
+  --device cuda
+```
+
+`prior-mean` is the label-free generator path intended for policy use.
+`posterior` is also available as a reconstruction diagnostic because it uses
+the target contact label. The evaluator infers the output run id from the
+checkpoint parent directory, so
+`train_contact_cvae_baseline/<run_id>/best.pt` writes under
+`eval_contact_cvae_baseline/<run_id>/`.
+
+The evaluator writes `summary.json`, `by_split.json`, `by_object.json`,
+`prediction_manifest.jsonl`, per-sample prediction `.npz` files, and a small
+set of PLY visualizations comparing predicted and target heatmaps in the world
+frame. Visualization export is object-balanced: each object contributes at most
+one episode, so `--export-visualizations 24` means up to 24 different objects.
+Each visualization directory contains `predicted_heatmap_world.ply`,
+`target_heatmap_world.ply`, and `metadata.json`.
+
+If running from a restricted sandbox where PyTorch DataLoader workers cannot
+open multiprocessing sockets, set `--num-workers 0`. The output contract is the
+same; only data loading is single-process.

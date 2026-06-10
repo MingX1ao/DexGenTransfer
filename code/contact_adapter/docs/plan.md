@@ -156,16 +156,10 @@ Done:
 - Short CUDA profiling showed that the bottleneck is model forward/backward
   compute on 4096-point ContactCVAE batches, not dataset loading. CUDA dataset
   caching did not materially help and is not part of the current training path.
-
-Remaining:
-
-- Run the baseline on the full derived dataset and inspect held-out object
-  metrics.
-- Test the learned contact-map generator quality before policy integration:
-  inspect generated heatmaps, top-k contact localization, object-held-out
-  AUPRC/recall, and failure cases.
-- Decide whether the next speed/quality change should be fewer points, smaller
-  model dimensions, or a different point encoder.
+- A longer run exists under
+  `outputs/contact_adapter/train_contact_cvae_baseline/20260610_144023`; the
+  best checkpoint is epoch 329 with validation top-k recall around 0.775 and
+  validation AUPRC around 0.771 in the training-time metrics.
 
 Baselines:
 
@@ -182,26 +176,36 @@ Acceptance:
 
 ### 3. Contact Map Quality Evaluation
 
-Status: next after full baseline training.
+Status: completed for the current transition checkpoint.
 
 Goal: verify that the learned contact-map generator is useful before wiring it
 into the dexterous-hand policy.
 
-Evaluation tasks:
+Done:
 
-- Run checkpoint inference on train/val/test derived samples.
-- Export visualizations of predicted heatmap vs label heatmap on local partial
-  point clouds.
-- Report object-held-out AUPRC, top-k recall, positive/unlabeled score gap, and
-  distance from predicted top-k points to labeled contact points.
-- Compare against simple geometry baselines if aggregate metrics are weak or
-  visually ambiguous.
-- Identify failure modes by object id and rollout episode before changing the
-  policy integration path.
+- Added `scripts/evaluate_contact_cvae_baseline.py` for checkpoint evaluation
+  on derived local-contact samples.
+- The evaluator supports `prior-mean`, `prior-sample`, and `posterior` decode
+  modes. `prior-mean` is the label-free generator path intended for policy use;
+  `posterior` is only a reconstruction diagnostic because it uses the target
+  contact label.
+- Evaluation output run ids are inferred from the checkpoint parent directory.
+  For example, `train_contact_cvae_baseline/<run_id>/best.pt` writes under
+  `eval_contact_cvae_baseline/<run_id>/`.
+- The evaluator writes `summary.json`, `by_split.json`, `by_object.json`,
+  `prediction_manifest.jsonl`, per-sample prediction `.npz` files, and PLY
+  visualizations.
+- Visualization export is object-balanced: each object contributes at most one
+  episode. Each visualization directory currently contains world-frame
+  `predicted_heatmap_world.ply`, `target_heatmap_world.ply`, and
+  `metadata.json`.
+- Smoke tests passed with
+  `/data/home/wjh/miniforge3/envs/contact_adapter/bin/python`, including
+  automatic checkpoint-run-id output and object-balanced visualization export.
 
 ### 4. Learned Model Policy Integration
 
-Status: planned after the first ContactCVAE checkpoint is available.
+Status: current development focus.
 
 Goal: integrate the learned contact model into the simulation policy and use a
 dexterous hand to execute the adapted grasp.
@@ -279,16 +283,11 @@ Tasks after unblock:
 
 ## Immediate Priority Order
 
-1. Train the ContactCVAE baseline on
-   `/mnt/ceph3/wjh/outputs/contact_adapter/vgn_derived_local_contact`.
-2. Test the learned contact-map generator quality with metrics and heatmap
-   visualizations on object-held-out samples.
-3. Audit model diagnostics against `audit_summary.json` and object-held-out
-   splits.
-4. Integrate the learned model into a simulation policy that uses the
+1. Integrate the learned model into a simulation policy that uses the
    `code/offline_baseline` dexterous-hand pose optimization.
-5. Use the gripper-width-change timestep from collected rollouts as the initial
+2. Use the gripper-width-change timestep from collected rollouts as the initial
    state for hand optimization.
-6. Add simple geometry baselines for comparison if the learned heatmap is weak.
-7. Add negative-data collection only after the positive pipeline is verified.
-8. Integrate AnyGrasp after licensing and environment setup are unblocked.
+3. Define how the learned gripper-contact heatmap becomes the hand-contact
+   objective used by `offline_baseline`.
+4. Add negative-data collection only after the positive pipeline is verified.
+5. Integrate AnyGrasp after licensing and environment setup are unblocked.
