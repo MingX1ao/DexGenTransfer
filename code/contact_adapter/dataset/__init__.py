@@ -14,6 +14,10 @@ from contact_adapter.dataset.object_eligibility import (
     count_successful_episodes,
     load_eligible_object_ids,
 )
+from contact_adapter.dataset.training_dataset import (
+    ContactAdapterTrainingDataset,
+    build_dataloader,
+)
 from contact_adapter.dataset.dataset_schema import (
     DatasetExportConfig,
     EpisodeArrayPayload,
@@ -34,10 +38,12 @@ __all__ = [
     "OBJECT_ELIGIBILITY_FILENAME",
     "OBJECT_ELIGIBILITY_SCHEMA_VERSION",
     "ObjectEligibilityConfig",
+    "ContactAdapterTrainingDataset",
     "build_derived_dataset",
     "build_episode_array_payload",
     "build_episode_export",
     "build_object_eligibility",
+    "build_dataloader",
     "audit_dataset",
     "count_successful_episodes",
     "load_eligible_object_ids",

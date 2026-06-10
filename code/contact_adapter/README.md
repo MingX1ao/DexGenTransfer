@@ -266,3 +266,24 @@ derived_local_contact_v0/
 Each sample stores `partial_points_world`, `partial_points_gripper`,
 `point_features`, `contact_label_heatmap`, `contact_label_binary`,
 `gripper_state`, `world_T_gripper`, candidate score/rank, and success.
+
+Main batch tensors are `input_features` `(B, N, 8)`, `points` `(B, N, 3)`,
+`gripper_state` `(B, 25)`, `target_heatmap` `(B, N)`, and `target_binary`
+`(B, N)`.
+
+## Training Baseline
+
+The first training baseline reuses
+`code/dense_contact/utils/models/contact_cvae.py`:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/contact_adapter/bin/python \
+  code/contact_adapter/scripts/train_contact_cvae_baseline.py \
+  --dataset-root /mnt/ceph3/wjh/outputs/contact_adapter/vgn_derived_local_contact \
+  --output-root outputs/contact_adapter/train_contact_cvae_baseline \
+  --target-kind heatmap \
+  --device cuda
+```
+
+The loss target can be `heatmap` or `binary`; validation AUPRC/top-k metrics use
+the binary contact labels.

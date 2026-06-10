@@ -111,15 +111,17 @@ Done:
 - Full current derived dataset exists at
   `/mnt/ceph3/wjh/outputs/contact_adapter/vgn_derived_local_contact`: 6041
   samples, 61 objects, 4096 points per sample, 0 bad samples in audit.
+- PyTorch training loader is implemented in `dataset/training_dataset.py`.
+  Smoke test verified batch shapes: `input_features (B, 4096, 8)`,
+  `gripper_state (B, 25)`, and labels `(B, 4096)`.
 
 Remaining:
 
-- Add a minimal PyTorch `Dataset` loader when training starts.
 - Add a small sample viewer/debug export if label quality needs inspection.
 
 ### 2. First Gripper-Policy Contact Predictor
 
-Status: not started.
+Status: first baseline training entry point implemented.
 
 Goal: learn where the original gripper policy will contact the visible object
 surface from local partial geometry and gripper state.
@@ -127,10 +129,10 @@ surface from local partial geometry and gripper state.
 Initial model:
 
 ```text
-PointNet/PointNet++ style encoder
-  input: partial_points_gripper + point_features + gripper_state
-  output: per-point gripper contact heatmap
-  optional output: contact/success confidence
+dense_contact ContactCVAEPointNet baseline
+  input: partial_points_gripper
+  train target: contact heatmap or binary contact label
+  eval target: binary contact label for AUPRC/top-k diagnostics
 ```
 
 Training:
@@ -140,6 +142,30 @@ Training:
 - Compare heatmap losses with several projection thresholds/sigmas.
 - Track contact AUPRC/top-k, distance from predicted top-k points to contact
   points, and calibration if confidence is added.
+
+Done:
+
+- Added `scripts/train_contact_cvae_baseline.py`, reusing
+  `code/dense_contact/utils/models/contact_cvae.py` and the dense_contact CVAE
+  loss/diagnostics.
+- Training runs use timestamp-style `run_id` directories and keep stdout brief;
+  full metrics are written to `metrics.jsonl` and `summary.json`.
+- Smoke test completed on the derived dataset with a tiny model and two
+  train/validation samples. Checkpoints, `metrics.jsonl`, and `summary.json`
+  are written.
+- Short CUDA profiling showed that the bottleneck is model forward/backward
+  compute on 4096-point ContactCVAE batches, not dataset loading. CUDA dataset
+  caching did not materially help and is not part of the current training path.
+
+Remaining:
+
+- Run the baseline on the full derived dataset and inspect held-out object
+  metrics.
+- Test the learned contact-map generator quality before policy integration:
+  inspect generated heatmaps, top-k contact localization, object-held-out
+  AUPRC/recall, and failure cases.
+- Decide whether the next speed/quality change should be fewer points, smaller
+  model dimensions, or a different point encoder.
 
 Baselines:
 
@@ -154,7 +180,52 @@ Acceptance:
 - Failures or weak labels are visible in diagnostics, not hidden by aggregate
   metrics.
 
-### 3. Negative Data And Critic Data
+### 3. Contact Map Quality Evaluation
+
+Status: next after full baseline training.
+
+Goal: verify that the learned contact-map generator is useful before wiring it
+into the dexterous-hand policy.
+
+Evaluation tasks:
+
+- Run checkpoint inference on train/val/test derived samples.
+- Export visualizations of predicted heatmap vs label heatmap on local partial
+  point clouds.
+- Report object-held-out AUPRC, top-k recall, positive/unlabeled score gap, and
+  distance from predicted top-k points to labeled contact points.
+- Compare against simple geometry baselines if aggregate metrics are weak or
+  visually ambiguous.
+- Identify failure modes by object id and rollout episode before changing the
+  policy integration path.
+
+### 4. Learned Model Policy Integration
+
+Status: planned after the first ContactCVAE checkpoint is available.
+
+Goal: integrate the learned contact model into the simulation policy and use a
+dexterous hand to execute the adapted grasp.
+
+Planned simulation path:
+
+- Load the learned gripper-contact model as the contact prior for the adapter.
+- Reuse the hand pose optimization method in `code/offline_baseline` for the
+  dexterous hand.
+- Select the initial hand/object state from the collected gripper-policy
+  rollout at the first timestep where the gripper opening width starts to
+  change. This is treated as the transition from approach to closing/contact and
+  becomes the initial pose for hand optimization.
+- Run the optimized hand pose/action in simulation and compare against the
+  original gripper-policy rollout.
+
+Open details:
+
+- Define the exact width-change detector threshold and whether to use the
+  commanded gripper width or recorded robot width.
+- Decide how the learned gripper-contact heatmap is converted into the
+  hand-contact objective used by `offline_baseline`.
+
+### 5. Negative Data And Critic Data
 
 Status: deferred until the positive derived dataset and first contact predictor
 are stable.
@@ -177,7 +248,7 @@ Acceptance:
 - Negative data can be enabled without changing the success-only collection
   contract.
 
-### 4. AnyGrasp Integration
+### 6. AnyGrasp Integration
 
 Status: blocked.
 
@@ -208,11 +279,16 @@ Tasks after unblock:
 
 ## Immediate Priority Order
 
-1. Add the first PyTorch dataset loader for
+1. Train the ContactCVAE baseline on
    `/mnt/ceph3/wjh/outputs/contact_adapter/vgn_derived_local_contact`.
-2. Train the first gripper-policy contact predictor.
+2. Test the learned contact-map generator quality with metrics and heatmap
+   visualizations on object-held-out samples.
 3. Audit model diagnostics against `audit_summary.json` and object-held-out
    splits.
-   contact predictor.
-4. Add negative-data collection only after the positive pipeline is verified.
-5. Integrate AnyGrasp after licensing and environment setup are unblocked.
+4. Integrate the learned model into a simulation policy that uses the
+   `code/offline_baseline` dexterous-hand pose optimization.
+5. Use the gripper-width-change timestep from collected rollouts as the initial
+   state for hand optimization.
+6. Add simple geometry baselines for comparison if the learned heatmap is weak.
+7. Add negative-data collection only after the positive pipeline is verified.
+8. Integrate AnyGrasp after licensing and environment setup are unblocked.
