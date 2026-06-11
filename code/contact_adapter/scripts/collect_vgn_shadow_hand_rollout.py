@@ -71,6 +71,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lift-distance-m", type=float, default=0.10)
     parser.add_argument("--lift-time-s", type=float, default=2.5)
     parser.add_argument("--max-lift-seconds", type=float, default=2.5)
+    parser.add_argument(
+        "--success-min-lift-m",
+        type=float,
+        default=0.03,
+        help="Minimum object COM height increase after lift for hand success.",
+    )
+    parser.add_argument(
+        "--success-max-object-displacement-m",
+        type=float,
+        default=0.20,
+        help="Maximum allowed object COM displacement after lift.",
+    )
+    parser.add_argument(
+        "--success-max-hand-object-distance-m",
+        type=float,
+        default=0.16,
+        help="Maximum allowed final distance from object COM to hand TCP.",
+    )
     parser.add_argument("--export-failures", action="store_true")
     parser.add_argument("--sim-gui", action="store_true")
     parser.add_argument("--collection-id", type=str, default=None)
@@ -238,6 +256,7 @@ def _execute_staged_takeover(
 
     _set_gripper_width(sim.gripper, float(args.vgn_close_width_m), kinematics=True)
     _force_sample(backend, "vgn_width_trigger")
+    object_pose_before_takeover = _object_pose_summary(backend)
 
     points_world = _merge_partial_points(backend.partial_points_world_by_camera)
     contact_prior_world_T_gripper = np.asarray(
@@ -293,12 +312,21 @@ def _execute_staged_takeover(
 
     contact_count = len(backend.contacts)
     max_force = max((contact.force_n or 0.0 for contact in backend.contacts), default=0.0)
+    success_eval = _evaluate_hand_success(
+        backend,
+        object_pose_before_takeover=object_pose_before_takeover,
+        min_lift_m=float(args.success_min_lift_m),
+        max_object_displacement_m=float(args.success_max_object_displacement_m),
+        max_hand_object_distance_m=float(args.success_max_hand_object_distance_m),
+    )
     metrics = RolloutMetrics(
-        success=bool(contact_count > 0),
+        success=bool(success_eval["success"]),
+        lift_height_m=max(0.0, float(success_eval.get("object_lift_m", 0.0))),
+        object_displacement_m=success_eval.get("object_displacement_m"),
         contact_count=contact_count,
         max_contact_force_n=max_force,
         candidate_rank=candidate.rank,
-        failure_reason=None if contact_count > 0 else "no_hand_contact_after_takeover",
+        failure_reason=success_eval.get("failure_reason"),
         metadata={
             "backend_id": backend.backend_id,
             "robot_model": "panda_shadow_hand",
@@ -313,6 +341,7 @@ def _execute_staged_takeover(
                 "loss_history": list(takeover_plan.loss_history),
                 "tcp_residual_translation": takeover_plan.tcp_residual_translation.tolist(),
             },
+            "success_eval": success_eval,
             "vgn_gripper_action_executed": False,
             "vgn_gripper_width_recorded_as_trigger": True,
         },
@@ -348,6 +377,89 @@ def _retreat_pose(target: Any, *, lift_distance_m: float) -> Any:
     from vgn.utils.transform import Rotation, Transform
 
     return Transform(Rotation.identity(), [0.0, 0.0, float(lift_distance_m)]) * target
+
+
+def _object_pose_summary(backend: VGNPyBulletBackend) -> dict[str, Any]:
+    sim = backend._require_sim()
+    summaries = []
+    for uid in sorted(getattr(backend, "_object_body_ids", ())):
+        body = sim.world.bodies.get(uid)
+        if body is None:
+            continue
+        pose = body.get_pose()
+        summaries.append(
+            {
+                "uid": int(uid),
+                "position_world": np.asarray(pose.translation, dtype=np.float64),
+            }
+        )
+    if not summaries:
+        return {"object_count": 0, "center_world": None}
+    positions = np.stack([item["position_world"] for item in summaries], axis=0)
+    return {
+        "object_count": int(len(summaries)),
+        "center_world": positions.mean(axis=0),
+        "objects": summaries,
+    }
+
+
+def _evaluate_hand_success(
+    backend: VGNPyBulletBackend,
+    *,
+    object_pose_before_takeover: dict[str, Any],
+    min_lift_m: float,
+    max_object_displacement_m: float,
+    max_hand_object_distance_m: float,
+) -> dict[str, Any]:
+    sim = backend._require_sim()
+    before_center = object_pose_before_takeover.get("center_world")
+    after = _object_pose_summary(backend)
+    after_center = after.get("center_world")
+    final_contacts = (
+        sim.gripper.contact_records("success_eval", float(sim.world.sim_time))
+        if hasattr(sim.gripper, "contact_records")
+        else []
+    )
+    final_tcp = np.asarray(sim.gripper.get_tcp_pose().translation, dtype=np.float64)
+    result: dict[str, Any] = {
+        "success": False,
+        "failure_reason": None,
+        "final_contact_count": int(len(final_contacts)),
+        "min_lift_m": float(min_lift_m),
+        "max_object_displacement_m": float(max_object_displacement_m),
+        "max_hand_object_distance_m": float(max_hand_object_distance_m),
+        "object_count_before": int(object_pose_before_takeover.get("object_count", 0)),
+        "object_count_after": int(after.get("object_count", 0)),
+    }
+    if before_center is None or after_center is None:
+        result["failure_reason"] = "missing_object_pose_for_success_eval"
+        return result
+    before_center = np.asarray(before_center, dtype=np.float64)
+    after_center = np.asarray(after_center, dtype=np.float64)
+    object_lift_m = float(after_center[2] - before_center[2])
+    object_displacement_m = float(np.linalg.norm(after_center - before_center))
+    hand_object_distance_m = float(np.linalg.norm(after_center - final_tcp))
+    result.update(
+        {
+            "object_center_before_world": before_center.tolist(),
+            "object_center_after_world": after_center.tolist(),
+            "final_hand_tcp_world": final_tcp.tolist(),
+            "object_lift_m": object_lift_m,
+            "object_displacement_m": object_displacement_m,
+            "hand_object_distance_m": hand_object_distance_m,
+        }
+    )
+    if len(final_contacts) <= 0:
+        result["failure_reason"] = "no_final_hand_object_contact"
+    elif object_lift_m < float(min_lift_m):
+        result["failure_reason"] = "insufficient_object_lift"
+    elif object_displacement_m > float(max_object_displacement_m):
+        result["failure_reason"] = "object_displaced_or_flew_away"
+    elif hand_object_distance_m > float(max_hand_object_distance_m):
+        result["failure_reason"] = "object_not_near_hand_after_lift"
+    else:
+        result["success"] = True
+    return result
 
 
 def resolve_object_id(args: argparse.Namespace) -> str:

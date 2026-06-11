@@ -133,6 +133,13 @@ gets random paired seeds. PyBullet/VGN native stdout and stderr are hidden by
 default so progress bars stay readable; pass `--show-native-output` only when
 debugging simulator warnings.
 
+Shadow Hand adapter success is stricter than "any contact happened": after the
+lift, the object must still have hand contact, must be lifted by at least
+`--success-min-lift-m`, must stay within
+`--success-max-object-displacement-m` of its takeover-time position, and must
+remain within `--success-max-hand-object-distance-m` of the hand TCP. The
+per-episode metadata records these checks under `success_eval`.
+
 Collect successful rollout episodes for every object URDF in a folder:
 
 ```bash

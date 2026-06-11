@@ -85,6 +85,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lift-distance-m", type=float, default=0.10)
     parser.add_argument("--lift-time-s", type=float, default=2.5)
     parser.add_argument("--max-lift-seconds", type=float, default=2.5)
+    parser.add_argument("--success-min-lift-m", type=float, default=0.03)
+    parser.add_argument("--success-max-object-displacement-m", type=float, default=0.20)
+    parser.add_argument("--success-max-hand-object-distance-m", type=float, default=0.16)
     parser.add_argument("--export-failures", action="store_true")
     parser.add_argument("--sim-gui", action="store_true")
     parser.add_argument(
