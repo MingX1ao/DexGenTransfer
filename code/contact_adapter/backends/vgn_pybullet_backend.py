@@ -45,6 +45,7 @@ GRIPPER_CLOSE_FORCE_N = 100.0
 PANDA_ARM_JOINT_NAMES = tuple(f"panda_joint{index}" for index in range(1, 8))
 PANDA_FINGER_JOINT_NAMES = ("panda_finger_joint1", "panda_finger_joint2")
 PANDA_FULL_ARM_JOINT_NAMES = PANDA_ARM_JOINT_NAMES + PANDA_FINGER_JOINT_NAMES
+PANDA_SHADOW_HAND_URDF = Path("data/HandsAndObejects/robots/panda_shadow_hand.urdf")
 PANDA_FULL_ARM_BASE_POSITION_WORLD = (-0.45, 0.15, 0.0)
 VGN_WORKSPACE_CENTER_WORLD = (0.15, 0.15, 0.05)
 POST_RESET_SETTLE_TIMEOUT_S = 8.0
@@ -69,6 +70,8 @@ class VGNPyBulletBackend:
         camera_ids: Sequence[str] = DEFAULT_CAMERA_IDS,
         background_rgb: Sequence[int] = DEFAULT_BACKGROUND_RGB,
         use_full_arm: bool = False,
+        robot_model: str | None = None,
+        robot_urdf_path: str | Path | None = None,
         sim_gui: bool = False,
     ) -> None:
         self.vgn_repo = Path(vgn_repo).resolve()
@@ -85,6 +88,8 @@ class VGNPyBulletBackend:
         self.camera_ids = tuple(camera_ids)
         self.background_rgb = _rgb_tuple(background_rgb)
         self.use_full_arm = bool(use_full_arm)
+        self.robot_model = robot_model or ("panda_arm_hand" if self.use_full_arm else "panda_hand")
+        self.robot_urdf_path = Path(robot_urdf_path).resolve() if robot_urdf_path is not None else None
         self.sim_gui = sim_gui
         self.sim: Any | None = None
         self.reset_config: BackendResetConfig | None = None
@@ -147,19 +152,13 @@ class VGNPyBulletBackend:
                 self.sim.object_set = self.object_set
                 self.sim.object_urdfs = list(self.object_urdf_paths)
                 self.sim.global_scaling = 1.0
-            self.sim.gripper.urdf_path = (
-                self.vgn_repo
-                / (
-                    "data/urdfs/panda/arm_hand.urdf"
-                    if self.use_full_arm
-                    else self.sim.gripper.urdf_path
-                )
-            ).resolve()
-            if self.use_full_arm:
+            self.sim.gripper.urdf_path = self._robot_urdf_for_vgn_gripper()
+            if self.robot_model == "panda_arm_hand":
                 self.sim.gripper = FullArmPandaGripper(self.sim.world)
-                self.sim.gripper.urdf_path = (
-                    self.vgn_repo / "data/urdfs/panda/arm_hand.urdf"
-                ).resolve()
+                self.sim.gripper.urdf_path = self._robot_urdf_for_vgn_gripper()
+            elif self.robot_model == "panda_shadow_hand":
+                self.sim.gripper = FullArmShadowHandRobot(self.sim.world)
+                self.sim.gripper.urdf_path = self._robot_urdf_for_vgn_gripper()
             self.sim.reset(self.object_count)
             self._object_body_ids = self._current_object_body_ids()
             self._wait_for_scene_to_settle()
@@ -190,7 +189,7 @@ class VGNPyBulletBackend:
             },
         )
         gripper_state = GripperState(
-            gripper_id="vgn_panda_hand",
+            gripper_id=self.robot_model,
             world_T_gripper=np.eye(4, dtype=np.float32),
             width_m=float(sim.gripper.max_opening_width),
             max_width_m=float(sim.gripper.max_opening_width),
@@ -302,6 +301,9 @@ class VGNPyBulletBackend:
                 "final_width_m": float(final_width),
                 "backend_id": self.backend_id,
                 "camera_ids": list(self.camera_ids),
+                "robot_model": self.robot_model,
+                "vgn_gripper_action_executed": self.robot_model != "panda_shadow_hand",
+                "vgn_gripper_width_recorded_as_trigger": self.robot_model == "panda_shadow_hand",
             },
         )
 
@@ -377,12 +379,16 @@ class VGNPyBulletBackend:
                 if self.joint_samples
                 else None
             ),
-            joint_names=PANDA_FULL_ARM_JOINT_NAMES if self.joint_samples else (),
+            joint_names=(
+                _robot_joint_names(self._require_sim().gripper)
+                if self.joint_samples
+                else ()
+            ),
             phase_ids=np.asarray([phase_to_id[sample[3]] for sample in self.robot_samples], dtype=np.int32),
             phase_names=phase_names,
             metadata={
                 "backend_id": self.backend_id,
-                "robot_model": "panda_arm_hand" if self.use_full_arm else "panda_hand",
+                "robot_model": self.robot_model,
             },
         )
 
@@ -799,6 +805,15 @@ class VGNPyBulletBackend:
             return (FULL_ARM_OVERVIEW_CAMERA_ID,)
         return ()
 
+    def _robot_urdf_for_vgn_gripper(self) -> Path:
+        if self.robot_urdf_path is not None:
+            return self.robot_urdf_path
+        if self.robot_model == "panda_arm_hand":
+            return (self.vgn_repo / "data/urdfs/panda/arm_hand.urdf").resolve()
+        if self.robot_model == "panda_shadow_hand":
+            return PANDA_SHADOW_HAND_URDF.resolve()
+        return (self.vgn_repo / "data/urdfs/panda/hand.urdf").resolve()
+
 
 class FullArmPandaGripper:
     """Panda arm+hand wrapper matching VGN's minimal Gripper API."""
@@ -1022,6 +1037,249 @@ class FullArmPandaGripper:
         return points
 
 
+class FullArmShadowHandRobot:
+    """Panda arm + Shadow Hand wrapper using VGN grasp poses as arm targets.
+
+    VGN still proposes parallel-jaw gripper actions. This wrapper does not
+    execute finger closing; it only records the virtual gripper width so the
+    width drop can be used as a downstream hand-controller trigger.
+    """
+
+    def __init__(self, world: Any) -> None:
+        self.world = world
+        self.urdf_path = PANDA_SHADOW_HAND_URDF
+        self.max_opening_width = 0.08
+        self.finger_depth = 0.05
+        self.T_body_tcp = _identity_transform()
+        self.T_tcp_body = _identity_transform()
+        self.body: Any | None = None
+        self.arm_joint_names = PANDA_ARM_JOINT_NAMES
+        self.control_joint_names: tuple[str, ...] = PANDA_ARM_JOINT_NAMES
+        self.tcp_link_name = "panda_shadow_tcp"
+        self._tcp_link_index = -1
+        self._virtual_width = self.max_opening_width
+        self._hand_link_indices: set[int] = set()
+
+    def reset(self, T_world_tcp: Any) -> None:
+        base_pose = _panda_full_arm_base_pose()
+        self.body = _load_fixed_base_urdf(self.world, self.urdf_path, base_pose)
+        self._tcp_link_index = self.body.links[self.tcp_link_name].link_index
+        self.control_joint_names = self._control_joint_names()
+        self._hand_link_indices = {
+            link.link_index
+            for name, link in self.body.links.items()
+            if str(name).startswith("shadow_")
+        }
+        self._disable_base_collisions()
+        self._set_default_arm_pose()
+        self._set_default_hand_pose()
+        self._set_finger_width(self.max_opening_width, kinematics=True)
+        self.update_tcp_constraint(T_world_tcp, kinematics=True)
+
+    def update_tcp_constraint(self, T_world_tcp: Any, *, kinematics: bool = False) -> None:
+        positions = self._ik(T_world_tcp)
+        self._set_arm_positions(positions, kinematics=kinematics)
+
+    def detect_contact(self, threshold: float = 5.0) -> bool:
+        return bool(self._hand_contact_points())
+
+    def check_success(self) -> bool:
+        return False
+
+    def read(self) -> float:
+        return float(self._virtual_width)
+
+    def get_tcp_pose(self) -> Any:
+        from vgn.utils.transform import Rotation, Transform
+
+        link_state = self.world.p.getLinkState(self.body.uid, self._tcp_link_index)
+        return Transform(
+            Rotation.from_quat(link_state[1]),
+            np.asarray(link_state[0], dtype=np.float64),
+        )
+
+    def get_joint_state(self) -> tuple[np.ndarray, np.ndarray]:
+        positions = []
+        velocities = []
+        for name in self.control_joint_names:
+            joint = self.body.joints[name]
+            state = self.world.p.getJointState(joint.body_uid, joint.joint_index)
+            positions.append(float(state[0]))
+            velocities.append(float(state[1]))
+        return (
+            np.asarray(positions, dtype=np.float32),
+            np.asarray(velocities, dtype=np.float32),
+        )
+
+    def _control_joint_names(self) -> tuple[str, ...]:
+        names = []
+        for name, joint in self.body.joints.items():
+            if name in self.arm_joint_names or str(name).startswith("shadow_"):
+                if int(getattr(joint, "joint_type", -1)) != 4:
+                    names.append(str(name))
+        return tuple(names)
+
+    def _ik(self, T_world_tcp: Any) -> np.ndarray:
+        current = np.asarray(
+            [self.body.joints[name].get_position() for name in self.arm_joint_names],
+            dtype=np.float64,
+        )
+        lower = np.asarray(
+            [self.body.joints[name].lower_limit for name in self.arm_joint_names],
+            dtype=np.float64,
+        )
+        upper = np.asarray(
+            [self.body.joints[name].upper_limit for name in self.arm_joint_names],
+            dtype=np.float64,
+        )
+        lower = np.where(np.isfinite(lower), lower, -np.pi)
+        upper = np.where(np.isfinite(upper), upper, np.pi)
+        ranges = np.maximum(upper - lower, 1e-3)
+        result = self.world.p.calculateInverseKinematics(
+            self.body.uid,
+            self._tcp_link_index,
+            targetPosition=np.asarray(T_world_tcp.translation, dtype=np.float64),
+            targetOrientation=T_world_tcp.rotation.as_quat(),
+            lowerLimits=lower.tolist(),
+            upperLimits=upper.tolist(),
+            jointRanges=ranges.tolist(),
+            restPoses=current.tolist(),
+            maxNumIterations=120,
+            residualThreshold=1e-4,
+        )
+        return np.asarray(result[: len(self.arm_joint_names)], dtype=np.float64)
+
+    def _set_default_arm_pose(self) -> None:
+        defaults = {
+            "panda_joint1": 0.0,
+            "panda_joint2": -0.785,
+            "panda_joint3": 0.0,
+            "panda_joint4": -2.356,
+            "panda_joint5": 0.0,
+            "panda_joint6": 1.571,
+            "panda_joint7": 0.785,
+        }
+        self._set_arm_positions(
+            np.asarray([defaults[name] for name in self.arm_joint_names], dtype=np.float64),
+            kinematics=True,
+        )
+
+    def _set_default_hand_pose(self) -> None:
+        for name, joint in self.body.joints.items():
+            if not str(name).startswith("shadow_"):
+                continue
+            if int(getattr(joint, "joint_type", -1)) == 4:
+                continue
+            lower = float(joint.lower_limit)
+            upper = float(joint.upper_limit)
+            position = 0.0
+            if np.isfinite(lower) and np.isfinite(upper):
+                position = float(np.clip(position, lower, upper))
+            joint.set_position(position, kinematics=True)
+
+    def shadow_joint_names(self) -> tuple[str, ...]:
+        return tuple(
+            str(name)
+            for name, joint in self.body.joints.items()
+            if str(name).startswith("shadow_")
+            and int(getattr(joint, "joint_type", -1)) != 4
+        )
+
+    def shadow_joint_positions(self) -> np.ndarray:
+        return np.asarray(
+            [self.body.joints[name].get_position() for name in self.shadow_joint_names()],
+            dtype=np.float32,
+        )
+
+    def set_shadow_joint_positions(
+        self,
+        joint_names: Sequence[str],
+        positions: np.ndarray,
+        *,
+        kinematics: bool,
+    ) -> None:
+        for name, position in zip(joint_names, np.asarray(positions).reshape(-1)):
+            if name not in self.body.joints:
+                continue
+            self.body.joints[str(name)].set_position(float(position), kinematics=kinematics)
+
+    def _set_arm_positions(self, positions: np.ndarray, *, kinematics: bool) -> None:
+        for name, position in zip(self.arm_joint_names, positions):
+            self.body.joints[name].set_position(float(position), kinematics=kinematics)
+
+    def _set_finger_width(
+        self,
+        width: float,
+        *,
+        kinematics: bool,
+        max_speed_m_s: float | None = None,
+        force_n: float | None = None,
+    ) -> None:
+        self._virtual_width = float(np.clip(width, 0.0, self.max_opening_width))
+
+    def _disable_base_collisions(self) -> None:
+        for body in self.world.bodies.values():
+            if body is self.body:
+                continue
+            self.world.p.setCollisionFilterPair(self.body.uid, body.uid, -1, -1, 0)
+
+    def is_object_hand_contact(self, contact: Any) -> bool:
+        names = {
+            getattr(contact.bodyA, "name", ""),
+            getattr(contact.bodyB, "name", ""),
+        }
+        return self.body.name in names and not (names & {"plane", "box"})
+
+    def contact_records(self, phase: str, time_s: float) -> list[ContactRecord]:
+        records: list[ContactRecord] = []
+        for point in self._hand_contact_points():
+            robot_is_a = int(point[1]) == self.body.uid
+            object_uid = int(point[2] if robot_is_a else point[1])
+            object_body = self.world.bodies.get(object_uid)
+            robot_link_index = int(point[3] if robot_is_a else point[4])
+            object_link_index = int(point[4] if robot_is_a else point[3])
+            object_point = np.asarray(point[6] if robot_is_a else point[5], dtype=np.float32)
+            hand_point = np.asarray(point[5] if robot_is_a else point[6], dtype=np.float32)
+            normal = np.asarray(point[7], dtype=np.float32)
+            if not robot_is_a:
+                normal = -normal
+            records.append(
+                ContactRecord(
+                    time_s=float(time_s),
+                    object_point_world=object_point,
+                    gripper_point_world=hand_point,
+                    normal_world=normal,
+                    force_n=float(point[9]),
+                    object_link_name=(
+                        getattr(object_body, "name", None)
+                        if object_link_index < 0
+                        else _link_name(object_body, object_link_index)
+                    ),
+                    gripper_link_name=_link_name(self.body, robot_link_index),
+                    phase=phase,
+                    metadata={"depth": float(point[8])},
+                )
+            )
+        return records
+
+    def _hand_contact_points(self) -> list[Any]:
+        setup_names = {"plane", "box"}
+        points: list[Any] = []
+        for point in self.world.p.getContactPoints(bodyA=self.body.uid):
+            robot_is_a = int(point[1]) == self.body.uid
+            robot_link_index = int(point[3] if robot_is_a else point[4])
+            other_uid = int(point[2] if robot_is_a else point[1])
+            other_body = self.world.bodies.get(other_uid)
+            if other_body is None or other_body is self.body:
+                continue
+            if getattr(other_body, "name", "") in setup_names:
+                continue
+            if robot_link_index not in self._hand_link_indices:
+                continue
+            points.append(point)
+        return points
+
+
 def _retreat_pose(target: Any) -> Any:
     from vgn.utils.transform import Rotation, Transform
 
@@ -1092,6 +1350,15 @@ def _robot_joint_state(gripper: Any) -> tuple[np.ndarray, np.ndarray] | None:
     if hasattr(gripper, "get_joint_state"):
         return gripper.get_joint_state()
     return None
+
+
+def _robot_joint_names(gripper: Any) -> tuple[str, ...]:
+    names = getattr(gripper, "control_joint_names", None)
+    if names:
+        return tuple(str(name) for name in names)
+    if hasattr(gripper, "joint1") and hasattr(gripper, "joint2"):
+        return ("panda_finger_joint1", "panda_finger_joint2")
+    return ()
 
 
 def _gripper_tcp_pose(gripper: Any) -> Any:

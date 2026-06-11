@@ -1,0 +1,464 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+_CODE_ROOT = Path(__file__).resolve().parents[2]
+if str(_CODE_ROOT) not in sys.path:
+    sys.path.insert(0, str(_CODE_ROOT))
+
+import numpy as np
+
+from contact_adapter.adapter.contact_prior import ContactCVAEPrior
+from contact_adapter.adapter.hand_takeover import SimpleGradientHandTakeover
+from contact_adapter.backends.vgn_pybullet_backend import VGNPyBulletBackend
+from contact_adapter.dataset.dataset_schema import DatasetExportConfig, write_episode_export
+from contact_adapter.interfaces.sim_backend import (
+    BackendResetConfig,
+    CameraConfig,
+    GripperAsset,
+    ObjectAsset,
+    RolloutMetrics,
+    RolloutRecordingConfig,
+)
+from contact_adapter.policies.vgn_policy import contact_adapter_pose_to_vgn_matrix
+from contact_adapter.policies.vgn_policy import VGNPolicy
+
+DEFAULT_CAMERA_IDS = ("top", "wrist")
+DEFAULT_BACKGROUND_RGB = (70, 105, 130)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run VGN-triggered Shadow Hand takeover rollouts."
+    )
+    parser.add_argument("--vgn-repo", type=Path, default=Path("data/githubRepo/vgn"))
+    parser.add_argument("--model", type=Path, default=Path("data/models/vgn_conv.pth"))
+    parser.add_argument("--contact-checkpoint", type=Path, required=True)
+    parser.add_argument("--output-root", type=Path, default=Path("outputs/contact_adapter/vgn_shadow_hand_rollouts"))
+    parser.add_argument("--scene", choices=("pile", "packed"), default="packed")
+    parser.add_argument("--object-set", type=str, default="blocks")
+    parser.add_argument("--object-urdf", type=Path, required=True)
+    parser.add_argument("--object-id", type=str, default=None)
+    parser.add_argument("--object-count", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--sample-id", type=str, default="vgn_shadow_hand_000000")
+    parser.add_argument("--tsdf-view-count", type=int, default=6)
+    parser.add_argument("--num-candidates", type=int, default=3)
+    parser.add_argument("--camera-fps-hz", type=float, default=15)
+    parser.add_argument("--robot-state-hz", type=float, default=60)
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--contact-decode-mode", choices=("prior-mean", "prior-sample"), default="prior-mean")
+    parser.add_argument("--takeover-steps", type=int, default=25)
+    parser.add_argument("--takeover-learning-rate", type=float, default=3e-2)
+    parser.add_argument("--takeover-max-residual-m", type=float, default=0.04)
+    parser.add_argument("--takeover-target-count", type=int, default=64)
+    parser.add_argument(
+        "--takeover-trigger-offset-m",
+        type=float,
+        default=0.12,
+        help=(
+            "Trigger hand takeover this far before the VGN grasp target along "
+            "the VGN approach axis. This compensates for the Shadow Hand being "
+            "longer than the original parallel gripper."
+        ),
+    )
+    parser.add_argument("--trigger-width-threshold-m", type=float, default=1e-4)
+    parser.add_argument("--vgn-close-width-m", type=float, default=0.0)
+    parser.add_argument("--lift-distance-m", type=float, default=0.10)
+    parser.add_argument("--lift-time-s", type=float, default=2.5)
+    parser.add_argument("--max-lift-seconds", type=float, default=2.5)
+    parser.add_argument("--export-failures", action="store_true")
+    parser.add_argument("--sim-gui", action="store_true")
+    parser.add_argument("--collection-id", type=str, default=None)
+    parser.add_argument("--episode-index", type=int, default=None)
+    return parser
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
+    episode_dir = collect_one_rollout(args)
+    if episode_dir is None:
+        print("Rollout failed; skipped dataset export.")
+    else:
+        print(f"Wrote rollout episode: {episode_dir}")
+
+
+def collect_one_rollout(args: argparse.Namespace) -> Path | None:
+    vgn_repo = args.vgn_repo.resolve()
+    policy = VGNPolicy(resolve_model_path(args.model, vgn_repo))
+    contact_prior = ContactCVAEPrior(
+        args.contact_checkpoint.resolve(),
+        device=args.device,
+        decode_mode=args.contact_decode_mode,
+    )
+    return collect_one_rollout_with_components(
+        args,
+        policy=policy,
+        contact_prior=contact_prior,
+    )
+
+
+def collect_one_rollout_with_components(
+    args: argparse.Namespace,
+    *,
+    policy: VGNPolicy,
+    contact_prior: ContactCVAEPrior,
+) -> Path | None:
+    repo_root = Path.cwd()
+    vgn_repo = args.vgn_repo.resolve()
+    backend = VGNPyBulletBackend(
+        vgn_repo=vgn_repo,
+        scene=args.scene,
+        object_set=args.object_set,
+        object_count=args.object_count,
+        object_id=resolve_object_id(args),
+        object_urdf_paths=(args.object_urdf.resolve(),),
+        tsdf_view_count=args.tsdf_view_count,
+        camera_ids=DEFAULT_CAMERA_IDS,
+        background_rgb=DEFAULT_BACKGROUND_RGB,
+        use_full_arm=True,
+        robot_model="panda_shadow_hand",
+        robot_urdf_path=Path("data/HandsAndObejects/robots/panda_shadow_hand.urdf").resolve(),
+        sim_gui=args.sim_gui,
+    )
+    config = _reset_config(args, repo_root=repo_root, vgn_repo=vgn_repo)
+    try:
+        backend.reset(config)
+        backend.render_observation(sample_id=args.sample_id)
+        prediction = policy.predict(
+            backend.build_policy_observation(),
+            num_candidates=args.num_candidates,
+        )
+        selected = prediction.selected_candidate
+        if selected is None:
+            return None
+
+        metrics, adapter_outputs = _execute_staged_takeover(
+            backend,
+            selected,
+            contact_prior=contact_prior,
+            args=args,
+        )
+        takeover_summary = dict(metrics.metadata.get("hand_takeover", {}))
+        summary = {
+            "sample_id": args.sample_id,
+            "object_id": resolve_object_id(args),
+            "robot_model": "panda_shadow_hand",
+            "vgn_candidate": selected.to_action_dict(),
+            "contact_prior": metrics.metadata.get("contact_prior", {}),
+            "hand_takeover": takeover_summary,
+            "note": "This is a staged integration smoke test: VGN trigger -> contact prior -> hand takeover -> VGN lift.",
+        }
+        dataset_config = DatasetExportConfig(
+            output_root=args.output_root.resolve(),
+            collection_id=resolve_collection_id(args),
+            metadata={
+                "robot_model": "panda_shadow_hand",
+                "staged_integration": True,
+                "success_only": not bool(args.export_failures),
+                "export_failures": bool(args.export_failures),
+            },
+        )
+        if not metrics.success and not args.export_failures:
+            return None
+        episode_index = (
+            dataset_config.next_episode_index()
+            if args.episode_index is None
+            else int(args.episode_index)
+        )
+        export = write_episode_export(
+            backend.build_rollout_result(
+                policy_prediction=prediction,
+                selected_candidate=selected,
+                command_waypoints=(),
+                metrics=metrics,
+            ),
+            config=dataset_config,
+            episode_index=episode_index,
+        )
+        episode_dir = dataset_config.collection_root / export.row.episode_path
+        predicted_contact_ply = Path("ply") / "contact_prior_predicted_world.ply"
+        _write_contact_prior_ply(
+            episode_dir / predicted_contact_ply,
+            adapter_outputs["contact_prior_points_world"],
+            adapter_outputs["contact_prior_scores"],
+        )
+        _add_episode_point_cloud(
+            episode_dir / "episode.json",
+            "contact_prior_predicted_world",
+            predicted_contact_ply.as_posix(),
+        )
+        summary["outputs"] = {
+            "contact_prior_predicted_world_ply": predicted_contact_ply.as_posix(),
+        }
+        (episode_dir / "summary.json").write_text(
+            json.dumps(summary, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        return episode_dir
+    finally:
+        backend.close()
+
+
+def _execute_staged_takeover(
+    backend: VGNPyBulletBackend,
+    candidate: Any,
+    *,
+    contact_prior: ContactCVAEPrior,
+    args: argparse.Namespace,
+) -> tuple[RolloutMetrics, dict[str, np.ndarray]]:
+    from vgn.utils.transform import Transform
+    from contact_adapter.backends.vgn_pybullet_backend import _set_gripper_width
+
+    sim = backend._require_sim()
+    backend.contacts = []
+    backend.partial_points_world_by_camera = {}
+    backend.partial_colors_by_camera = {}
+    backend.camera_samples = []
+    backend.image_only_camera_samples = []
+    backend.robot_samples = []
+    backend.joint_samples = []
+    backend._last_camera_time = -np.inf
+    backend._last_robot_time = -np.inf
+
+    target = Transform.from_matrix(contact_adapter_pose_to_vgn_matrix(candidate.world_T_gripper))
+    pregrasp = target * Transform.from_list([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -0.30])
+    trigger_offset = max(0.0, float(args.takeover_trigger_offset_m))
+    trigger = target * Transform.from_list([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -trigger_offset])
+
+    backend._commanded_world_T_tcp = _copy_transform(pregrasp)
+    sim.gripper.reset(_copy_transform(pregrasp))
+    _force_sample(backend, "pregrasp")
+    backend._move_tcp(trigger, phase="vgn_approach", abort_on_contact=True)
+    _force_sample(backend, "vgn_trigger_preclose")
+
+    _set_gripper_width(sim.gripper, float(args.vgn_close_width_m), kinematics=True)
+    _force_sample(backend, "vgn_width_trigger")
+
+    points_world = _merge_partial_points(backend.partial_points_world_by_camera)
+    contact_prior_world_T_gripper = np.asarray(
+        candidate.world_T_gripper,
+        dtype=np.float32,
+    )
+    gripper_T_world = np.linalg.inv(contact_prior_world_T_gripper)
+    points_gripper = _transform_points(gripper_T_world, points_world)
+    prediction_map = contact_prior.predict(points_gripper)
+    contact_prior_points_world = _transform_points(
+        contact_prior_world_T_gripper,
+        prediction_map.points_gripper,
+    ).astype(np.float32)
+    robot = sim.gripper
+    takeover = SimpleGradientHandTakeover(
+        joint_names=robot.shadow_joint_names(),
+        steps=args.takeover_steps,
+        learning_rate=args.takeover_learning_rate,
+        max_tcp_residual_m=args.takeover_max_residual_m,
+        target_count=args.takeover_target_count,
+        device=args.device,
+    )
+    takeover_plan = takeover.plan(
+        points_gripper=prediction_map.points_gripper,
+        contact_scores=prediction_map.scores,
+        topk_indices=prediction_map.topk_indices,
+        current_joint_positions=robot.shadow_joint_positions(),
+    )
+
+    world_R_gripper = np.asarray(trigger.as_matrix(), dtype=np.float64)[:3, :3]
+    world_residual = world_R_gripper @ np.asarray(
+        takeover_plan.tcp_residual_translation,
+        dtype=np.float64,
+    )
+    adjusted = _copy_transform(trigger)
+    adjusted.translation = adjusted.translation + world_residual
+    backend._commanded_world_T_tcp = _copy_transform(adjusted)
+    sim.gripper.update_tcp_constraint(adjusted, kinematics=True)
+    sim.gripper.set_shadow_joint_positions(
+        takeover_plan.hand_joint_names,
+        takeover_plan.hand_joint_positions,
+        kinematics=True,
+    )
+    _force_sample(backend, "hand_takeover_optimized")
+    backend._step_for_duration(
+        max(0.25, args.takeover_steps * sim.world.dt),
+        phase="hand_takeover_hold",
+    )
+
+    retreat = _retreat_pose(adjusted, lift_distance_m=float(args.lift_distance_m))
+    backend._move_tcp(retreat, phase="vgn_lift", abort_on_contact=False)
+    _force_sample(backend, "vgn_lift")
+
+    contact_count = len(backend.contacts)
+    max_force = max((contact.force_n or 0.0 for contact in backend.contacts), default=0.0)
+    metrics = RolloutMetrics(
+        success=bool(contact_count > 0),
+        contact_count=contact_count,
+        max_contact_force_n=max_force,
+        candidate_rank=candidate.rank,
+        failure_reason=None if contact_count > 0 else "no_hand_contact_after_takeover",
+        metadata={
+            "backend_id": backend.backend_id,
+            "robot_model": "panda_shadow_hand",
+            "stages": ["vgn_approach", "vgn_width_trigger", "contact_prior", "hand_takeover", "vgn_lift"],
+            "takeover_trigger_offset_m": trigger_offset,
+            "trigger_world_T_gripper": _vgn_tcp_to_contact_adapter(trigger.as_matrix()).tolist(),
+            "contact_prior_frame": "selected_candidate_contact_adapter_frame",
+            "contact_prior_world_T_gripper": contact_prior_world_T_gripper.tolist(),
+            "contact_prior": prediction_map.metadata,
+            "hand_takeover": {
+                **takeover_plan.metadata,
+                "loss_history": list(takeover_plan.loss_history),
+                "tcp_residual_translation": takeover_plan.tcp_residual_translation.tolist(),
+            },
+            "vgn_gripper_action_executed": False,
+            "vgn_gripper_width_recorded_as_trigger": True,
+        },
+    )
+    return metrics, {
+        "contact_prior_points_world": contact_prior_points_world,
+        "contact_prior_scores": prediction_map.scores.astype(np.float32),
+    }
+
+
+def resolve_model_path(model: Path, vgn_repo: Path) -> Path:
+    return model if model.is_absolute() else vgn_repo / model
+
+
+def _force_sample(backend: VGNPyBulletBackend, phase: str) -> None:
+    backend._last_robot_time = -np.inf
+    backend._last_camera_time = -np.inf
+    backend._sample(phase)
+
+
+def _copy_transform(transform: Any) -> Any:
+    return transform.__class__.from_matrix(transform.as_matrix())
+
+
+def _vgn_tcp_to_contact_adapter(world_T_vgn_tcp: np.ndarray) -> np.ndarray:
+    vgn_tcp_T_contact_adapter = np.linalg.inv(
+        contact_adapter_pose_to_vgn_matrix(np.eye(4, dtype=np.float64))
+    )
+    return np.asarray(world_T_vgn_tcp, dtype=np.float64) @ vgn_tcp_T_contact_adapter
+
+
+def _retreat_pose(target: Any, *, lift_distance_m: float) -> Any:
+    from vgn.utils.transform import Rotation, Transform
+
+    return Transform(Rotation.identity(), [0.0, 0.0, float(lift_distance_m)]) * target
+
+
+def resolve_object_id(args: argparse.Namespace) -> str:
+    return args.object_id or _strip_leading_object_number(args.object_urdf.stem)
+
+
+def resolve_collection_id(args: argparse.Namespace) -> str:
+    return args.collection_id or resolve_object_id(args)
+
+
+def _reset_config(args: argparse.Namespace, *, repo_root: Path, vgn_repo: Path) -> BackendResetConfig:
+    identity = np.eye(4, dtype=np.float32)
+    object_urdf = args.object_urdf.resolve()
+    return BackendResetConfig(
+        object_asset=ObjectAsset(
+            object_id=resolve_object_id(args),
+            asset_dir=object_urdf.parent.parent,
+            urdf_path=object_urdf,
+            split="vgn_native",
+            metadata={"scene": args.scene, "object_set": args.object_set, "object_count": int(args.object_count)},
+        ),
+        gripper_asset=GripperAsset(
+            gripper_id="panda_shadow_hand",
+            urdf_path=Path("data/HandsAndObejects/robots/panda_shadow_hand.urdf").resolve(),
+            wrist_link_name="panda_shadow_tcp",
+            max_width_m=0.08,
+            metadata={"vgn_gripper_policy": True, "records_gripper_width_as_trigger": True},
+        ),
+        camera=CameraConfig(
+            camera_id="vgn_fixed_debug_camera",
+            world_T_camera=identity,
+            intrinsics=np.asarray(((450.0, 0.0, 200.0), (0.0, 450.0, 200.0), (0.0, 0.0, 1.0)), dtype=np.float32),
+            image_size=(400, 400),
+        ),
+        seed=int(args.seed),
+        recording=RolloutRecordingConfig(
+            camera_fps_hz=float(args.camera_fps_hz),
+            robot_state_hz=float(args.robot_state_hz),
+        ),
+        metadata={"repo_root": repo_root.as_posix(), "vgn_repo": vgn_repo.as_posix(), "robot_model": "panda_shadow_hand"},
+    )
+
+
+def _merge_partial_points(partial_points_world_by_camera: dict[str, np.ndarray]) -> np.ndarray:
+    points = [np.asarray(arr, dtype=np.float32) for arr in partial_points_world_by_camera.values() if arr.size > 0]
+    if not points:
+        raise RuntimeError("no partial points available from cameras")
+    return np.concatenate(points, axis=0)
+
+
+def _transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
+    rot = np.asarray(transform, dtype=np.float32)[:3, :3]
+    trans = np.asarray(transform, dtype=np.float32)[:3, 3]
+    return points @ rot.T + trans[None, :]
+
+
+def _write_contact_prior_ply(path: Path, points_world: np.ndarray, scores: np.ndarray) -> None:
+    points = np.asarray(points_world, dtype=np.float32)
+    colors = _heatmap_colors(np.asarray(scores, dtype=np.float32))
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError(f"points_world must have shape (N, 3), got {points.shape}")
+    if colors.shape != (points.shape[0], 3):
+        raise ValueError(f"colors must have shape ({points.shape[0]}, 3), got {colors.shape}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="ascii") as handle:
+        handle.write("ply\n")
+        handle.write("format ascii 1.0\n")
+        handle.write(f"element vertex {points.shape[0]}\n")
+        handle.write("property float x\n")
+        handle.write("property float y\n")
+        handle.write("property float z\n")
+        handle.write("property uchar red\n")
+        handle.write("property uchar green\n")
+        handle.write("property uchar blue\n")
+        handle.write("end_header\n")
+        for point, color in zip(points, colors):
+            handle.write(
+                f"{float(point[0]):.8f} {float(point[1]):.8f} {float(point[2]):.8f} "
+                f"{int(color[0])} {int(color[1])} {int(color[2])}\n"
+            )
+
+
+def _heatmap_colors(scores: np.ndarray) -> np.ndarray:
+    values = np.clip(np.asarray(scores, dtype=np.float32).reshape(-1), 0.0, 1.0)
+    return np.stack(
+        [
+            (255.0 * values).astype(np.uint8),
+            (80.0 * (1.0 - np.abs(values - 0.5) * 2.0)).astype(np.uint8),
+            (255.0 * (1.0 - values)).astype(np.uint8),
+        ],
+        axis=1,
+    )
+
+
+def _add_episode_point_cloud(episode_json: Path, key: str, rel_path: str) -> None:
+    payload = json.loads(episode_json.read_text(encoding="utf-8"))
+    point_clouds = dict(payload.get("point_clouds") or {})
+    point_clouds[key] = rel_path
+    payload["point_clouds"] = point_clouds
+    episode_json.write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _strip_leading_object_number(name: str) -> str:
+    import re
+
+    match = re.match(r"^\d+(?:-[a-z])?_(.+)$", name)
+    return match.group(1) if match else name
+
+
+if __name__ == "__main__":
+    main()

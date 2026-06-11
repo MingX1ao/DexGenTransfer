@@ -37,6 +37,16 @@ Data collection commands live under `scripts/`:
   `object_eligibility.json` under the output root. By default, an object is
   eligible for current testing and dataset builds when it has at least
   `ceil(--num-success / 2)` successful episodes.
+- `collect_vgn_shadow_hand_rollout.py`: staged adapter test backend for the
+  Panda arm + Shadow Hand asset. VGN still produces a virtual parallel-jaw
+  selected candidate. The Shadow Hand controller can trigger before the VGN
+  grasp target, while the contact prior still receives the first-frame partial
+  object cloud expressed in the selected candidate's contact-adapter gripper
+  frame, matching the training convention.
+- `compare_vgn_gripper_vs_shadow_hand_batch.py`: paired batch comparison. For
+  each object and seed, it runs the original VGN+gripper rollout and the
+  VGN-triggered Shadow Hand adapter rollout in the same scene, then reports
+  directly comparable success rates.
 
 Collect one successful VGN/PyBullet rollout episode with the Panda arm+hand:
 
@@ -50,10 +60,78 @@ Collect one successful VGN/PyBullet rollout episode with the Panda arm+hand:
   --scene pile \
   --object-set blocks \
   --object-count 1 \
-  --seed 17 \
-  --camera-ids top,wrist \
-  --background-rgb 70,105,130
+  --seed 17
 ```
+
+Run one staged Panda arm + Shadow Hand adapter rollout:
+
+```bash
+PYTHONPATH=code:code/dense_contact:data/githubRepo/vgn/src \
+MPLCONFIGDIR=/tmp/mplconfig-contact \
+/data/home/wjh/miniforge3/envs/contact_adapter/bin/python \
+  code/contact_adapter/scripts/collect_vgn_shadow_hand_rollout.py \
+  --vgn-repo data/githubRepo/vgn \
+  --model data/models/vgn_conv.pth \
+  --contact-checkpoint outputs/contact_adapter/train_contact_cvae_baseline/20260610_144023/best.pt \
+  --scene packed \
+  --object-set blocks \
+  --object-urdf data/HandsAndObejects/object/sim_assets/pudding_box/urdf/object.urdf \
+  --object-id pudding_box \
+  --seed 2086646010 \
+  --sample-id vgn_shadow_hand_smoke_000 \
+  --num-candidates 1 \
+  --tsdf-view-count 6 \
+  --camera-fps-hz 10 \
+  --robot-state-hz 30 \
+  --device cpu \
+  --takeover-steps 1 \
+  --takeover-target-count 16 \
+  --takeover-trigger-offset-m 0.12 \
+  --output-root outputs/contact_adapter/vgn_shadow_hand_takeover_smoke \
+  --collection-id pudding_box \
+  --episode-index 0 \
+  --export-failures
+```
+
+This staged script uses VGN only as a virtual gripper policy. It records the VGN
+candidate and width trigger, runs the learned contact prior on the first-frame
+partial object cloud in the selected candidate's contact-adapter frame, applies
+the current Shadow Hand takeover scaffold for `--takeover-steps`, then runs the
+VGN lift phase with the Panda arm + Shadow Hand asset. The output includes
+`images/top.mp4`, `images/wrist.mp4`, `images/overview.mp4`, and
+`ply/contact_prior_predicted_world.ply`.
+
+Compare original VGN+gripper against the staged Panda arm + Shadow Hand adapter
+on the same objects, scenes, and seeds:
+
+```bash
+PYTHONPATH=code:code/dense_contact:data/githubRepo/vgn/src \
+MPLCONFIGDIR=/tmp/mplconfig-contact \
+/data/home/wjh/miniforge3/envs/contact_adapter/bin/python \
+  code/contact_adapter/scripts/compare_vgn_gripper_vs_shadow_hand_batch.py \
+  --vgn-repo data/githubRepo/vgn \
+  --model data/models/vgn_conv.pth \
+  --contact-checkpoint outputs/contact_adapter/train_contact_cvae_baseline/20260610_144023/best.pt \
+  --output-root /mnt/ceph3/wjh/outputs/contact_adapter/vgn_vs_shadow_hand_comparison \
+  --object-urdf-dir data/HandsAndObejects/object/sim_assets \
+  --num-trials 100 \
+  --workers-per-gpu 4 \
+  --gpu-ids 0,1,2,3,4,5,6,7 \
+  --scene packed \
+  --object-count 1 \
+  --device cuda \
+  --takeover-steps 25 
+```
+
+The paired comparison command writes baseline episodes under
+`<output-root>/vgn_gripper/<object_id>/` and adapter episodes under
+`<output-root>/shadow_hand_adapter/<object_id>/`. It writes
+`<output-root>/comparison_success_rates.json` with per-object and overall
+success rates for both methods, plus `adapter_minus_vgn_success_rate`. Use
+`--start-seed` for deterministic sequential trial seeds; otherwise each object
+gets random paired seeds. PyBullet/VGN native stdout and stderr are hidden by
+default so progress bars stay readable; pass `--show-native-output` only when
+debugging simulator warnings.
 
 Collect successful rollout episodes for every object URDF in a folder:
 
@@ -68,9 +146,7 @@ Collect successful rollout episodes for every object URDF in a folder:
   --workers-per-gpu 4 \
   --gpu-ids 0,1,2,3,4 \
   --scene packed \
-  --object-count 1 \
-  --camera-ids top,wrist \
-  --background-rgb 70,105,130
+  --object-count 1
 ```
 
 Collection directories are named by `object_id`. For a single `--object-urdf`,
@@ -92,6 +168,12 @@ camera that follows the gripper TCP, and an image-only overview camera for
 checking the whole arm. Add `--hand-only` only for hand-only debug collection.
 The background color is gray so white objects remain visible in headless
 exports.
+
+Adapter staged rollouts keep the same episode layout and add one adapter output:
+`ply/contact_prior_predicted_world.ply`. This PLY is the contact generator's
+predicted score map on the first-frame partial object cloud, transformed back to
+world coordinates for inspection. It is also registered in
+`episode.json.point_clouds.contact_prior_predicted_world`.
 
 Batch collection also writes:
 
@@ -124,6 +206,7 @@ outputs/contact_adapter/<object_id>/
     ply/
       observed_partial_points_world.ply
       gripper_contact_heatmap_world.ply
+      contact_prior_predicted_world.ply  # adapter rollouts only
     preview.png
     images/top.mp4
     images/wrist.mp4
@@ -141,7 +224,9 @@ Episode-level path fields:
 
 - `arrays`: map from shard id to `episode_XXXXXX/arrays/<shard>.npz`.
 - `point_clouds`: map for `observed_partial_points_world` and
-  `gripper_contact_heatmap_world`.
+  `gripper_contact_heatmap_world`. Adapter rollouts may also include
+  `contact_prior_predicted_world`, the learned contact prior prediction on the
+  first-frame partial cloud in world coordinates.
 - `observation.images`: map from camera id, currently `top` and `wrist`, to the
   MP4 video file. These cameras are saved in `arrays/cameras.npz` and may be
   used for training/point-cloud reconstruction.
@@ -210,6 +295,11 @@ PLY visualization files are for inspection and are always in world coordinates:
   cloud. The vertex count equals the sum of the per-camera partial point counts.
 - `ply/gripper_contact_heatmap_world.ply`: the same merged partial object point
   cloud, with vertex colors encoding nearest gripper-object contact intensity.
+- `ply/contact_prior_predicted_world.ply`: adapter rollout output. Vertices are
+  the same contact-prior input points transformed back to world coordinates;
+  colors encode the learned contact prior score. The model input frame is the
+  selected VGN candidate's contact-adapter gripper frame, even when hand
+  takeover is triggered earlier for collision avoidance.
 
 The raw contact points remain in `arrays/contacts.npz`; there is intentionally
 no standalone contact-point PLY.

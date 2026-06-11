@@ -1,6 +1,6 @@
 # Contact Adapter Plan
 
-Status date: 2026-06-10.
+Status date: 2026-06-11.
 
 ## Current Direction
 
@@ -205,52 +205,50 @@ Done:
 
 ### 4. Learned Model Policy Integration
 
-Status: current development focus.
+Status: staged simulation integration in progress.
 
 Goal: integrate the learned contact model into the simulation policy and use a
 dexterous hand to execute the adapted grasp.
 
-Planned simulation path:
+Current staged simulation path:
 
 - Load the learned gripper-contact model as the contact prior for the adapter.
-- Reuse the hand pose optimization method in `code/offline_baseline` for the
-  dexterous hand.
-- Select the initial hand/object state from the collected gripper-policy
-  rollout at the first timestep where the gripper opening width starts to
-  change. This is treated as the transition from approach to closing/contact and
-  becomes the initial pose for hand optimization.
-- Run the optimized hand pose/action in simulation and compare against the
-  original gripper-policy rollout.
+- Load the combined Panda arm + Shadow Hand URDF from
+  `data/HandsAndObejects/robots/panda_shadow_hand.urdf`.
+- Use VGN as a virtual gripper policy. The selected VGN candidate defines the
+  policy task frame; no physical gripper needs to exist.
+- Trigger hand takeover before the VGN grasp target by a configurable approach
+  offset so the longer Shadow Hand does not sweep the object before adaptation.
+- Keep the contact prior input convention identical to training: the first-frame
+  top+wrist partial object cloud is transformed into the selected VGN
+  candidate's contact-adapter gripper frame, not the early-trigger frame.
+- Run a gradient-based hand takeover optimizer for a fixed debug step count,
+  set the arm/hand state, then hand control back to the VGN lift phase.
+
+Implemented:
+
+- Added `scripts/collect_vgn_shadow_hand_rollout.py` as a separate staged
+  backend script so the original VGN gripper collection path remains simple.
+- Added runtime `adapter/contact_prior.py` for the trained ContactCVAE prior.
+- Added runtime `adapter/hand_takeover.py` as the current minimal gradient
+  takeover scaffold. Its `--takeover-steps` value is the current debugging
+  threshold for switching back to VGN lift.
+- Adapter rollout exports retain the previous episode structure and additionally
+  write `ply/contact_prior_predicted_world.ply`, a world-frame visualization of
+  the learned contact prior scores on the contact-prior input cloud.
+- The Shadow Hand mount has been rotated 180 degrees relative to the first
+  combined asset attempt; the current mount yaw is the original Shadow
+  `world_joint` yaw plus pi.
 
 Open details:
 
-- Define the exact width-change detector threshold and whether to use the
-  commanded gripper width or recorded robot width.
-- Decide how the learned gripper-contact heatmap is converted into the
-  hand-contact objective used by `offline_baseline`.
-
-### 5. Negative Data And Critic Data
-
-Status: deferred until the positive derived dataset and first contact predictor
-are stable.
-
-Goal: decide when to start keeping failed/no-contact attempts.
-
-Do not mix this into the current main success-only dataset yet. Add it only
-after the positive-data pipeline and contact predictor are stable.
-
-Needed changes:
-
-- Save failed/no-candidate attempts into a separate negative collection.
-- Preserve failure reason: no candidate, pregrasp collision, no contact, fully
-  closed empty, slip after lift, or export/runtime failure.
-- Use negative data for contact-confidence and success-critic training, not for
-  the first positive-only heatmap baseline.
-
-Acceptance:
-
-- Negative data can be enabled without changing the success-only collection
-  contract.
+- Tune the hand takeover trigger offset. Too late causes hand-object collision;
+  too early changes the control problem even though the contact prior frame is
+  kept fixed.
+- Replace the current minimal hand takeover scaffold with the intended
+  hand/object objective, likely drawing from `code/offline_baseline`.
+- Decide how the learned gripper-contact heatmap should be converted into the
+  final dexterous hand-contact objective.
 
 ### 6. AnyGrasp Integration
 
