@@ -499,7 +499,11 @@ def _reset_config(args: argparse.Namespace, *, repo_root: Path, vgn_repo: Path) 
             camera_fps_hz=float(args.camera_fps_hz),
             robot_state_hz=float(args.robot_state_hz),
         ),
-        metadata={"repo_root": repo_root.as_posix(), "vgn_repo": vgn_repo.as_posix(), "robot_model": "panda_shadow_hand"},
+        metadata={
+            "repo_root": repo_root.as_posix(),
+            "vgn_repo": vgn_repo.as_posix(),
+            "robot_model": "panda_shadow_hand",
+        },
     )
 
 

@@ -140,6 +140,11 @@ lift, the object must still have hand contact, must be lifted by at least
 remain within `--success-max-hand-object-distance-m` of the hand TCP. The
 per-episode metadata records these checks under `success_eval`.
 
+The Shadow Hand controller separates the VGN virtual gripper frame from the
+actual hand TCP. The hand pose uses a fixed internal virtual-gripper-to-hand
+TCP offset so the VGN candidate frame remains unchanged while the palm faces the
+intended direction.
+
 Collect successful rollout episodes for every object URDF in a folder:
 
 ```bash

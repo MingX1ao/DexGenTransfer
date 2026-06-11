@@ -46,6 +46,8 @@ PANDA_ARM_JOINT_NAMES = tuple(f"panda_joint{index}" for index in range(1, 8))
 PANDA_FINGER_JOINT_NAMES = ("panda_finger_joint1", "panda_finger_joint2")
 PANDA_FULL_ARM_JOINT_NAMES = PANDA_ARM_JOINT_NAMES + PANDA_FINGER_JOINT_NAMES
 PANDA_SHADOW_HAND_URDF = Path("data/HandsAndObejects/robots/panda_shadow_hand.urdf")
+PANDA_SHADOW_VIRTUAL_TCP_T_HAND_TCP_XYZ = (0.0, 0.0, 0.0)
+PANDA_SHADOW_VIRTUAL_TCP_T_HAND_TCP_RPY = (0.0, 0.0, 3.14)
 PANDA_FULL_ARM_BASE_POSITION_WORLD = (-0.45, 0.15, 0.0)
 VGN_WORKSPACE_CENTER_WORLD = (0.15, 0.15, 0.05)
 POST_RESET_SETTLE_TIMEOUT_S = 8.0
@@ -1059,6 +1061,10 @@ class FullArmShadowHandRobot:
         self._tcp_link_index = -1
         self._virtual_width = self.max_opening_width
         self._hand_link_indices: set[int] = set()
+        self.virtual_tcp_T_hand_tcp = _transform_from_xyz_rpy(
+            PANDA_SHADOW_VIRTUAL_TCP_T_HAND_TCP_XYZ,
+            PANDA_SHADOW_VIRTUAL_TCP_T_HAND_TCP_RPY,
+        )
 
     def reset(self, T_world_tcp: Any) -> None:
         base_pose = _panda_full_arm_base_pose()
@@ -1077,7 +1083,7 @@ class FullArmShadowHandRobot:
         self.update_tcp_constraint(T_world_tcp, kinematics=True)
 
     def update_tcp_constraint(self, T_world_tcp: Any, *, kinematics: bool = False) -> None:
-        positions = self._ik(T_world_tcp)
+        positions = self._ik(T_world_tcp * self.virtual_tcp_T_hand_tcp)
         self._set_arm_positions(positions, kinematics=kinematics)
 
     def detect_contact(self, threshold: float = 5.0) -> bool:
@@ -1306,6 +1312,19 @@ def _identity_transform() -> Any:
     from vgn.utils.transform import Transform
 
     return Transform.identity()
+
+
+def _transform_from_xyz_rpy(
+    xyz: Sequence[float],
+    rpy: Sequence[float],
+) -> Any:
+    from vgn.utils.transform import Rotation, Transform
+
+    roll, pitch, yaw = [float(value) for value in rpy]
+    return Transform(
+        Rotation.from_euler("xyz", [roll, pitch, yaw]),
+        np.asarray([float(value) for value in xyz], dtype=np.float64),
+    )
 
 
 def _panda_full_arm_base_pose() -> Any:
