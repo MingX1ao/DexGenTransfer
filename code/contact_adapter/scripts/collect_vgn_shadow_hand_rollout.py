@@ -29,6 +29,10 @@ from contact_adapter.policies.vgn_policy import VGNPolicy
 
 DEFAULT_CAMERA_IDS = ("top", "wrist")
 DEFAULT_BACKGROUND_RGB = (70, 105, 130)
+DEFAULT_OBJECT_ASSET_ROOT = Path("data/HandsAndObejects/object/sim_assets")
+DEFAULT_TSDF_VIEW_COUNT = 6
+DEFAULT_TAKEOVER_EXECUTION_STEPS = 24
+DEFAULT_TAKEOVER_EXECUTION_DURATION_S = 0.8
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -40,13 +44,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--contact-checkpoint", type=Path, required=True)
     parser.add_argument("--output-root", type=Path, default=Path("outputs/contact_adapter/vgn_shadow_hand_rollouts"))
     parser.add_argument("--scene", choices=("pile", "packed"), default="packed")
-    parser.add_argument("--object-set", type=str, default="blocks")
-    parser.add_argument("--object-urdf", type=Path, required=True)
+    parser.add_argument("--object-name", type=str, required=True)
     parser.add_argument("--object-id", type=str, default=None)
     parser.add_argument("--object-count", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--sample-id", type=str, default="vgn_shadow_hand_000000")
-    parser.add_argument("--tsdf-view-count", type=int, default=6)
     parser.add_argument("--num-candidates", type=int, default=3)
     parser.add_argument("--camera-fps-hz", type=float, default=15)
     parser.add_argument("--robot-state-hz", type=float, default=60)
@@ -56,6 +58,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--takeover-learning-rate", type=float, default=3e-2)
     parser.add_argument("--takeover-max-residual-m", type=float, default=0.04)
     parser.add_argument("--takeover-target-count", type=int, default=64)
+    parser.add_argument(
+        "--takeover-execution-steps",
+        type=int,
+        default=DEFAULT_TAKEOVER_EXECUTION_STEPS,
+        help="Number of interpolation steps used to apply the optimized hand pose.",
+    )
     parser.add_argument(
         "--takeover-trigger-offset-m",
         type=float,
@@ -131,11 +139,11 @@ def collect_one_rollout_with_components(
     backend = VGNPyBulletBackend(
         vgn_repo=vgn_repo,
         scene=args.scene,
-        object_set=args.object_set,
+        object_set="blocks",
         object_count=args.object_count,
         object_id=resolve_object_id(args),
-        object_urdf_paths=(args.object_urdf.resolve(),),
-        tsdf_view_count=args.tsdf_view_count,
+        object_urdf_paths=(resolve_object_urdf(args).resolve(),),
+        tsdf_view_count=DEFAULT_TSDF_VIEW_COUNT,
         camera_ids=DEFAULT_CAMERA_IDS,
         background_rgb=DEFAULT_BACKGROUND_RGB,
         use_full_arm=True,
@@ -293,18 +301,20 @@ def _execute_staged_takeover(
     )
     adjusted = _copy_transform(trigger)
     adjusted.translation = adjusted.translation + world_residual
-    backend._commanded_world_T_tcp = _copy_transform(adjusted)
-    sim.gripper.update_tcp_constraint(adjusted, kinematics=True)
-    sim.gripper.set_shadow_joint_positions(
-        takeover_plan.hand_joint_names,
-        takeover_plan.hand_joint_positions,
-        kinematics=True,
+    _apply_takeover_plan_slowly(
+        backend,
+        sim.gripper,
+        target_tcp=adjusted,
+        target_joint_names=takeover_plan.hand_joint_names,
+        target_joint_positions=takeover_plan.hand_joint_positions,
+        execution_steps=max(1, int(args.takeover_execution_steps)),
+        step_duration=(
+            max(DEFAULT_TAKEOVER_EXECUTION_DURATION_S, args.takeover_steps * sim.world.dt)
+            / max(1, int(args.takeover_execution_steps))
+        ),
     )
     _force_sample(backend, "hand_takeover_optimized")
-    backend._step_for_duration(
-        max(0.25, args.takeover_steps * sim.world.dt),
-        phase="hand_takeover_hold",
-    )
+    backend._step_for_duration(max(0.25, args.takeover_steps * sim.world.dt), phase="hand_takeover_hold")
 
     retreat = _retreat_pose(adjusted, lift_distance_m=float(args.lift_distance_m))
     backend._move_tcp(retreat, phase="vgn_lift", abort_on_contact=False)
@@ -340,6 +350,10 @@ def _execute_staged_takeover(
                 **takeover_plan.metadata,
                 "loss_history": list(takeover_plan.loss_history),
                 "tcp_residual_translation": takeover_plan.tcp_residual_translation.tolist(),
+                "execution_steps": int(args.takeover_execution_steps),
+                "execution_duration_s": float(
+                    max(DEFAULT_TAKEOVER_EXECUTION_DURATION_S, args.takeover_steps * sim.world.dt)
+                ),
             },
             "success_eval": success_eval,
             "vgn_gripper_action_executed": False,
@@ -462,8 +476,81 @@ def _evaluate_hand_success(
     return result
 
 
+def _apply_takeover_plan_slowly(
+    backend: VGNPyBulletBackend,
+    gripper: Any,
+    *,
+    target_tcp: Any,
+    target_joint_names: tuple[str, ...],
+    target_joint_positions: np.ndarray,
+    execution_steps: int,
+    step_duration: float,
+) -> None:
+    start_tcp = (
+        _copy_transform(backend._commanded_world_T_tcp)
+        if backend._commanded_world_T_tcp is not None
+        else gripper.get_tcp_pose()
+    )
+    start_joint_positions = np.asarray(gripper.shadow_joint_positions(), dtype=np.float32)
+    target_joint_positions = np.asarray(target_joint_positions, dtype=np.float32).reshape(-1)
+    if start_joint_positions.shape != target_joint_positions.shape:
+        start_joint_positions = np.zeros_like(target_joint_positions)
+
+    for step in range(1, execution_steps + 1):
+        alpha = float(step) / float(execution_steps)
+        interp_tcp = _interpolate_transform(start_tcp, target_tcp, alpha)
+        interp_joint_positions = (1.0 - alpha) * start_joint_positions + alpha * target_joint_positions
+        backend._commanded_world_T_tcp = _copy_transform(interp_tcp)
+        gripper.update_tcp_constraint(interp_tcp, kinematics=True)
+        gripper.set_shadow_joint_positions(
+            target_joint_names,
+            interp_joint_positions,
+            kinematics=True,
+        )
+        for _ in range(max(1, int(np.ceil(float(step_duration) / float(gripper.world.dt))))):
+            gripper.world.step()
+            backend._sample("hand_takeover")
+
+
+def _interpolate_transform(start: Any, end: Any, alpha: float) -> Any:
+    from vgn.utils.transform import Transform
+
+    alpha = float(np.clip(alpha, 0.0, 1.0))
+    start_matrix = np.asarray(start.as_matrix(), dtype=np.float64)
+    end_matrix = np.asarray(end.as_matrix(), dtype=np.float64)
+    start_translation = start_matrix[:3, 3]
+    end_translation = end_matrix[:3, 3]
+    translation = (1.0 - alpha) * start_translation + alpha * end_translation
+    start_quat = np.asarray(start.rotation.as_quat(), dtype=np.float64)
+    end_quat = np.asarray(end.rotation.as_quat(), dtype=np.float64)
+    rotation = _slerp_quat(start_quat, end_quat, alpha)
+    from vgn.utils.transform import Rotation
+
+    return Transform(Rotation.from_quat(rotation), translation)
+
+
+def _slerp_quat(q0: np.ndarray, q1: np.ndarray, alpha: float) -> np.ndarray:
+    q0 = np.asarray(q0, dtype=np.float64)
+    q1 = np.asarray(q1, dtype=np.float64)
+    dot = float(np.dot(q0, q1))
+    if dot < 0.0:
+        q1 = -q1
+        dot = -dot
+    if dot > 0.9995:
+        result = q0 + alpha * (q1 - q0)
+        return result / np.linalg.norm(result)
+    theta_0 = np.arccos(np.clip(dot, -1.0, 1.0))
+    sin_theta_0 = np.sin(theta_0)
+    if sin_theta_0 < 1e-8:
+        return q0
+    theta = theta_0 * alpha
+    s0 = np.sin(theta_0 - theta) / sin_theta_0
+    s1 = np.sin(theta) / sin_theta_0
+    return s0 * q0 + s1 * q1
+
+
 def resolve_object_id(args: argparse.Namespace) -> str:
-    return args.object_id or _strip_leading_object_number(args.object_urdf.stem)
+    return args.object_id or str(args.object_name)
 
 
 def resolve_collection_id(args: argparse.Namespace) -> str:
@@ -472,14 +559,14 @@ def resolve_collection_id(args: argparse.Namespace) -> str:
 
 def _reset_config(args: argparse.Namespace, *, repo_root: Path, vgn_repo: Path) -> BackendResetConfig:
     identity = np.eye(4, dtype=np.float32)
-    object_urdf = args.object_urdf.resolve()
+    object_urdf = resolve_object_urdf(args)
     return BackendResetConfig(
         object_asset=ObjectAsset(
             object_id=resolve_object_id(args),
             asset_dir=object_urdf.parent.parent,
             urdf_path=object_urdf,
             split="vgn_native",
-            metadata={"scene": args.scene, "object_set": args.object_set, "object_count": int(args.object_count)},
+            metadata={"scene": args.scene, "object_set": "blocks", "object_count": int(args.object_count)},
         ),
         gripper_asset=GripperAsset(
             gripper_id="panda_shadow_hand",
@@ -505,6 +592,19 @@ def _reset_config(args: argparse.Namespace, *, repo_root: Path, vgn_repo: Path) 
             "robot_model": "panda_shadow_hand",
         },
     )
+
+
+def resolve_object_urdf(args: argparse.Namespace) -> Path:
+    object_urdf = getattr(args, "object_urdf", None)
+    if object_urdf is not None:
+        return Path(object_urdf).resolve()
+    object_name = str(args.object_name).strip()
+    if not object_name:
+        raise ValueError("--object-name cannot be empty")
+    path = DEFAULT_OBJECT_ASSET_ROOT / object_name / "urdf" / "object.urdf"
+    if not path.is_file():
+        raise FileNotFoundError(f"object asset not found for --object-name {object_name!r}: {path}")
+    return path.resolve()
 
 
 def _merge_partial_points(partial_points_world_by_camera: dict[str, np.ndarray]) -> np.ndarray:
@@ -567,13 +667,6 @@ def _add_episode_point_cloud(episode_json: Path, key: str, rel_path: str) -> Non
         json.dumps(payload, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
-
-
-def _strip_leading_object_number(name: str) -> str:
-    import re
-
-    match = re.match(r"^\d+(?:-[a-z])?_(.+)$", name)
-    return match.group(1) if match else name
 
 
 if __name__ == "__main__":

@@ -74,20 +74,16 @@ MPLCONFIGDIR=/tmp/mplconfig-contact \
   --model data/models/vgn_conv.pth \
   --contact-checkpoint outputs/contact_adapter/train_contact_cvae_baseline/20260610_144023/best.pt \
   --scene packed \
-  --object-set blocks \
-  --object-urdf data/HandsAndObejects/object/sim_assets/pudding_box/urdf/object.urdf \
-  --object-id pudding_box \
+  --object-name pudding_box \
   --seed 2086646010 \
-  --sample-id vgn_shadow_hand_smoke_000 \
+  --sample-id vgn_shadow_hand \
   --num-candidates 1 \
-  --tsdf-view-count 6 \
-  --camera-fps-hz 10 \
-  --robot-state-hz 30 \
-  --device cpu \
+  --device cuda \
   --takeover-steps 1 \
-  --takeover-target-count 16 \
+  --takeover-target-count 128 \
+  --takeover-execution-steps 8 \
   --takeover-trigger-offset-m 0.12 \
-  --output-root outputs/contact_adapter/vgn_shadow_hand_takeover_smoke \
+  --output-root outputs/contact_adapter/vgn_shadow_hand \
   --collection-id pudding_box \
   --episode-index 0 \
   --export-failures
@@ -120,7 +116,10 @@ MPLCONFIGDIR=/tmp/mplconfig-contact \
   --scene packed \
   --object-count 1 \
   --device cuda \
-  --takeover-steps 25 
+  --takeover-steps 25 \
+  --takeover-target-count 64 \
+  --takeover-execution-steps 8 \
+  --takeover-trigger-offset-m 0.12
 ```
 
 The paired comparison command writes baseline episodes under
@@ -144,6 +143,10 @@ The Shadow Hand controller separates the VGN virtual gripper frame from the
 actual hand TCP. The hand pose uses a fixed internal virtual-gripper-to-hand
 TCP offset so the VGN candidate frame remains unchanged while the palm faces the
 intended direction.
+
+`--takeover-execution-steps` controls how slowly the optimized hand pose is
+applied in simulation. Larger values split the optimized wrist residual and
+Shadow joint targets into more interpolation steps before the VGN lift phase.
 
 Collect successful rollout episodes for every object URDF in a folder:
 

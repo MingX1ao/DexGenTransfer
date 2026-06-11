@@ -33,6 +33,7 @@ from collect_vgn_pybullet_rollout import object_id_from_urdf, resolve_model_path
 from collect_vgn_shadow_hand_rollout import (
     DEFAULT_BACKGROUND_RGB,
     DEFAULT_CAMERA_IDS,
+    DEFAULT_TAKEOVER_EXECUTION_STEPS,
     collect_one_rollout_with_components as collect_shadow_hand_rollout,
 )
 from contact_adapter.adapter.contact_prior import ContactCVAEPrior
@@ -79,6 +80,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--takeover-learning-rate", type=float, default=3e-2)
     parser.add_argument("--takeover-max-residual-m", type=float, default=0.04)
     parser.add_argument("--takeover-target-count", type=int, default=64)
+    parser.add_argument("--takeover-execution-steps", type=int, default=DEFAULT_TAKEOVER_EXECUTION_STEPS)
     parser.add_argument("--takeover-trigger-offset-m", type=float, default=0.12)
     parser.add_argument("--trigger-width-threshold-m", type=float, default=1e-4)
     parser.add_argument("--vgn-close-width-m", type=float, default=0.0)
@@ -442,6 +444,7 @@ def _trial_args(
     trial_args = copy.copy(args)
     trial_args.object_urdf = object_urdf
     trial_args.object_urdf_dir = None
+    trial_args.object_name = object_id
     trial_args.object_id = object_id
     trial_args.collection_id = object_id
     trial_args.episode_index = None

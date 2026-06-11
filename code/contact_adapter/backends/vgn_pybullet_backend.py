@@ -48,6 +48,32 @@ PANDA_FULL_ARM_JOINT_NAMES = PANDA_ARM_JOINT_NAMES + PANDA_FINGER_JOINT_NAMES
 PANDA_SHADOW_HAND_URDF = Path("data/HandsAndObejects/robots/panda_shadow_hand.urdf")
 PANDA_SHADOW_VIRTUAL_TCP_T_HAND_TCP_XYZ = (0.0, 0.0, 0.0)
 PANDA_SHADOW_VIRTUAL_TCP_T_HAND_TCP_RPY = (0.0, 0.0, 3.14)
+SHADOW_HAND_DEFAULT_SLIGHT_CURL = {
+    "shadow_WRJ2": 0.0,
+    "shadow_WRJ1": 0.0,
+    "shadow_FFJ4": 0.0,
+    "shadow_FFJ3": 0.20,
+    "shadow_FFJ2": 0.25,
+    "shadow_FFJ1": 0.15,
+    "shadow_MFJ4": 0.0,
+    "shadow_MFJ3": 0.20,
+    "shadow_MFJ2": 0.25,
+    "shadow_MFJ1": 0.15,
+    "shadow_RFJ4": 0.0,
+    "shadow_RFJ3": 0.20,
+    "shadow_RFJ2": 0.25,
+    "shadow_RFJ1": 0.15,
+    "shadow_LFJ5": 0.0,
+    "shadow_LFJ4": 0.0,
+    "shadow_LFJ3": 0.20,
+    "shadow_LFJ2": 0.25,
+    "shadow_LFJ1": 0.15,
+    "shadow_THJ5": 0.0,
+    "shadow_THJ4": 0.25,
+    "shadow_THJ3": 0.0,
+    "shadow_THJ2": 0.10,
+    "shadow_THJ1": 0.15,
+}
 PANDA_FULL_ARM_BASE_POSITION_WORLD = (-0.45, 0.15, 0.0)
 VGN_WORKSPACE_CENTER_WORLD = (0.15, 0.15, 0.05)
 POST_RESET_SETTLE_TIMEOUT_S = 8.0
@@ -1178,7 +1204,7 @@ class FullArmShadowHandRobot:
                 continue
             lower = float(joint.lower_limit)
             upper = float(joint.upper_limit)
-            position = 0.0
+            position = float(SHADOW_HAND_DEFAULT_SLIGHT_CURL.get(str(name), 0.0))
             if np.isfinite(lower) and np.isfinite(upper):
                 position = float(np.clip(position, lower, upper))
             joint.set_position(position, kinematics=True)
