@@ -205,7 +205,7 @@ Done:
 
 ### 4. Learned Model Policy Integration
 
-Status: staged simulation integration in progress.
+Status: staged simulation integration explored; direction change needed.
 
 Goal: integrate the learned contact model into the simulation policy and use a
 dexterous hand to execute the adapted grasp.
@@ -230,9 +230,9 @@ Implemented:
 - Added `scripts/collect_vgn_shadow_hand_rollout.py` as a separate staged
   backend script so the original VGN gripper collection path remains simple.
 - Added runtime `adapter/contact_prior.py` for the trained ContactCVAE prior.
-- Added runtime `adapter/hand_takeover.py` as the current minimal gradient
-  takeover scaffold. Its `--takeover-steps` value is the current debugging
-  threshold for switching back to VGN lift.
+- Added runtime `adapter/hand_takeover.py` as the gradient takeover scaffold.
+  The tested versions include direct hand-joint optimization, staged wrist then
+  finger execution, and force-closure-style wrench proxy refinement.
 - Adapter rollout exports retain the previous episode structure and additionally
   write `ply/contact_prior_predicted_world.ply`, a world-frame visualization of
   the learned contact prior scores on the contact-prior input cloud.
@@ -240,15 +240,37 @@ Implemented:
   combined asset attempt; the current mount yaw is the original Shadow
   `world_joint` yaw plus pi.
 
-Open details:
+Current finding:
 
-- Tune the hand takeover trigger offset. Too late causes hand-object collision;
-  too early changes the control problem even though the contact prior frame is
-  kept fixed.
-- Replace the current minimal hand takeover scaffold with the intended
-  hand/object objective, likely drawing from `code/offline_baseline`.
-- Decide how the learned gripper-contact heatmap should be converted into the
-  final dexterous hand-contact objective.
+- The offline-optimization-style takeover path is difficult to optimize into
+  human-like grasps from the learned contact map alone. Even with differentiable
+  hand-joint optimization, staged wrist/finger execution, and a force-closure
+  proxy, the optimizer tends to produce local geometric fixes rather than a
+  natural pregrasp that surrounds the object.
+- A contact heatmap by itself is under-constrained for dexterous grasp
+  synthesis. It does not sufficiently specify wrist pose, approach side, finger
+  assignment, preshape, or the hand-object spatial relationship needed for a
+  human-like grasp.
+
+Revised plan:
+
+1. Train a human-like grasp generator before relying on force-closure
+   refinement.
+2. The generator should jointly predict:
+   - object/contact representation, including the useful contact map;
+   - hand wrist pose or wrist residual;
+   - Shadow Hand joint preshape;
+   - optional grasp confidence or critic score.
+3. At runtime, move the hand to the generated pregrasp/preshape first. This
+   generated state should already place the hand on a plausible side of the
+   object with a human-like enclosing configuration.
+4. Only after the hand reaches that generated state, run force-closure
+   optimization as a local refinement step. The refinement should improve
+   stability and contact consistency, not discover the whole grasp from
+   scratch.
+5. Keep the current contact-prior and staged simulation code as diagnostic
+   infrastructure, but do not treat offline-style hand optimization from contact
+   heatmaps as the main adapter solution.
 
 ### 6. AnyGrasp Integration
 
@@ -272,8 +294,9 @@ Tasks after unblock:
 ## Later Work
 
 - Deterministic local hand adapter model: local points + gripper state to
-  hand wrist residual and joints.
-- Generative hand adapter: produce multiple hand candidates plus critic.
+  human-like hand wrist residual and joint preshape.
+- Generative hand adapter: produce multiple human-like hand candidates plus
+  critic, contact map, and force-closure refinement target.
 - Cross-embodiment conditioning: keep embodiment-specific geometry out of the
   central schema until the first single-hand adapter is stable.
 - Per-object shard parallelism if one-worker-per-object collection becomes the
@@ -281,11 +304,15 @@ Tasks after unblock:
 
 ## Immediate Priority Order
 
-1. Integrate the learned model into a simulation policy that uses the
-   `code/offline_baseline` dexterous-hand pose optimization.
-2. Use the gripper-width-change timestep from collected rollouts as the initial
-   state for hand optimization.
-3. Define how the learned gripper-contact heatmap becomes the hand-contact
-   objective used by `offline_baseline`.
-4. Add negative-data collection only after the positive pipeline is verified.
-5. Integrate AnyGrasp after licensing and environment setup are unblocked.
+1. Define the training target for a human-like grasp generator: wrist pose,
+   Shadow Hand joint preshape, contact map, and success/critic labels.
+2. Build or select supervision for human-like grasps, using existing
+   human/hand-object datasets where possible and simulated adapter rollouts only
+   as auxiliary data.
+3. Train a generator that predicts contact map and grasp parameters jointly
+   from partial local object geometry plus gripper-policy context.
+4. Use force-closure optimization only as a local refinement after executing the
+   generated pregrasp/preshape.
+5. Add negative-data collection only after the generated-grasp pipeline is
+   defined.
+6. Integrate AnyGrasp after licensing and environment setup are unblocked.
