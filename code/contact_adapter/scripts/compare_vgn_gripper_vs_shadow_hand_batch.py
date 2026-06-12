@@ -76,6 +76,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("prior-mean", "prior-sample"),
         default="prior-mean",
     )
+    parser.add_argument("--contact-prior-num-points", type=int, default=4096)
+    parser.add_argument("--contact-prior-crop-radius-m", type=float, default=0.20)
+    parser.add_argument("--contact-prior-seed", type=int, default=0)
     parser.add_argument("--takeover-steps", type=int, default=25)
     parser.add_argument("--takeover-learning-rate", type=float, default=3e-2)
     parser.add_argument("--takeover-max-residual-m", type=float, default=0.04)
@@ -348,6 +351,9 @@ def _load_components(args: argparse.Namespace) -> dict[str, Any]:
             args.contact_checkpoint.resolve(),
             device=args.device,
             decode_mode=args.contact_decode_mode,
+            num_points=args.contact_prior_num_points,
+            crop_radius_m=args.contact_prior_crop_radius_m,
+            seed=args.contact_prior_seed,
         )
     return {"policy": policy, "contact_prior": contact_prior}
 

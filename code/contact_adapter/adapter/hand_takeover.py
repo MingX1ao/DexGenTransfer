@@ -41,6 +41,17 @@ class SimpleGradientHandTakeover:
         contact_point_count_per_link: int = 96,
         contact_loss_weight: float = 1.0,
         hand_to_target_weight: float = 0.15,
+        closure_opposition_weight: float = 0.20,
+        closure_spread_weight: float = 0.05,
+        closure_target_span_scale: float = 0.75,
+        force_closure_steps: int = 10,
+        force_closure_learning_rate: float | None = None,
+        force_closure_weight: float = 1.0,
+        force_closure_balance_weight: float = 0.25,
+        force_closure_mu: float = 0.8,
+        force_closure_cone_edges: int = 8,
+        force_closure_contact_temperature_m: float = 0.02,
+        force_closure_min_eigenvalue: float = 0.02,
         joint_prior_weight: float = 1e-3,
         residual_weight: float = 1e-2,
         device: str = "auto",
@@ -55,6 +66,14 @@ class SimpleGradientHandTakeover:
             raise ValueError("target_count must be positive")
         if contact_point_count_per_link <= 0:
             raise ValueError("contact_point_count_per_link must be positive")
+        if force_closure_steps < 0:
+            raise ValueError("force_closure_steps must be non-negative")
+        if force_closure_cone_edges < 4:
+            raise ValueError("force_closure_cone_edges must be at least 4")
+        if force_closure_mu <= 0.0:
+            raise ValueError("force_closure_mu must be positive")
+        if force_closure_contact_temperature_m <= 0.0:
+            raise ValueError("force_closure_contact_temperature_m must be positive")
         self.joint_names = tuple(joint_names)
         self.hand_urdf_path = Path(hand_urdf_path)
         self.steps = int(steps)
@@ -64,6 +83,21 @@ class SimpleGradientHandTakeover:
         self.contact_point_count_per_link = int(contact_point_count_per_link)
         self.contact_loss_weight = float(contact_loss_weight)
         self.hand_to_target_weight = float(hand_to_target_weight)
+        self.closure_opposition_weight = float(closure_opposition_weight)
+        self.closure_spread_weight = float(closure_spread_weight)
+        self.closure_target_span_scale = float(closure_target_span_scale)
+        self.force_closure_steps = int(force_closure_steps)
+        self.force_closure_learning_rate = (
+            0.5 * self.learning_rate
+            if force_closure_learning_rate is None
+            else float(force_closure_learning_rate)
+        )
+        self.force_closure_weight = float(force_closure_weight)
+        self.force_closure_balance_weight = float(force_closure_balance_weight)
+        self.force_closure_mu = float(force_closure_mu)
+        self.force_closure_cone_edges = int(force_closure_cone_edges)
+        self.force_closure_contact_temperature_m = float(force_closure_contact_temperature_m)
+        self.force_closure_min_eigenvalue = float(force_closure_min_eigenvalue)
         self.joint_prior_weight = float(joint_prior_weight)
         self.residual_weight = float(residual_weight)
         self.device = _resolve_device(device)
@@ -102,6 +136,11 @@ class SimpleGradientHandTakeover:
         weights = weights / torch.clamp(torch.sum(weights), min=1e-8)
         if not torch.all(torch.isfinite(weights)) or float(torch.sum(weights).detach().cpu()) <= 0.0:
             weights = torch.full_like(weights, 1.0 / weights.numel())
+        closure_axis, closure_center, closure_required_half_span = _closure_reference(
+            targets,
+            weights,
+            span_scale=self.closure_target_span_scale,
+        )
 
         current_by_name = _joint_position_map(self.joint_names, current_joint_positions)
         joint_init_np = np.asarray(
@@ -133,11 +172,19 @@ class SimpleGradientHandTakeover:
             distances = torch.cdist(targets.unsqueeze(0), contact_points, p=2)[0]
             target_to_hand = torch.sum(weights * distances.min(dim=1).values.square())
             hand_to_target = distances.min(dim=0).values.square().mean()
+            closure_opposition, closure_spread = _force_closure_proxy_losses(
+                contact_points[0],
+                axis=closure_axis,
+                center=closure_center,
+                required_half_span=closure_required_half_span,
+            )
             joint_loss = (joints[0] - joint_init).square().mean()
             residual_loss = torch.mean(residual.square())
             total = (
                 self.contact_loss_weight * target_to_hand
                 + self.hand_to_target_weight * hand_to_target
+                + self.closure_opposition_weight * closure_opposition
+                + self.closure_spread_weight * closure_spread
                 + self.joint_prior_weight * joint_loss
                 + self.residual_weight * residual_loss
             )
@@ -146,12 +193,18 @@ class SimpleGradientHandTakeover:
             if step == 0 or step == self.steps - 1 or (step + 1) % 10 == 0:
                 history.append(
                     {
+                        "stage": "contact_fit",
                         "step": float(step + 1),
                         "total": float(total.detach().cpu()),
                         "target_to_hand": float(target_to_hand.detach().cpu()),
                         "hand_to_target": float(hand_to_target.detach().cpu()),
+                        "closure_opposition": float(closure_opposition.detach().cpu()),
+                        "closure_spread": float(closure_spread.detach().cpu()),
                         "joint_prior": float(joint_loss.detach().cpu()),
                         "tcp_residual": float(residual_loss.detach().cpu()),
+                        "closure_required_half_span_m": float(
+                            closure_required_half_span.detach().cpu()
+                        ),
                         "mean_contact_distance_m": float(
                             torch.sqrt(torch.clamp(distances.min(dim=1).values.square().mean(), min=0.0))
                             .detach()
@@ -162,6 +215,89 @@ class SimpleGradientHandTakeover:
                         ),
                     }
                 )
+
+        if self.force_closure_steps > 0 and self.force_closure_weight > 0.0:
+            force_optimizer = torch.optim.Adam(
+                [joint_raw, residual_raw],
+                lr=self.force_closure_learning_rate,
+            )
+            for step in range(self.force_closure_steps):
+                force_optimizer.zero_grad(set_to_none=True)
+                residual = self.max_tcp_residual_m * torch.tanh(residual_raw)
+                joints = _raw_to_bounded(joint_raw, joint_lower, joint_upper)
+                contact_points = self._hand_model.contact_points_in_gripper(
+                    joints,
+                    gripper_T_hand_tcp=self.gripper_T_hand_tcp,
+                    tcp_residual=residual,
+                )
+                distances = torch.cdist(targets.unsqueeze(0), contact_points, p=2)[0]
+                target_to_hand = torch.sum(weights * distances.min(dim=1).values.square())
+                hand_to_target = distances.min(dim=0).values.square().mean()
+                closure_opposition, closure_spread = _force_closure_proxy_losses(
+                    contact_points[0],
+                    axis=closure_axis,
+                    center=closure_center,
+                    required_half_span=closure_required_half_span,
+                )
+                wrench_loss, wrench_rank, wrench_balance, wrench_min_eigenvalue = (
+                    _wrench_force_closure_losses(
+                        contact_points[0],
+                        targets=targets,
+                        target_weights=weights,
+                        center=closure_center,
+                        mu=self.force_closure_mu,
+                        cone_edges=self.force_closure_cone_edges,
+                        contact_temperature_m=self.force_closure_contact_temperature_m,
+                        min_eigenvalue=self.force_closure_min_eigenvalue,
+                        balance_weight=self.force_closure_balance_weight,
+                    )
+                )
+                joint_loss = (joints[0] - joint_init).square().mean()
+                residual_loss = torch.mean(residual.square())
+                total = (
+                    self.contact_loss_weight * target_to_hand
+                    + self.hand_to_target_weight * hand_to_target
+                    + self.closure_opposition_weight * closure_opposition
+                    + self.closure_spread_weight * closure_spread
+                    + self.force_closure_weight * wrench_loss
+                    + self.joint_prior_weight * joint_loss
+                    + self.residual_weight * residual_loss
+                )
+                total.backward()
+                force_optimizer.step()
+                if step == 0 or step == self.force_closure_steps - 1 or (step + 1) % 10 == 0:
+                    history.append(
+                        {
+                            "stage": "force_closure",
+                            "step": float(step + 1),
+                            "total": float(total.detach().cpu()),
+                            "target_to_hand": float(target_to_hand.detach().cpu()),
+                            "hand_to_target": float(hand_to_target.detach().cpu()),
+                            "closure_opposition": float(closure_opposition.detach().cpu()),
+                            "closure_spread": float(closure_spread.detach().cpu()),
+                            "wrench_force_closure": float(wrench_loss.detach().cpu()),
+                            "wrench_rank": float(wrench_rank.detach().cpu()),
+                            "wrench_balance": float(wrench_balance.detach().cpu()),
+                            "wrench_min_eigenvalue": float(
+                                wrench_min_eigenvalue.detach().cpu()
+                            ),
+                            "joint_prior": float(joint_loss.detach().cpu()),
+                            "tcp_residual": float(residual_loss.detach().cpu()),
+                            "mean_contact_distance_m": float(
+                                torch.sqrt(
+                                    torch.clamp(
+                                        distances.min(dim=1).values.square().mean(),
+                                        min=0.0,
+                                    )
+                                )
+                                .detach()
+                                .cpu()
+                            ),
+                            "max_abs_joint_delta_rad": float(
+                                torch.max(torch.abs(joints[0] - joint_init)).detach().cpu()
+                            ),
+                        }
+                    )
 
         with torch.no_grad():
             residual = self.max_tcp_residual_m * torch.tanh(residual_raw)
@@ -191,6 +327,17 @@ class SimpleGradientHandTakeover:
                 "contact_point_count_per_link": self.contact_point_count_per_link,
                 "contact_loss_weight": self.contact_loss_weight,
                 "hand_to_target_weight": self.hand_to_target_weight,
+                "closure_opposition_weight": self.closure_opposition_weight,
+                "closure_spread_weight": self.closure_spread_weight,
+                "closure_target_span_scale": self.closure_target_span_scale,
+                "force_closure_steps": self.force_closure_steps,
+                "force_closure_learning_rate": self.force_closure_learning_rate,
+                "force_closure_weight": self.force_closure_weight,
+                "force_closure_balance_weight": self.force_closure_balance_weight,
+                "force_closure_mu": self.force_closure_mu,
+                "force_closure_cone_edges": self.force_closure_cone_edges,
+                "force_closure_contact_temperature_m": self.force_closure_contact_temperature_m,
+                "force_closure_min_eigenvalue": self.force_closure_min_eigenvalue,
                 "joint_prior_weight": self.joint_prior_weight,
                 "residual_weight": self.residual_weight,
                 "device": str(self.device),
@@ -432,6 +579,158 @@ def _map_fk_joints_to_requested_order(
         elif index < fallback.shape[0]:
             output[index] = fallback[index]
     return output
+
+
+def _closure_reference(
+    targets: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    span_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    center = torch.sum(targets * weights[:, None], dim=0)
+    centered = targets - center.unsqueeze(0)
+    weighted_centered = centered * torch.sqrt(torch.clamp(weights, min=1e-8)).unsqueeze(1)
+    if targets.shape[0] >= 3:
+        _, _, vh = torch.linalg.svd(weighted_centered, full_matrices=False)
+        axis = vh[0]
+    else:
+        axis = centered[torch.argmax(torch.linalg.norm(centered, dim=1))]
+    axis = torch.nn.functional.normalize(axis, dim=0, eps=1e-8)
+    target_projection = centered @ axis
+    target_span = torch.quantile(target_projection, 0.90) - torch.quantile(target_projection, 0.10)
+    required_half_span = torch.clamp(
+        0.5 * float(span_scale) * target_span,
+        min=torch.as_tensor(0.01, dtype=targets.dtype, device=targets.device),
+        max=torch.as_tensor(0.08, dtype=targets.dtype, device=targets.device),
+    )
+    return axis, center, required_half_span
+
+
+def _force_closure_proxy_losses(
+    contact_points: torch.Tensor,
+    *,
+    axis: torch.Tensor,
+    center: torch.Tensor,
+    required_half_span: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    projections = (contact_points - center.unsqueeze(0)) @ axis
+    soft_temperature = torch.clamp(required_half_span * 0.5, min=0.005)
+    positive_support = _soft_max(projections, temperature=soft_temperature)
+    negative_support = _soft_min(projections, temperature=soft_temperature)
+    positive_loss = torch.relu(required_half_span - positive_support).square()
+    negative_loss = torch.relu(required_half_span + negative_support).square()
+    span_loss = torch.relu(2.0 * required_half_span - (positive_support - negative_support)).square()
+    opposition_loss = positive_loss + negative_loss
+    return opposition_loss, span_loss
+
+
+def _wrench_force_closure_losses(
+    contact_points: torch.Tensor,
+    *,
+    targets: torch.Tensor,
+    target_weights: torch.Tensor,
+    center: torch.Tensor,
+    mu: float,
+    cone_edges: int,
+    contact_temperature_m: float,
+    min_eigenvalue: float,
+    balance_weight: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    distances = torch.cdist(targets.unsqueeze(0), contact_points.unsqueeze(0), p=2)[0]
+    nearest_distance, nearest_target_index = distances.min(dim=0)
+    matched_targets = targets.index_select(dim=0, index=nearest_target_index)
+    matched_weights = target_weights.index_select(dim=0, index=nearest_target_index)
+    contact_weights = matched_weights * torch.exp(
+        -nearest_distance / float(contact_temperature_m)
+    )
+    contact_weights = contact_weights / torch.clamp(contact_weights.sum(), min=1e-8)
+
+    inward_normals = torch.nn.functional.normalize(
+        center.unsqueeze(0) - matched_targets,
+        dim=1,
+        eps=1e-8,
+    )
+    forces = _friction_cone_edge_forces(
+        inward_normals,
+        mu=float(mu),
+        edge_count=int(cone_edges),
+    )
+    radii = matched_targets - center.unsqueeze(0)
+    torques = torch.cross(radii.unsqueeze(1).expand_as(forces), forces, dim=2)
+    torque_scale = torch.clamp(
+        torch.linalg.norm(targets - center.unsqueeze(0), dim=1).mean(),
+        min=0.02,
+    )
+    wrenches = torch.cat([forces, torques / torque_scale], dim=2).reshape(-1, 6)
+    wrenches = torch.nn.functional.normalize(wrenches, dim=1, eps=1e-8)
+
+    edge_weights = (
+        contact_weights.unsqueeze(1)
+        .expand(-1, int(cone_edges))
+        .reshape(-1)
+        / float(cone_edges)
+    )
+    weighted_wrenches = wrenches * edge_weights.unsqueeze(1)
+    gram = wrenches.transpose(0, 1) @ weighted_wrenches
+    gram = 0.5 * (gram + gram.transpose(0, 1))
+    eigenvalues = torch.linalg.eigvalsh(
+        gram + 1e-6 * torch.eye(6, dtype=gram.dtype, device=gram.device)
+    )
+    rank_loss = torch.relu(float(min_eigenvalue) - eigenvalues).square().mean()
+    net_wrench = weighted_wrenches.sum(dim=0)
+    balance_loss = net_wrench.square().mean()
+    total = rank_loss + float(balance_weight) * balance_loss
+    return total, rank_loss, balance_loss, eigenvalues.min()
+
+
+def _friction_cone_edge_forces(
+    normals: torch.Tensor,
+    *,
+    mu: float,
+    edge_count: int,
+) -> torch.Tensor:
+    tangent_a, tangent_b = _orthonormal_tangent_basis(normals)
+    angles = torch.linspace(
+        0.0,
+        2.0 * np.pi,
+        steps=edge_count + 1,
+        dtype=normals.dtype,
+        device=normals.device,
+    )[:-1]
+    tangents = (
+        torch.cos(angles).view(1, -1, 1) * tangent_a.unsqueeze(1)
+        + torch.sin(angles).view(1, -1, 1) * tangent_b.unsqueeze(1)
+    )
+    forces = normals.unsqueeze(1) + float(mu) * tangents
+    return torch.nn.functional.normalize(forces, dim=2, eps=1e-8)
+
+
+def _orthonormal_tangent_basis(normals: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    reference_z = torch.tensor(
+        [0.0, 0.0, 1.0],
+        dtype=normals.dtype,
+        device=normals.device,
+    ).view(1, 3)
+    reference_y = torch.tensor(
+        [0.0, 1.0, 0.0],
+        dtype=normals.dtype,
+        device=normals.device,
+    ).view(1, 3)
+    use_y = torch.abs((normals * reference_z).sum(dim=1, keepdim=True)) > 0.90
+    reference = torch.where(use_y, reference_y, reference_z)
+    tangent_a = torch.cross(normals, reference.expand_as(normals), dim=1)
+    tangent_a = torch.nn.functional.normalize(tangent_a, dim=1, eps=1e-8)
+    tangent_b = torch.cross(normals, tangent_a, dim=1)
+    tangent_b = torch.nn.functional.normalize(tangent_b, dim=1, eps=1e-8)
+    return tangent_a, tangent_b
+
+
+def _soft_max(values: torch.Tensor, *, temperature: torch.Tensor) -> torch.Tensor:
+    return temperature * torch.logsumexp(values / temperature, dim=0)
+
+
+def _soft_min(values: torch.Tensor, *, temperature: torch.Tensor) -> torch.Tensor:
+    return -_soft_max(-values, temperature=temperature)
 
 
 def _as_transform_tensor(transform: np.ndarray, *, device: torch.device) -> torch.Tensor:

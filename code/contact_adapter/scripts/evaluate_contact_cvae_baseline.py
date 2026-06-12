@@ -67,7 +67,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--visualize-splits",
         nargs="+",
-        default=["val", "test"],
+        default=["val", "test", "train"],
         help="Splits eligible for PLY export. Use 'all' to export from any split.",
     )
     parser.add_argument("--local-feature-dim", type=int, default=None)

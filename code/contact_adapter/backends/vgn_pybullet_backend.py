@@ -51,28 +51,28 @@ PANDA_SHADOW_VIRTUAL_TCP_T_HAND_TCP_RPY = (1.57, -1.57, 1.57)
 SHADOW_HAND_DEFAULT_SLIGHT_CURL = {
     "shadow_WRJ2": 0.0,
     "shadow_WRJ1": 0.0,
-    "shadow_FFJ4": 0.0,
-    "shadow_FFJ3": 0.0,
-    "shadow_FFJ2": 0.0,
-    "shadow_FFJ1": 0.0,
-    "shadow_MFJ4": 0.0,
-    "shadow_MFJ3": 0.0,
-    "shadow_MFJ2": 0.0,
-    "shadow_MFJ1": 0.0,
-    "shadow_RFJ4": 0.0,
-    "shadow_RFJ3": 0.0,
-    "shadow_RFJ2": 0.0,
-    "shadow_RFJ1": 0.0,
-    "shadow_LFJ5": 0.0,
-    "shadow_LFJ4": 0.0,
-    "shadow_LFJ3": 0.0,
-    "shadow_LFJ2": 0.0,
-    "shadow_LFJ1": 0.0,
-    "shadow_THJ5": 0.0,
-    "shadow_THJ4": 0.0,
-    "shadow_THJ3": 0.0,
-    "shadow_THJ2": 0.0,
-    "shadow_THJ1": 0.0,
+    "shadow_FFJ4": 0.3,
+    "shadow_FFJ3": 0.3,
+    "shadow_FFJ2": 0.3,
+    "shadow_FFJ1": 0.3,
+    "shadow_MFJ4": 0.3,
+    "shadow_MFJ3": 0.3,
+    "shadow_MFJ2": 0.3,
+    "shadow_MFJ1": 0.3,
+    "shadow_RFJ4": 0.3,
+    "shadow_RFJ3": 0.3,
+    "shadow_RFJ2": 0.3,
+    "shadow_RFJ1": 0.3,
+    "shadow_LFJ5": 0.3,
+    "shadow_LFJ4": 0.3,
+    "shadow_LFJ3": 0.3,
+    "shadow_LFJ2": 0.3,
+    "shadow_LFJ1": 0.3,
+    "shadow_THJ5": -1.0,
+    "shadow_THJ4": 1.0,
+    "shadow_THJ3": 1.0,
+    "shadow_THJ2": 1.0,
+    "shadow_THJ1": 1.0,
 }
 SHADOW_PALMAR_CONTACT_FINGER_SUFFIXES = (
     "proximal",
@@ -87,11 +87,10 @@ SHADOW_PALMAR_CONTACT_RGBA = (0.1, 0.85, 0.25, 1.0)
 SHADOW_NON_PALMAR_CONTACT_RGBA = (0.55, 0.55, 0.55, 0.35)
 PANDA_FULL_ARM_BASE_POSITION_WORLD = (-0.45, 0.15, 0.0)
 VGN_WORKSPACE_CENTER_WORLD = (0.15, 0.15, 0.05)
-POST_RESET_SETTLE_TIMEOUT_S = 8.0
+POST_RESET_SETTLE_TIMEOUT_S = 300.0
 POST_RESET_SETTLE_STABLE_S = 0.75
 OBJECT_LINEAR_REST_SPEED_M_S = 0.003
 OBJECT_ANGULAR_REST_SPEED_RAD_S = 0.03
-
 
 class VGNPyBulletBackend:
     """SimBackendInterface implementation backed by VGN's PyBullet simulator."""

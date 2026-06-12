@@ -54,6 +54,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--robot-state-hz", type=float, default=60)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--contact-decode-mode", choices=("prior-mean", "prior-sample"), default="prior-mean")
+    parser.add_argument("--contact-prior-num-points", type=int, default=4096)
+    parser.add_argument("--contact-prior-crop-radius-m", type=float, default=0.20)
+    parser.add_argument("--contact-prior-seed", type=int, default=0)
     parser.add_argument("--takeover-steps", type=int, default=25)
     parser.add_argument("--takeover-learning-rate", type=float, default=3e-2)
     parser.add_argument("--takeover-max-residual-m", type=float, default=0.04)
@@ -61,6 +64,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--takeover-contact-points-per-link", type=int, default=96)
     parser.add_argument("--takeover-contact-loss-weight", type=float, default=1.0)
     parser.add_argument("--takeover-hand-to-target-weight", type=float, default=0.15)
+    parser.add_argument("--takeover-closure-opposition-weight", type=float, default=1)
+    parser.add_argument("--takeover-closure-spread-weight", type=float, default=1)
+    parser.add_argument("--takeover-closure-target-span-scale", type=float, default=1)
+    parser.add_argument("--takeover-force-closure-steps", type=int, default=10)
+    parser.add_argument("--takeover-force-closure-learning-rate", type=float, default=None)
+    parser.add_argument("--takeover-force-closure-weight", type=float, default=1.0)
+    parser.add_argument("--takeover-force-closure-balance-weight", type=float, default=0.25)
+    parser.add_argument("--takeover-force-closure-mu", type=float, default=0.8)
+    parser.add_argument("--takeover-force-closure-cone-edges", type=int, default=8)
+    parser.add_argument("--takeover-force-closure-contact-temperature-m", type=float, default=0.02)
+    parser.add_argument("--takeover-force-closure-min-eigenvalue", type=float, default=0.02)
     parser.add_argument("--takeover-joint-prior-weight", type=float, default=1e-3)
     parser.add_argument("--takeover-residual-weight", type=float, default=1e-2)
     parser.add_argument(
@@ -125,6 +139,9 @@ def collect_one_rollout(args: argparse.Namespace) -> Path | None:
         args.contact_checkpoint.resolve(),
         device=args.device,
         decode_mode=args.contact_decode_mode,
+        num_points=args.contact_prior_num_points,
+        crop_radius_m=args.contact_prior_crop_radius_m,
+        seed=args.contact_prior_seed,
     )
     return collect_one_rollout_with_components(
         args,
@@ -295,6 +312,17 @@ def _execute_staged_takeover(
         contact_point_count_per_link=args.takeover_contact_points_per_link,
         contact_loss_weight=args.takeover_contact_loss_weight,
         hand_to_target_weight=args.takeover_hand_to_target_weight,
+        closure_opposition_weight=args.takeover_closure_opposition_weight,
+        closure_spread_weight=args.takeover_closure_spread_weight,
+        closure_target_span_scale=args.takeover_closure_target_span_scale,
+        force_closure_steps=args.takeover_force_closure_steps,
+        force_closure_learning_rate=args.takeover_force_closure_learning_rate,
+        force_closure_weight=args.takeover_force_closure_weight,
+        force_closure_balance_weight=args.takeover_force_closure_balance_weight,
+        force_closure_mu=args.takeover_force_closure_mu,
+        force_closure_cone_edges=args.takeover_force_closure_cone_edges,
+        force_closure_contact_temperature_m=args.takeover_force_closure_contact_temperature_m,
+        force_closure_min_eigenvalue=args.takeover_force_closure_min_eigenvalue,
         joint_prior_weight=args.takeover_joint_prior_weight,
         residual_weight=args.takeover_residual_weight,
         device=args.device,
@@ -306,24 +334,25 @@ def _execute_staged_takeover(
         current_joint_positions=robot.shadow_joint_positions(),
     )
 
-    world_R_gripper = np.asarray(trigger.as_matrix(), dtype=np.float64)[:3, :3]
+    world_R_gripper = np.asarray(candidate.world_T_gripper, dtype=np.float64)[:3, :3]
     world_residual = world_R_gripper @ np.asarray(
         takeover_plan.tcp_residual_translation,
         dtype=np.float64,
     )
     adjusted = _copy_transform(trigger)
     adjusted.translation = adjusted.translation + world_residual
-    _apply_takeover_plan_slowly(
+    execution_steps = max(1, int(args.takeover_execution_steps))
+    phase_execution_duration_s = float(
+        max(DEFAULT_TAKEOVER_EXECUTION_DURATION_S, args.takeover_steps * sim.world.dt)
+    )
+    _apply_takeover_plan_staged(
         backend,
         sim.gripper,
         target_tcp=adjusted,
         target_joint_names=takeover_plan.hand_joint_names,
         target_joint_positions=takeover_plan.hand_joint_positions,
-        execution_steps=max(1, int(args.takeover_execution_steps)),
-        step_duration=(
-            max(DEFAULT_TAKEOVER_EXECUTION_DURATION_S, args.takeover_steps * sim.world.dt)
-            / max(1, int(args.takeover_execution_steps))
-        ),
+        execution_steps=execution_steps,
+        step_duration=phase_execution_duration_s / execution_steps,
     )
     _force_sample(backend, "hand_takeover_optimized")
     backend._step_for_duration(max(0.25, args.takeover_steps * sim.world.dt), phase="hand_takeover_hold")
@@ -362,10 +391,13 @@ def _execute_staged_takeover(
                 **takeover_plan.metadata,
                 "loss_history": list(takeover_plan.loss_history),
                 "tcp_residual_translation": takeover_plan.tcp_residual_translation.tolist(),
-                "execution_steps": int(args.takeover_execution_steps),
-                "execution_duration_s": float(
-                    max(DEFAULT_TAKEOVER_EXECUTION_DURATION_S, args.takeover_steps * sim.world.dt)
-                ),
+                "tcp_residual_world": world_residual.tolist(),
+                "tcp_residual_world_frame": "candidate.world_T_gripper rotation",
+                "execution_mode": "wrist_then_fingers",
+                "wrist_execution_steps": execution_steps,
+                "finger_execution_steps": execution_steps,
+                "phase_execution_duration_s": phase_execution_duration_s,
+                "execution_duration_s": 2.0 * phase_execution_duration_s,
             },
             "success_eval": success_eval,
             "vgn_gripper_action_executed": False,
@@ -488,7 +520,7 @@ def _evaluate_hand_success(
     return result
 
 
-def _apply_takeover_plan_slowly(
+def _apply_takeover_plan_staged(
     backend: VGNPyBulletBackend,
     gripper: Any,
     *,
@@ -508,12 +540,30 @@ def _apply_takeover_plan_slowly(
     if start_joint_positions.shape != target_joint_positions.shape:
         start_joint_positions = np.zeros_like(target_joint_positions)
 
+    # Stage 1: move the wrist/TCP to the optimized residual while keeping the
+    # hand shape fixed. This avoids pushing the object with the wrist and
+    # closing fingers at the same time.
     for step in range(1, execution_steps + 1):
         alpha = float(step) / float(execution_steps)
         interp_tcp = _interpolate_transform(start_tcp, target_tcp, alpha)
-        interp_joint_positions = (1.0 - alpha) * start_joint_positions + alpha * target_joint_positions
         backend._commanded_world_T_tcp = _copy_transform(interp_tcp)
         gripper.update_tcp_constraint(interp_tcp, kinematics=True)
+        gripper.set_shadow_joint_positions(
+            target_joint_names,
+            start_joint_positions,
+            kinematics=True,
+        )
+        for _ in range(max(1, int(np.ceil(float(step_duration) / float(gripper.world.dt))))):
+            gripper.world.step()
+            backend._sample("hand_takeover_wrist")
+
+    backend._commanded_world_T_tcp = _copy_transform(target_tcp)
+
+    # Stage 2: keep the wrist fixed and only execute the optimized hand joints.
+    # The arm is not re-solved by IK during this phase.
+    for step in range(1, execution_steps + 1):
+        alpha = float(step) / float(execution_steps)
+        interp_joint_positions = (1.0 - alpha) * start_joint_positions + alpha * target_joint_positions
         gripper.set_shadow_joint_positions(
             target_joint_names,
             interp_joint_positions,
@@ -521,7 +571,7 @@ def _apply_takeover_plan_slowly(
         )
         for _ in range(max(1, int(np.ceil(float(step_duration) / float(gripper.world.dt))))):
             gripper.world.step()
-            backend._sample("hand_takeover")
+            backend._sample("hand_takeover_fingers")
 
 
 def _interpolate_transform(start: Any, end: Any, alpha: float) -> Any:
