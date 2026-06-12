@@ -79,7 +79,7 @@ MPLCONFIGDIR=/tmp/mplconfig-contact \
   --sample-id vgn_shadow_hand \
   --num-candidates 1 \
   --device cuda \
-  --takeover-steps 1 \
+  --takeover-steps 100 \
   --takeover-target-count 128 \
   --takeover-execution-steps 8 \
   --takeover-trigger-offset-m 0.12 \

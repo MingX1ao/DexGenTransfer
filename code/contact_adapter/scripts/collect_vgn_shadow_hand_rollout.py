@@ -58,6 +58,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--takeover-learning-rate", type=float, default=3e-2)
     parser.add_argument("--takeover-max-residual-m", type=float, default=0.04)
     parser.add_argument("--takeover-target-count", type=int, default=64)
+    parser.add_argument("--takeover-contact-points-per-link", type=int, default=96)
+    parser.add_argument("--takeover-contact-loss-weight", type=float, default=1.0)
+    parser.add_argument("--takeover-hand-to-target-weight", type=float, default=0.15)
+    parser.add_argument("--takeover-joint-prior-weight", type=float, default=1e-3)
+    parser.add_argument("--takeover-residual-weight", type=float, default=1e-2)
     parser.add_argument(
         "--takeover-execution-steps",
         type=int,
@@ -281,10 +286,17 @@ def _execute_staged_takeover(
     robot = sim.gripper
     takeover = SimpleGradientHandTakeover(
         joint_names=robot.shadow_joint_names(),
+        hand_urdf_path=Path("data/HandsAndObejects/hands/shadow_hand/shadow_hand_right.urdf").resolve(),
+        gripper_T_hand_tcp=np.asarray(robot.virtual_tcp_T_hand_tcp.as_matrix(), dtype=np.float32),
         steps=args.takeover_steps,
         learning_rate=args.takeover_learning_rate,
         max_tcp_residual_m=args.takeover_max_residual_m,
         target_count=args.takeover_target_count,
+        contact_point_count_per_link=args.takeover_contact_points_per_link,
+        contact_loss_weight=args.takeover_contact_loss_weight,
+        hand_to_target_weight=args.takeover_hand_to_target_weight,
+        joint_prior_weight=args.takeover_joint_prior_weight,
+        residual_weight=args.takeover_residual_weight,
         device=args.device,
     )
     takeover_plan = takeover.plan(
