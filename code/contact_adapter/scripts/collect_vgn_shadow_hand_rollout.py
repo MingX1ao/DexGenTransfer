@@ -623,6 +623,12 @@ def _transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
 def _write_contact_prior_ply(path: Path, points_world: np.ndarray, scores: np.ndarray) -> None:
     points = np.asarray(points_world, dtype=np.float32)
     colors = _heatmap_colors(np.asarray(scores, dtype=np.float32))
+    _write_colored_ply(path, points, colors)
+
+
+def _write_colored_ply(path: Path, points: np.ndarray, colors: np.ndarray) -> None:
+    points = np.asarray(points, dtype=np.float32)
+    colors = np.asarray(colors, dtype=np.uint8)
     if points.ndim != 2 or points.shape[1] != 3:
         raise ValueError(f"points_world must have shape (N, 3), got {points.shape}")
     if colors.shape != (points.shape[0], 3):

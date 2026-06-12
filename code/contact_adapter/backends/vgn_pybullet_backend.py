@@ -52,28 +52,39 @@ SHADOW_HAND_DEFAULT_SLIGHT_CURL = {
     "shadow_WRJ2": 0.0,
     "shadow_WRJ1": 0.0,
     "shadow_FFJ4": 0.0,
-    "shadow_FFJ3": 0.20,
-    "shadow_FFJ2": 0.25,
-    "shadow_FFJ1": 0.15,
+    "shadow_FFJ3": 0.30,
+    "shadow_FFJ2": 0.30,
+    "shadow_FFJ1": 0.30,
     "shadow_MFJ4": 0.0,
-    "shadow_MFJ3": 0.20,
-    "shadow_MFJ2": 0.25,
-    "shadow_MFJ1": 0.15,
+    "shadow_MFJ3": 0.30,
+    "shadow_MFJ2": 0.30,
+    "shadow_MFJ1": 0.30,
     "shadow_RFJ4": 0.0,
-    "shadow_RFJ3": 0.20,
-    "shadow_RFJ2": 0.25,
-    "shadow_RFJ1": 0.15,
+    "shadow_RFJ3": 0.30,
+    "shadow_RFJ2": 0.30,
+    "shadow_RFJ1": 0.30,
     "shadow_LFJ5": 0.0,
     "shadow_LFJ4": 0.0,
-    "shadow_LFJ3": 0.20,
-    "shadow_LFJ2": 0.25,
-    "shadow_LFJ1": 0.15,
+    "shadow_LFJ3": 0.30,
+    "shadow_LFJ2": 0.30,
+    "shadow_LFJ1": 0.30,
     "shadow_THJ5": 0.0,
     "shadow_THJ4": 0.25,
     "shadow_THJ3": 0.0,
     "shadow_THJ2": 0.10,
     "shadow_THJ1": 0.15,
 }
+SHADOW_PALMAR_CONTACT_FINGER_SUFFIXES = (
+    "proximal",
+    "middle",
+    "distal",
+    "tip",
+)
+SHADOW_PALMAR_CONTACT_LINK_Y_MAX_M = 0.003
+SHADOW_PALM_CONTACT_X_BOUNDS_M = (-0.04, 0.05)
+SHADOW_PALM_CONTACT_Z_BOUNDS_M = (0.005, 0.095)
+SHADOW_PALMAR_CONTACT_RGBA = (0.1, 0.85, 0.25, 1.0)
+SHADOW_NON_PALMAR_CONTACT_RGBA = (0.55, 0.55, 0.55, 0.35)
 PANDA_FULL_ARM_BASE_POSITION_WORLD = (-0.45, 0.15, 0.0)
 VGN_WORKSPACE_CENTER_WORLD = (0.15, 0.15, 0.05)
 POST_RESET_SETTLE_TIMEOUT_S = 8.0
@@ -1105,6 +1116,7 @@ class FullArmShadowHandRobot:
         self._disable_base_collisions()
         self._set_default_arm_pose()
         self._set_default_hand_pose()
+        self._color_contact_regions()
         self._set_finger_width(self.max_opening_width, kinematics=True)
         self.update_tcp_constraint(T_world_tcp, kinematics=True)
 
@@ -1255,12 +1267,38 @@ class FullArmShadowHandRobot:
                 continue
             self.world.p.setCollisionFilterPair(self.body.uid, body.uid, -1, -1, 0)
 
+    def _color_contact_regions(self) -> None:
+        for name, link in self.body.links.items():
+            link_name = str(name)
+            if not link_name.startswith("shadow_"):
+                continue
+            rgba = (
+                SHADOW_PALMAR_CONTACT_RGBA
+                if link_name == "shadow_palm" or _is_shadow_palmar_finger_link(link_name)
+                else SHADOW_NON_PALMAR_CONTACT_RGBA
+            )
+            self.world.p.changeVisualShape(
+                self.body.uid,
+                int(link.link_index),
+                rgbaColor=rgba,
+            )
+
     def is_object_hand_contact(self, contact: Any) -> bool:
-        names = {
-            getattr(contact.bodyA, "name", ""),
-            getattr(contact.bodyB, "name", ""),
-        }
-        return self.body.name in names and not (names & {"plane", "box"})
+        if getattr(contact.bodyA, "uid", None) == self.body.uid:
+            robot_link_index = int(contact.linkA.link_index)
+            point_world = np.asarray(contact.point, dtype=np.float64)
+            other_name = getattr(contact.bodyB, "name", "")
+        elif getattr(contact.bodyB, "uid", None) == self.body.uid:
+            robot_link_index = int(contact.linkB.link_index)
+            point_world = np.asarray(contact.point, dtype=np.float64)
+            other_name = getattr(contact.bodyA, "name", "")
+        else:
+            return False
+        if other_name in {"plane", "box"}:
+            return False
+        if robot_link_index not in self._hand_link_indices:
+            return False
+        return self._is_palmar_contact(robot_link_index, point_world)
 
     def contact_records(self, phase: str, time_s: float) -> list[ContactRecord]:
         records: list[ContactRecord] = []
@@ -1302,14 +1340,34 @@ class FullArmShadowHandRobot:
             robot_link_index = int(point[3] if robot_is_a else point[4])
             other_uid = int(point[2] if robot_is_a else point[1])
             other_body = self.world.bodies.get(other_uid)
+            hand_point = np.asarray(point[5] if robot_is_a else point[6], dtype=np.float64)
             if other_body is None or other_body is self.body:
                 continue
             if getattr(other_body, "name", "") in setup_names:
                 continue
             if robot_link_index not in self._hand_link_indices:
                 continue
+            if not self._is_palmar_contact(robot_link_index, hand_point):
+                continue
             points.append(point)
         return points
+
+    def _is_palmar_contact(self, link_index: int, point_world: np.ndarray) -> bool:
+        link_name = _link_name(self.body, link_index)
+        if link_name is None:
+            return False
+        local = _point_in_body_link_frame(self.world.p, self.body.uid, link_index, point_world)
+        if link_name == "shadow_palm":
+            x_min, x_max = SHADOW_PALM_CONTACT_X_BOUNDS_M
+            z_min, z_max = SHADOW_PALM_CONTACT_Z_BOUNDS_M
+            return (
+                x_min <= float(local[0]) <= x_max
+                and float(local[1]) <= SHADOW_PALMAR_CONTACT_LINK_Y_MAX_M
+                and z_min <= float(local[2]) <= z_max
+            )
+        if not _is_shadow_palmar_finger_link(link_name):
+            return False
+        return float(local[1]) <= SHADOW_PALMAR_CONTACT_LINK_Y_MAX_M
 
 
 def _retreat_pose(target: Any) -> Any:
@@ -1389,6 +1447,36 @@ def _link_name(body: Any | None, link_index: int) -> str | None:
         if int(link.link_index) == int(link_index):
             return str(name)
     return None
+
+
+def _point_in_body_link_frame(
+    pybullet_client: Any,
+    body_uid: int,
+    link_index: int,
+    point_world: np.ndarray,
+) -> np.ndarray:
+    point = np.asarray(point_world, dtype=np.float64)
+    if int(link_index) < 0:
+        position, orientation = pybullet_client.getBasePositionAndOrientation(body_uid)
+    else:
+        state = pybullet_client.getLinkState(body_uid, int(link_index))
+        position, orientation = (state[4], state[5]) if len(state) >= 6 else (state[0], state[1])
+    inv_position, inv_orientation = pybullet_client.invertTransform(position, orientation)
+    local, _ = pybullet_client.multiplyTransforms(
+        inv_position,
+        inv_orientation,
+        point.tolist(),
+        [0.0, 0.0, 0.0, 1.0],
+    )
+    return np.asarray(local, dtype=np.float64)
+
+
+def _is_shadow_palmar_finger_link(link_name: str) -> bool:
+    if not str(link_name).startswith("shadow_"):
+        return False
+    if any(token in link_name for token in ("knuckle", "metacarpal", "base", "hub")):
+        return False
+    return str(link_name).endswith(SHADOW_PALMAR_CONTACT_FINGER_SUFFIXES)
 
 
 def _robot_joint_state(gripper: Any) -> tuple[np.ndarray, np.ndarray] | None:
