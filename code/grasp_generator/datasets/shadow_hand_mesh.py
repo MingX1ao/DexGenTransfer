@@ -1,0 +1,241 @@
+from __future__ import annotations
+
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+
+
+@dataclass(frozen=True)
+class HandMesh:
+    vertices: np.ndarray
+    faces: np.ndarray
+
+
+class ShadowHandMeshBuilder:
+    def __init__(self, dexgraspnet_root: Path, *, device: str = "cpu") -> None:
+        self.dexgraspnet_root = Path(dexgraspnet_root).resolve()
+        self.device = torch.device(device)
+        pykin_root = self.dexgraspnet_root / "thirdparty" / "pytorch_kinematics"
+        if not pykin_root.is_dir():
+            raise FileNotFoundError(f"missing pytorch_kinematics: {pykin_root}")
+        if str(pykin_root) not in sys.path:
+            sys.path.insert(0, str(pykin_root))
+        import pytorch_kinematics as pk
+
+        self.mjcf_path = (
+            self.dexgraspnet_root
+            / "grasp_generation"
+            / "mjcf"
+            / "shadow_hand_wrist_free.xml"
+        )
+        if not self.mjcf_path.is_file():
+            raise FileNotFoundError(f"missing Shadow Hand MJCF: {self.mjcf_path}")
+        old_cwd = Path.cwd()
+        try:
+            os.chdir(self.mjcf_path.parent.parent)
+            self.chain = pk.build_chain_from_mjcf(self.mjcf_path.read_text()).to(
+                dtype=torch.float,
+                device=self.device,
+            )
+        finally:
+            os.chdir(old_cwd)
+        self.link_meshes = self._build_link_meshes()
+
+    def mesh_from_hand_pose(self, hand_pose: np.ndarray) -> HandMesh:
+        hand_pose = np.asarray(hand_pose, dtype=np.float32).reshape(-1)
+        expected_dim = 3 + 6 + len(self.chain.get_joint_parameter_names())
+        if hand_pose.shape != (expected_dim,):
+            raise ValueError(f"hand_pose must have shape ({expected_dim},), got {hand_pose.shape}")
+        translation = hand_pose[:3]
+        rotation = _rotation_from_ortho6d(hand_pose[3:9])
+        joint_values = torch.as_tensor(
+            hand_pose[9:][None, :],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        status = self.chain.forward_kinematics(joint_values)
+        vertices_out: list[np.ndarray] = []
+        faces_out: list[np.ndarray] = []
+        vertex_offset = 0
+        for link_name, link_mesh in self.link_meshes.items():
+            if link_name not in status:
+                raise ValueError(f"FK status missing link: {link_name}")
+            local_vertices = torch.as_tensor(
+                link_mesh.vertices,
+                dtype=torch.float32,
+                device=self.device,
+            )
+            transformed = status[link_name].transform_points(local_vertices)
+            if transformed.ndim == 3:
+                transformed = transformed[0]
+            vertices = transformed.detach().cpu().numpy().astype(np.float32)
+            vertices = vertices @ rotation.T + translation
+            vertices_out.append(vertices.astype(np.float32))
+            faces_out.append(link_mesh.faces.astype(np.int64) + vertex_offset)
+            vertex_offset += vertices.shape[0]
+        return HandMesh(
+            vertices=np.concatenate(vertices_out, axis=0),
+            faces=np.concatenate(faces_out, axis=0),
+        )
+
+    def _build_link_meshes(self) -> dict[str, HandMesh]:
+        meshes: dict[str, HandMesh] = {}
+
+        def recurse(body: object) -> None:
+            visuals = body.link.visuals
+            if len(visuals) > 0:
+                link_vertices: list[np.ndarray] = []
+                link_faces: list[np.ndarray] = []
+                vertex_offset = 0
+                for visual in visuals:
+                    vertices, faces = _visual_mesh(visual)
+                    vertices_tensor = torch.as_tensor(
+                        vertices,
+                        dtype=torch.float32,
+                        device=self.device,
+                    )
+                    transformed = visual.offset.to(self.device).transform_points(vertices_tensor)
+                    vertices_np = transformed.detach().cpu().numpy().astype(np.float32)
+                    link_vertices.append(vertices_np)
+                    link_faces.append(faces.astype(np.int64) + vertex_offset)
+                    vertex_offset += vertices_np.shape[0]
+                meshes[body.link.name] = HandMesh(
+                    vertices=np.concatenate(link_vertices, axis=0),
+                    faces=np.concatenate(link_faces, axis=0),
+                )
+            for child in body.children:
+                recurse(child)
+
+        recurse(self.chain._root)
+        if not meshes:
+            raise ValueError("Shadow Hand MJCF produced no visual meshes")
+        return meshes
+
+
+def _visual_mesh(visual: object) -> tuple[np.ndarray, np.ndarray]:
+    geom_type = str(visual.geom_type)
+    if geom_type == "box":
+        half_extents = np.asarray(visual.geom_param.detach().cpu().numpy(), dtype=np.float32)
+        return _box_mesh(half_extents)
+    if geom_type == "capsule":
+        radius, half_height = np.asarray(visual.geom_param.detach().cpu().numpy(), dtype=np.float32)
+        return _capsule_mesh(float(radius), float(half_height))
+    raise ValueError(f"unsupported Shadow Hand visual geom_type: {geom_type}")
+
+
+def _box_mesh(half_extents: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    x, y, z = half_extents.astype(np.float32)
+    vertices = np.asarray(
+        [
+            [-x, -y, -z],
+            [x, -y, -z],
+            [x, y, -z],
+            [-x, y, -z],
+            [-x, -y, z],
+            [x, -y, z],
+            [x, y, z],
+            [-x, y, z],
+        ],
+        dtype=np.float32,
+    )
+    faces = np.asarray(
+        [
+            [0, 1, 2],
+            [0, 2, 3],
+            [4, 6, 5],
+            [4, 7, 6],
+            [0, 4, 5],
+            [0, 5, 1],
+            [1, 5, 6],
+            [1, 6, 2],
+            [2, 6, 7],
+            [2, 7, 3],
+            [3, 7, 4],
+            [3, 4, 0],
+        ],
+        dtype=np.int64,
+    )
+    return vertices, faces
+
+
+def _capsule_mesh(
+    radius: float,
+    half_height: float,
+    *,
+    radial_segments: int = 12,
+    cap_segments: int = 6,
+) -> tuple[np.ndarray, np.ndarray]:
+    if radius <= 0.0 or half_height <= 0.0:
+        raise ValueError("capsule radius and half_height must be positive")
+    rings: list[tuple[float, float]] = []
+    rings.append((0.0, -half_height - radius))
+    for index in range(1, cap_segments + 1):
+        phi = -0.5 * np.pi + index * (0.5 * np.pi / cap_segments)
+        rings.append((radius * np.cos(phi), -half_height + radius * np.sin(phi)))
+    rings.append((radius, half_height))
+    for index in range(1, cap_segments):
+        phi = index * (0.5 * np.pi / cap_segments)
+        rings.append((radius * np.cos(phi), half_height + radius * np.sin(phi)))
+    rings.append((0.0, half_height + radius))
+
+    vertices: list[list[float]] = []
+    ring_indices: list[list[int]] = []
+    for ring_radius, z in rings:
+        if ring_radius <= 1e-8:
+            ring_indices.append([len(vertices)])
+            vertices.append([0.0, 0.0, z])
+            continue
+        indices = []
+        for segment in range(radial_segments):
+            theta = 2.0 * np.pi * segment / radial_segments
+            indices.append(len(vertices))
+            vertices.append([ring_radius * np.cos(theta), ring_radius * np.sin(theta), z])
+        ring_indices.append(indices)
+
+    faces: list[list[int]] = []
+    for lower, upper in zip(ring_indices[:-1], ring_indices[1:]):
+        if len(lower) == 1:
+            center = lower[0]
+            for segment in range(radial_segments):
+                faces.append([center, upper[segment], upper[(segment + 1) % radial_segments]])
+        elif len(upper) == 1:
+            center = upper[0]
+            for segment in range(radial_segments):
+                faces.append([lower[segment], center, lower[(segment + 1) % radial_segments]])
+        else:
+            for segment in range(radial_segments):
+                a = lower[segment]
+                b = lower[(segment + 1) % radial_segments]
+                c = upper[segment]
+                d = upper[(segment + 1) % radial_segments]
+                faces.append([a, c, b])
+                faces.append([b, c, d])
+
+    vertices_np = np.asarray(vertices, dtype=np.float32)
+    faces_np = np.asarray(faces, dtype=np.int64)
+    vertices_np[:, 2] -= np.float32(half_height)
+    return vertices_np, faces_np
+
+
+def _rotation_from_ortho6d(rot6d: np.ndarray) -> np.ndarray:
+    x_raw = np.asarray(rot6d[:3], dtype=np.float32)
+    y_raw = np.asarray(rot6d[3:6], dtype=np.float32)
+    x_vec = _normalize(x_raw)
+    y_vec = _normalize(y_raw)
+    middle = _normalize(x_vec + y_vec)
+    orthmid = _normalize(x_vec - y_vec)
+    x_vec = _normalize(middle + orthmid)
+    y_vec = _normalize(middle - orthmid)
+    z_vec = _normalize(np.cross(x_vec, y_vec))
+    return np.stack([x_vec, y_vec, z_vec], axis=1).astype(np.float32)
+
+
+def _normalize(vector: np.ndarray) -> np.ndarray:
+    norm = float(np.linalg.norm(vector))
+    if norm <= 1e-8:
+        raise ValueError("cannot normalize near-zero vector")
+    return (vector / np.float32(norm)).astype(np.float32)

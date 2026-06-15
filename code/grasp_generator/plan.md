@@ -83,22 +83,53 @@ grasp_generator/
     dexgraspnet.py
     torch_dataset.py
     view_sampling.py
+    shadow_hand_mesh.py
+    ply.py
+  scripts/
+    datasets/
+      build_dexgraspnet_partial.py
+      build_dexgraspnet_full.py
+    debug/
+      export_partial_sample_ply.py
   losses.py
   inference.py
 ```
 
 ## Near-Term Tasks
 
-1. Define the common target schema around gripper-frame wrist/palm SE(3),
+Completed:
+
+1. Added strict DexGraspNet full-surface builder as a diagnostic path.
+2. Added strict DexGraspNet partial-view builder as the current main data path.
+   It creates synthetic gripper frames from DexGraspNet wrist poses and exports
+   `partial_points_object`, `partial_points_gripper`, `object_T_gripper`,
+   `gripper_T_wrist`, and `object_T_wrist`.
+3. Added optional PLY export for both full and partial dataset builders.
+4. Added batch debug export for partial datasets. It writes partial point
+   clouds, object/gripper/wrist axes, and full Shadow Hand mesh in both object
+   and gripper frames.
+5. Implemented full Shadow Hand debug mesh export without depending on
+   DexGraspNet `HandModel`, because the current environment lacks `pytorch3d`.
+   The debug mesh is generated from the MJCF visual geometry and
+   `pytorch_kinematics` FK.
+
+Next:
+
+1. Run batch debug export on a representative subset and manually inspect:
+   - whether the partial point cloud is on the hand approach side;
+   - whether synthetic gripper x-axis points toward the object;
+   - whether `gripper_T_wrist` is geometrically plausible and stable;
+   - whether the full Shadow Hand mesh aligns with the partial cloud.
+2. Decide the canonical synthetic gripper frame convention for DexGraspNet:
+   wrist axis choice, gripper origin offset, and axis sign rules.
+3. Add a small audit script that summarizes `gripper_T_wrist` translation and
+   rotation distributions across the partial dataset, grouped by object/category
+   if useful.
+4. Define the common target schema around gripper-frame wrist/palm SE(3),
    contact intent, confidence, and embodiment metadata.
-2. Keep Shadow Hand joint positions in a separate target namespace with explicit
+5. Keep Shadow Hand joint positions in a separate target namespace with explicit
    joint names and hand type.
-3. Convert DexGraspNet samples from full-mesh input to synthetic partial-view
-   samples by choosing an approach/view direction and rendering or sampling only
-   the visible object surface.
-4. Define a synthetic virtual gripper frame for DexGraspNet samples so the
-   training target is `gripper_T_wrist` instead of only `object_T_wrist`.
-5. Implement a first deterministic baseline:
+6. Implement a first deterministic baseline:
 
    ```text
    partial points + gripper SE(3) context
@@ -107,10 +138,10 @@ grasp_generator/
      -> ShadowJointHead
    ```
 
-6. Add evaluation metrics for gripper-frame wrist error, contact consistency,
+7. Add evaluation metrics for gripper-frame wrist error, contact consistency,
    collision/proximity proxies, confidence calibration, and hand-head-specific
    joint error.
-7. Integrate the trained generator into the Shadow Hand staged rollout path and
+8. Integrate the trained generator into the Shadow Hand staged rollout path and
    run force-closure refinement only after executing the generated pregrasp.
 
 ## Open Questions
@@ -149,3 +180,19 @@ concatenated 31D Shadow Hand pose target.
 The full-surface builder remains available as a diagnostic path under
 `grasp_generator.scripts.datasets.build_dexgraspnet_full`. The partial-view
 builder is the current main path.
+
+For frame sanity checks, run:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
+  -m grasp_generator.scripts.debug.export_partial_sample_ply \
+  --dataset-root outputs/grasp_generator/dexgraspnet_partial_v1 \
+  --output-dir outputs/grasp_generator/grasp_data_debug \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --start-index 0 \
+  --max-samples 16 \
+  --overwrite
+```
+
+Each debug sample contains object-frame and gripper-frame PLY files with partial
+points, coordinate axes, and the full Shadow Hand mesh.

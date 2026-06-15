@@ -128,3 +128,42 @@ print(len(dataset))
 print(sample["hand_pose"].shape)
 PY
 ```
+
+## Debug Visualization
+
+Batch export partial-view samples with point clouds, frame axes, and the full
+Shadow Hand mesh:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
+  -m grasp_generator.scripts.debug.export_partial_sample_ply \
+  --dataset-root outputs/grasp_generator/dexgraspnet_partial \
+  --output-dir outputs/grasp_generator/grasp_data_debug \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --start-index 0 \
+  --max-samples 16 \
+  --overwrite
+```
+
+The script writes one subdirectory per sample:
+
+```text
+<output-dir>/
+  debug_manifest.json
+  sample_000000_<object_code>_grasp_000000/
+    object_view_partial_axes_hand.ply
+    gripper_view_partial_axes_hand.ply
+    metadata.json
+```
+
+Each sample directory contains:
+
+- `object_view_partial_axes_hand.ply`: partial points in object frame, full
+  Shadow Hand mesh, plus object, gripper, and wrist axes.
+- `gripper_view_partial_axes_hand.ply`: partial points in gripper frame, full
+  Shadow Hand mesh, plus object, gripper, and wrist axes expressed in gripper
+  coordinates.
+- `metadata.json`: source sample and export settings.
+
+Axis colors follow the common convention: x red, y green, z blue. Partial
+points are gray, and the hand mesh is yellow.
