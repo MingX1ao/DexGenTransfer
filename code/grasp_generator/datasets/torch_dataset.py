@@ -23,6 +23,12 @@ class DexGraspNetGraspDataset(Dataset[dict[str, Any]]):
     def __init__(self, dataset_root: str | Path) -> None:
         self.dataset_root = Path(dataset_root)
         self.metadata = _read_json(self.dataset_root / "dataset.json")
+        self.dataset_format = str(self.metadata["dataset_format"])
+        if self.dataset_format not in (
+            "grasp_generator_dexgraspnet_v0",
+            "grasp_generator_dexgraspnet_partial_v1",
+        ):
+            raise ValueError(f"unsupported dataset_format: {self.dataset_format}")
         rows = _read_jsonl(self.dataset_root / "manifest.jsonl")
         self.samples = [
             GraspGeneratorSample(
@@ -43,8 +49,7 @@ class DexGraspNetGraspDataset(Dataset[dict[str, Any]]):
     def __getitem__(self, index: int) -> dict[str, Any]:
         spec = self.samples[index]
         with np.load(spec.sample_path, allow_pickle=False) as sample:
-            return {
-                "object_points": _float_tensor(sample["object_points"]),
+            output = {
                 "wrist_translation": _float_tensor(sample["wrist_translation"]),
                 "wrist_rotation_matrix": _float_tensor(sample["wrist_rotation_matrix"]),
                 "wrist_rot6d": _float_tensor(sample["wrist_rot6d"]),
@@ -55,6 +60,24 @@ class DexGraspNetGraspDataset(Dataset[dict[str, Any]]):
                 "object_code": spec.object_code,
                 "sample_path": spec.sample_path.as_posix(),
             }
+            if self.dataset_format == "grasp_generator_dexgraspnet_v0":
+                output["object_points"] = _float_tensor(sample["object_points"])
+            elif self.dataset_format == "grasp_generator_dexgraspnet_partial_v1":
+                output.update(
+                    {
+                        "partial_points_object": _float_tensor(sample["partial_points_object"]),
+                        "partial_points_gripper": _float_tensor(sample["partial_points_gripper"]),
+                        "object_T_gripper": _float_tensor(sample["object_T_gripper"]),
+                        "gripper_T_wrist": _float_tensor(sample["gripper_T_wrist"]),
+                        "object_T_wrist": _float_tensor(sample["object_T_wrist"]),
+                        "approach_direction_object": _float_tensor(
+                            sample["approach_direction_object"]
+                        ),
+                        "object_center": _float_tensor(sample["object_center"]),
+                        "hand_type": str(sample["hand_type"]),
+                    }
+                )
+            return output
 
 
 def _float_tensor(array: np.ndarray) -> torch.Tensor:

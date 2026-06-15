@@ -2,8 +2,8 @@
 
 Data-driven Shadow Hand grasp generation utilities.
 
-Current focus: build a compact DexGraspNet-derived dataset for training a first
-hand pose generator.
+Current focus: build DexGraspNet-derived partial-view samples with synthetic
+gripper frames for training a first gripper-conditioned grasp generator.
 
 ## Environment
 
@@ -13,15 +13,15 @@ Use the DexGraspNet environment for the current scripts:
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python ...
 ```
 
-## Build DexGraspNet Derived Dataset
+## Build DexGraspNet Partial-View Dataset
 
 From the repository root:
 
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
-  -m grasp_generator.build_dexgraspnet_dataset \
+  -m grasp_generator.scripts.datasets.build_dexgraspnet_partial \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
-  --output-root outputs/grasp_generator/dexgraspnet_v0 \
+  --output-root outputs/grasp_generator/dexgraspnet_partial_v1 \
   --num-points 2048 \
   --overwrite
 ```
@@ -30,14 +30,26 @@ Useful smoke-test command:
 
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
-  -m grasp_generator.build_dexgraspnet_dataset \
+  -m grasp_generator.scripts.datasets.build_dexgraspnet_partial \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
-  --output-root /tmp/grasp_generator_dexgraspnet_smoke \
-  --num-points 128 \
+  --output-root outputs/grasp_generator/dexgraspnet_partial \
+  --num-points 2048 \
+  --visibility-probe-points 512 \
   --max-objects 1 \
   --max-grasps-per-object 2 \
-  --overwrite \
-  --no-progress
+  --export-ply \
+  --overwrite 
+```
+
+The older full-surface diagnostic builder is still available:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
+  -m grasp_generator.scripts.datasets.build_dexgraspnet_full \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --output-root outputs/grasp_generator/dexgraspnet_full_v0 \
+  --num-points 2048 \
+  --overwrite
 ```
 
 ## CLI Arguments
@@ -45,10 +57,16 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
 - `--dexgraspnet-root`: DexGraspNet repository/data root. Expected to contain
   `dexgraspnet/*.npy` and `meshdata/<object_code>/coacd/decomposed.obj`.
 - `--output-root`: output dataset directory.
-- `--num-points`: number of sampled scaled object surface points per grasp.
+- `--num-points`: number of sampled visible object surface points per grasp.
+- `--visibility-probe-points`: full-surface probe point count used to estimate
+  the object center for synthetic view construction.
+- `--wrist-axis`: DexGraspNet wrist axis used as the approach-axis hint.
+- `--gripper-origin-offset-m`: offset from wrist origin to synthetic gripper
+  frame origin along the approach direction.
 - `--max-objects`: optional object cap for debugging.
 - `--max-grasps-per-object`: optional grasp cap per object for debugging.
 - `--seed`: deterministic surface sampling seed.
+- `--export-ply`: write ASCII PLY point clouds under `<output-root>/ply/`.
 - `--overwrite`: remove and rebuild an existing output directory.
 - `--no-progress`: disable tqdm progress bars.
 
@@ -61,35 +79,52 @@ or non-triangle OBJ faces raise errors instead of falling back.
 <output-root>/
   dataset.json
   manifest.jsonl
+  ply/
   samples/
     <object_code>/
       grasp_000000.npz
       grasp_000001.npz
 ```
 
-Each sample stores:
+Partial-view samples store:
 
-- `object_points`: `(N, 3) float32`, sampled object surface points after
-  applying the DexGraspNet object scale.
+- `partial_points_object`: `(N, 3) float32`, visible sampled object surface
+  points in object coordinates after applying the DexGraspNet object scale.
+- `partial_points_gripper`: `(N, 3) float32`, the same points in the synthetic
+  gripper frame.
+- `object_T_gripper`: `(4, 4) float32`.
+- `gripper_T_wrist`: `(4, 4) float32`, the common wrist target for training.
+- `object_T_wrist`: `(4, 4) float32`.
+- `approach_direction_object`: `(3,) float32`.
+- `object_center`: `(3,) float32`.
 - `wrist_translation`: `(3,) float32`.
 - `wrist_rotation_matrix`: `(3, 3) float32`.
 - `wrist_rot6d`: `(6,) float32`.
+- `hand_type`: scalar string, currently `shadow_hand`.
 - `hand_joint_positions`: `(22,) float32`, DexGraspNet Shadow Hand joint order.
 - `hand_pose`: `(31,) float32`, concatenated
   `wrist_translation + wrist_rot6d + hand_joint_positions`.
 - `scale`: scalar `float32`.
 - `grasp_index`: scalar `int64`.
 
+When `--export-ply` is set, partial-view exports also write:
+
+- `ply/<object_code>/grasp_XXXXXX_partial_object.ply`
+- `ply/<object_code>/grasp_XXXXXX_partial_gripper.ply`
+
+The full-surface builder writes:
+
+- `ply/<object_code>/grasp_XXXXXX_object_points.ply`
+
 ## Load Dataset
 
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python - <<'PY'
-from grasp_generator.dataset import DexGraspNetGraspDataset
+from grasp_generator.datasets.torch_dataset import DexGraspNetGraspDataset
 
-dataset = DexGraspNetGraspDataset("outputs/grasp_generator/dexgraspnet_v0")
+dataset = DexGraspNetGraspDataset("outputs/grasp_generator/dexgraspnet_partial_v1")
 sample = dataset[0]
 print(len(dataset))
-print(sample["object_points"].shape)
 print(sample["hand_pose"].shape)
 PY
 ```
