@@ -251,3 +251,9 @@ can introduce object-hand penetration. The dataset writer stores the mapped MANO
 root pose, the 16D initial finger vector, the 45D MANO hand pose, the 3D global
 orient, the 48D full pose container, eval-only refined MANO pose fields, and
 retargeting metadata.
+
+The next simulation stage should use MuJoCo to validate retargeted MANO grasps.
+The simulator's purpose is MANO grasp stability checking, not validation of the
+original Shadow Hand DexGraspNet labels. The first MuJoCo evaluator should report
+non-penetration, contact distribution, object slip/displacement, and short
+rollout stability for the MANO hand initialized from the landmark-only fit.

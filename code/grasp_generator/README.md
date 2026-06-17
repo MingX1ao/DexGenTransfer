@@ -19,6 +19,12 @@ Run commands through that environment:
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python ...
 ```
 
+Update an existing environment after dependency changes:
+
+```bash
+conda env update -f code/grasp_generator/env.yml --prune
+```
+
 MANO support comes from `smplx`. The MANO assets themselves are external files
 and should follow this convention:
 
@@ -32,6 +38,11 @@ MANO_LEFT_PKL=$MANO_MODEL_ROOT/MANO_LEFT.pkl
 For the current project, `MANO_RIGHT.pkl` is the minimum required asset. Use
 `MANO_LEFT.pkl` only if you need a left-hand canonical branch or mirrored
 retargeting.
+
+MuJoCo is included for MANO grasp stability validation. The simulator is not
+used to re-validate the original Shadow Hand DexGraspNet data; its role is to
+evaluate whether the retargeted MANO grasp is non-penetrating, contact-stable,
+and robust under a short physics rollout.
 
 ## Build DexGraspNet Partial-View Dataset
 
