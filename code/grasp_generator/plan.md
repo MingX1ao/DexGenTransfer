@@ -1,6 +1,6 @@
 # Grasp Generator Development Plan
 
-Status date: 2026-06-15.
+Status date: 2026-06-17.
 
 ## Goal
 
@@ -112,19 +112,22 @@ Completed:
    DexGraspNet `HandModel`, because the current environment lacks `pytorch3d`.
    The debug mesh is generated from the MJCF visual geometry and
    `pytorch_kinematics` FK.
+6. Completed partial-view data quality audit for the current DexGraspNet
+   builder. The visible point sampling now performs hidden-surface removal
+   after front-facing candidate sampling, avoiding occluded internal surfaces
+   such as bottle-cap underside points seen from below.
+7. Added parallel object-level data generation to the partial-view builder.
+   Workers write per-object manifest fragments and merge them deterministically,
+   with optional fixed GPU assignment through `--gpu-ids`.
 
 Next:
 
-1. Run batch debug export on a representative subset and manually inspect:
-   - whether the partial point cloud is on the hand approach side;
-   - whether synthetic gripper x-axis points toward the object;
-   - whether `gripper_T_wrist` is geometrically plausible and stable;
-   - whether the full Shadow Hand mesh aligns with the partial cloud.
-2. Decide the canonical synthetic gripper frame convention for DexGraspNet:
+1. Generate the full DexGraspNet partial-view dataset with the audited
+   hidden-surface sampling path and 8-worker parallel builder.
+2. Run a final debug export on a representative subset of the full output and
+   spot-check object/gripper/wrist frame alignment before training.
+3. Decide the canonical synthetic gripper frame convention for DexGraspNet:
    wrist axis choice, gripper origin offset, and axis sign rules.
-3. Add a small audit script that summarizes `gripper_T_wrist` translation and
-   rotation distributions across the partial dataset, grouped by object/category
-   if useful.
 4. Define the common target schema around gripper-frame wrist/palm SE(3),
    contact intent, confidence, and embodiment metadata.
 5. Keep Shadow Hand joint positions in a separate target namespace with explicit
@@ -169,6 +172,8 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --output-root outputs/grasp_generator/dexgraspnet_partial_v1 \
   --num-points 2048 \
+  --num-workers 8 \
+  --gpu-ids 0,1,2,3,4,5,6,7 \
   --overwrite
 ```
 
@@ -176,6 +181,11 @@ Each partial-view sample contains visible scaled object surface points in object
 and synthetic gripper frames, `object_T_gripper`, `gripper_T_wrist`,
 `object_T_wrist`, approach direction, Shadow Hand joint positions, and the
 concatenated 31D Shadow Hand pose target.
+
+The current partial-view sampler keeps only hidden-surface-removed front
+surfaces from the synthetic gripper view. The builder can run in parallel over
+objects with `--num-workers`; `--gpu-ids` binds each worker process to a fixed
+`CUDA_VISIBLE_DEVICES` value.
 
 The full-surface builder remains available as a diagnostic path under
 `grasp_generator.scripts.datasets.build_dexgraspnet_full`. The partial-view

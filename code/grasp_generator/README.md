@@ -15,16 +15,31 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python ...
 
 ## Build DexGraspNet Partial-View Dataset
 
-From the repository root:
+Recommended full dataset build from the repository root:
 
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
   -m grasp_generator.scripts.datasets.build_dexgraspnet_partial \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
-  --output-root outputs/grasp_generator/dexgraspnet_partial_v1 \
+  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_partial_v1_hsr \
   --num-points 2048 \
+  --visibility-probe-points 4096 \
+  --wrist-axis x \
+  --gripper-origin-offset-m 0.08 \
+  --num-workers 16 \
+  --gpu-ids 0,1,2,3,4,5,6,7 \
+  --seed 0 \
   --overwrite
 ```
+
+Do not use `--export-ply` for the full build; it would duplicate millions of
+debug point-cloud files and substantially increase runtime and disk usage. Use
+PLY export only for small smoke-test or inspection subsets.
+
+If disk space is less important than build speed, add `--no-compress` to write
+uncompressed `.npz` samples. This avoids per-sample zip compression overhead and
+can be much faster for the full 1.3M-sample build, at the cost of a larger
+dataset directory.
 
 Useful smoke-test command:
 
@@ -34,9 +49,11 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --output-root outputs/grasp_generator/dexgraspnet_partial \
   --num-points 2048 \
-  --visibility-probe-points 512 \
+  --visibility-probe-points 4096 \
   --max-objects 1 \
   --max-grasps-per-object 2 \
+  --num-workers 2 \
+  --gpu-ids 0,1 \
   --export-ply \
   --overwrite 
 ```
@@ -66,12 +83,21 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
 - `--max-objects`: optional object cap for debugging.
 - `--max-grasps-per-object`: optional grasp cap per object for debugging.
 - `--seed`: deterministic surface sampling seed.
+- `--num-workers`: number of parallel object-build worker processes.
+- `--gpu-ids`: optional comma-separated GPU ids assigned round-robin to worker
+  processes. The current builder is mostly NumPy/IO-bound, but each worker
+  binds `CUDA_VISIBLE_DEVICES` once so future CUDA-backed sampling can use the
+  same command.
+- `--no-compress`: write uncompressed `.npz` files for faster generation when
+  disk space is available.
 - `--export-ply`: write ASCII PLY point clouds under `<output-root>/ply/`.
 - `--overwrite`: remove and rebuild an existing output directory.
 - `--no-progress`: disable tqdm progress bars.
 
-The builder is intentionally strict: missing meshes, unexpected `qpos` fields,
-or non-triangle OBJ faces raise errors instead of falling back.
+The partial-view builder samples only hidden-surface-removed front surfaces from
+the synthetic gripper view. The builder is intentionally strict: missing meshes,
+unexpected `qpos` fields, or non-triangle OBJ faces raise errors instead of
+falling back.
 
 ## Output Layout
 

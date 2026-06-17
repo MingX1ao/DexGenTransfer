@@ -7,6 +7,8 @@ import numpy as np
 
 
 WristAxis = Literal["x", "y", "z"]
+_HIDDEN_SURFACE_IMAGE_RESOLUTION = 192
+_HIDDEN_SURFACE_CANDIDATE_MULTIPLIER = 32
 
 
 @dataclass(frozen=True)
@@ -93,17 +95,25 @@ def sample_visible_surface_points(
     if not np.all(np.isfinite(areas)) or float(areas.sum()) <= 0.0:
         raise ValueError("visible mesh surface area must be positive")
     rng = np.random.default_rng(seed)
-    face_indices = rng.choice(len(visible_triangles), size=num_points, p=areas / areas.sum())
-    selected = visible_triangles[face_indices]
-    u = rng.random(num_points, dtype=np.float32)
-    v = rng.random(num_points, dtype=np.float32)
-    flip = (u + v) > 1.0
-    u[flip] = 1.0 - u[flip]
-    v[flip] = 1.0 - v[flip]
-    points = selected[:, 0] + u[:, None] * (selected[:, 1] - selected[:, 0]) + v[:, None] * (
-        selected[:, 2] - selected[:, 0]
+    candidate_count = max(
+        num_points * _HIDDEN_SURFACE_CANDIDATE_MULTIPLIER,
+        _HIDDEN_SURFACE_IMAGE_RESOLUTION * _HIDDEN_SURFACE_IMAGE_RESOLUTION // 2,
     )
-    return points.astype(np.float32)
+    candidate_points = _sample_triangles(visible_triangles, areas, candidate_count, rng)
+    visible_points = _hidden_surface_remove(
+        candidate_points,
+        view_origin=view_origin,
+        object_center=scaled_vertices.mean(axis=0),
+        image_resolution=_HIDDEN_SURFACE_IMAGE_RESOLUTION,
+    )
+    if visible_points.shape[0] == 0:
+        raise ValueError("hidden-surface removal removed all visible candidates")
+    selected_indices = rng.choice(
+        visible_points.shape[0],
+        size=num_points,
+        replace=visible_points.shape[0] < num_points,
+    )
+    return visible_points[selected_indices].astype(np.float32)
 
 
 def transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
@@ -133,6 +143,82 @@ def _normalize(vector: np.ndarray) -> np.ndarray:
     return (vector / np.float32(norm)).astype(np.float32)
 
 
+def _sample_triangles(
+    triangles: np.ndarray,
+    areas: np.ndarray,
+    num_points: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    face_indices = rng.choice(len(triangles), size=num_points, p=areas / areas.sum())
+    selected = triangles[face_indices]
+    u = rng.random(num_points, dtype=np.float32)
+    v = rng.random(num_points, dtype=np.float32)
+    flip = (u + v) > 1.0
+    u[flip] = 1.0 - u[flip]
+    v[flip] = 1.0 - v[flip]
+    points = selected[:, 0] + u[:, None] * (selected[:, 1] - selected[:, 0]) + v[:, None] * (
+        selected[:, 2] - selected[:, 0]
+    )
+    return points.astype(np.float32)
+
+
+def _hidden_surface_remove(
+    points: np.ndarray,
+    *,
+    view_origin: np.ndarray,
+    object_center: np.ndarray,
+    image_resolution: int,
+) -> np.ndarray:
+    points = np.asarray(points, dtype=np.float32)
+    view_origin = np.asarray(view_origin, dtype=np.float32).reshape(3)
+    object_center = np.asarray(object_center, dtype=np.float32).reshape(3)
+    forward = _normalize(object_center - view_origin)
+    right = _orthogonal_axis(forward)
+    up = _normalize(np.cross(right, forward))
+
+    relative = points - view_origin[None, :]
+    depth = relative @ forward
+    in_front = depth > 0.0
+    if not np.any(in_front):
+        return np.empty((0, 3), dtype=np.float32)
+    points = points[in_front]
+    relative = relative[in_front]
+    depth = depth[in_front]
+    x = relative @ right
+    y = relative @ up
+
+    xy = np.stack([x, y], axis=1)
+    xy_min = xy.min(axis=0)
+    xy_max = xy.max(axis=0)
+    span = xy_max - xy_min
+    valid_axes = span > 1e-8
+    if not np.any(valid_axes):
+        nearest = int(np.argmin(depth))
+        return points[nearest : nearest + 1]
+    span = np.where(valid_axes, span, 1.0).astype(np.float32)
+    normalized = (xy - xy_min[None, :]) / span[None, :]
+    pixel = np.floor(normalized * np.float32(image_resolution - 1)).astype(np.int64)
+    pixel = np.clip(pixel, 0, image_resolution - 1)
+    linear_pixel = pixel[:, 1] * image_resolution + pixel[:, 0]
+
+    order = np.lexsort((depth, linear_pixel))
+    sorted_pixels = linear_pixel[order]
+    first_in_pixel = np.concatenate(
+        [np.asarray([True]), sorted_pixels[1:] != sorted_pixels[:-1]],
+        axis=0,
+    )
+    visible_indices = order[first_in_pixel]
+    return points[visible_indices].astype(np.float32)
+
+
+def _orthogonal_axis(axis: np.ndarray) -> np.ndarray:
+    axis = _normalize(axis)
+    candidates = np.eye(3, dtype=np.float32)
+    dots = np.abs(candidates @ axis)
+    hint = candidates[int(np.argmin(dots))]
+    return _normalize(np.cross(hint, axis))
+
+
 def _triangle_normals(triangles: np.ndarray) -> np.ndarray:
     normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
     norms = np.linalg.norm(normals, axis=1)
@@ -144,4 +230,3 @@ def _triangle_normals(triangles: np.ndarray) -> np.ndarray:
 def _triangle_areas(triangles: np.ndarray) -> np.ndarray:
     cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
     return (0.5 * np.linalg.norm(cross, axis=1)).astype(np.float64)
-
