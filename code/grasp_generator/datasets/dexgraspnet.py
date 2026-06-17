@@ -158,7 +158,7 @@ def sample_surface_points(
         raise ValueError("num_points must be positive")
     scaled_vertices = np.asarray(vertices, dtype=np.float32) * np.float32(scale)
     triangles = scaled_vertices[np.asarray(faces, dtype=np.int64)]
-    areas = _triangle_areas(triangles)
+    triangles, areas = _filter_degenerate_triangles(triangles)
     if not np.all(np.isfinite(areas)) or float(areas.sum()) <= 0.0:
         raise ValueError("mesh surface area must be positive")
     rng = np.random.default_rng(seed)
@@ -202,3 +202,10 @@ def _triangle_areas(triangles: np.ndarray) -> np.ndarray:
     cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
     return (0.5 * np.linalg.norm(cross, axis=1)).astype(np.float64)
 
+
+def _filter_degenerate_triangles(triangles: np.ndarray, *, area_eps: float = 1e-12) -> tuple[np.ndarray, np.ndarray]:
+    areas = _triangle_areas(triangles)
+    valid = np.isfinite(areas) & (areas > area_eps)
+    if not np.any(valid):
+        return triangles[:0], areas[:0]
+    return triangles[valid], areas[valid]

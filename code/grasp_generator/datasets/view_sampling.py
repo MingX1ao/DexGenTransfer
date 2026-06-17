@@ -83,6 +83,7 @@ def sample_visible_surface_points(
         raise ValueError("num_points must be positive")
     scaled_vertices = np.asarray(vertices, dtype=np.float32) * np.float32(scale)
     triangles = scaled_vertices[np.asarray(faces, dtype=np.int64)]
+    triangles = _filter_degenerate_triangles(triangles)
     view_origin = np.asarray(view_origin_object, dtype=np.float32).reshape(3)
     normals = _triangle_normals(triangles)
     centroids = triangles.mean(axis=1)
@@ -222,11 +223,20 @@ def _orthogonal_axis(axis: np.ndarray) -> np.ndarray:
 def _triangle_normals(triangles: np.ndarray) -> np.ndarray:
     normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
     norms = np.linalg.norm(normals, axis=1)
-    if not np.all(norms > 1e-12):
+    valid = np.isfinite(norms) & (norms > 1e-12)
+    if not np.any(valid):
         raise ValueError("mesh contains degenerate triangle")
-    return (normals / norms[:, None]).astype(np.float32)
+    return (normals[valid] / norms[valid, None]).astype(np.float32)
 
 
 def _triangle_areas(triangles: np.ndarray) -> np.ndarray:
     cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
     return (0.5 * np.linalg.norm(cross, axis=1)).astype(np.float64)
+
+
+def _filter_degenerate_triangles(triangles: np.ndarray, *, area_eps: float = 1e-12) -> np.ndarray:
+    areas = _triangle_areas(triangles)
+    valid = np.isfinite(areas) & (areas > area_eps)
+    if not np.any(valid):
+        raise ValueError("mesh contains degenerate triangle")
+    return triangles[valid]
