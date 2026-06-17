@@ -5,7 +5,7 @@ Status date: 2026-06-17.
 ## Goal
 
 Build a data-driven grasp generator centered on the gripper policy frame and a
-hand-agnostic latent grasp representation.
+shared MANO-centered latent grasp representation for dexterous hands.
 
 The generator should replace the current attempt to discover a full dexterous
 grasp through contact-map-only gradient optimization. Force-closure or contact
@@ -14,8 +14,10 @@ model has produced a plausible wrist pose, contact intent, and embodiment
 specific hand output.
 
 The core model should not be tightly coupled to Shadow Hand joint dimensions.
-Shadow Hand joints are one replaceable embodiment head, not the shared grasp
-representation.
+MANO is the shared canonical representation for dexterous hand output; Shadow
+Hand and later hand types are embodiment heads on top of that representation.
+The embodiment heads should support one-shot calibration-style adaptation to
+unseen hand types with different finger counts and joint counts.
 
 ## Intended Input
 
@@ -29,14 +31,14 @@ representation.
 Shared outputs:
 
 - Wrist or palm SE(3) target/residual relative to the selected gripper frame.
-- Object-side contact map or contact intent.
+- MANO parameters as the canonical dexterous hand representation.
 - Optional confidence or critic score for candidate selection.
 
 Embodiment-specific outputs:
 
 - Shadow Hand joint preshape for the current DexGraspNet supervision path.
-- Later Allegro, MANO, LEAP, or other hand-specific heads without changing the
-  shared encoder/latent/decoder.
+- Later Allegro, LEAP, or other hand-specific heads without changing the shared
+  encoder/latent/decoder.
 
 ## Model Structure
 
@@ -53,9 +55,12 @@ partial points + gripper SE(3) context
 Expected heads:
 
 - `WristHead`: predicts gripper-frame wrist/palm SE(3) target or residual.
-- `ContactHead`: predicts object-side contact intent.
 - `CriticHead`: predicts confidence or success proxy.
-- `ShadowJointHead`: predicts Shadow Hand joint preshape.
+- `ManoHead`: predicts canonical MANO pose/shape parameters.
+- `EmbodimentHead`: maps MANO parameters to a target hand via explicit
+  kinematic correspondence and residual correction.
+- `CalibrationHead`: produces one-shot adaptation variables for unseen hand
+  types from a small calibration set.
 - Later hand-specific joint/pose heads can be added independently.
 
 ## Module Boundary
@@ -119,46 +124,60 @@ Completed:
 7. Added parallel object-level data generation to the partial-view builder.
    Workers write per-object manifest fragments and merge them deterministically,
    with optional fixed GPU assignment through `--gpu-ids`.
+8. Generated the audited DexGraspNet partial-view dataset with the parallel
+   builder. Data collection is complete for the current grasp-generator input
+   path.
 
 Next:
 
-1. Generate the full DexGraspNet partial-view dataset with the audited
-   hidden-surface sampling path and 8-worker parallel builder.
-2. Run a final debug export on a representative subset of the full output and
-   spot-check object/gripper/wrist frame alignment before training.
+1. Define the canonical MANO parameterization for the shared decoder output and
+   the exact MANO pose/shape fields to supervise.
+2. Design explicit embodiment heads that map MANO parameters to Shadow Hand
+   and later hand-specific parameters with residual correction, including a
+   one-shot calibration path for unseen hand types.
 3. Decide the canonical synthetic gripper frame convention for DexGraspNet:
    wrist axis choice, gripper origin offset, and axis sign rules.
 4. Define the common target schema around gripper-frame wrist/palm SE(3),
-   contact intent, confidence, and embodiment metadata.
-5. Keep Shadow Hand joint positions in a separate target namespace with explicit
-   joint names and hand type.
-6. Implement a first deterministic baseline:
+   MANO parameters, confidence, and embodiment metadata.
+5. Implement a first deterministic baseline:
 
    ```text
    partial points + gripper SE(3) context
      -> shared latent
-     -> wrist/contact/critic heads
-     -> ShadowJointHead
+     -> wrist/critic heads
+     -> ManoHead
+     -> EmbodimentHead + CalibrationHead
    ```
 
-7. Add evaluation metrics for gripper-frame wrist error, contact consistency,
-   collision/proximity proxies, confidence calibration, and hand-head-specific
-   joint error.
-8. Integrate the trained generator into the Shadow Hand staged rollout path and
+6. Add evaluation metrics for gripper-frame wrist error, MANO parameter error,
+   embodiment-head joint error, unseen-hand adaptation error, collision/
+   proximity proxies, and confidence calibration.
+7. Integrate the trained generator into the Shadow Hand staged rollout path and
    run force-closure refinement only after executing the generated pregrasp.
+8. Start the first offline retargeting stage from the existing Shadow Hand
+   supervision:
+
+   ```text
+   Shadow Hand grasp -> MANO fit -> simulation validate -> dataset export
+   ```
+
+   This stage will convert the current Shadow Hand-based DexGraspNet samples
+   into MANO-centered supervision for the new canonical representation. The
+   first CLI entry point for this stage is now present in
+   `grasp_generator.scripts.retargeting.build_shadow_to_mano`.
 
 ## Open Questions
 
-- Which dataset provides the cleanest initial human-like Shadow Hand or
-  retargetable hand-pose supervision?
+- Which dataset provides the cleanest initial MANO-style supervision for the
+  shared canonical representation?
 - Should the first model predict a single deterministic grasp or multiple
   candidates with a critic?
-- Should contact-map prediction remain a shared auxiliary head, or should it be
-  consumed only from the existing ContactCVAE prior?
+- How much of the MANO-to-hand mapping should be fixed kinematically versus
+  learned as a residual, especially for unseen hand types?
+- What minimal calibration input is sufficient to adapt an embodiment head to
+  a new hand type with different finger count and joint count?
 - What wrist frame convention should be canonical between dataset training and
   `contact_adapter` runtime execution?
-- How should the synthetic gripper frame be defined for DexGraspNet grasps so it
-  transfers cleanly to VGN/AnyGrasp candidate frames?
 - Which parts of the latent should be shared across hands, and which should stay
   inside embodiment-specific heads?
 
@@ -167,7 +186,7 @@ Next:
 The first implemented path is a strict DexGraspNet derived dataset builder:
 
 ```bash
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.datasets.build_dexgraspnet_partial \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --output-root outputs/grasp_generator/dexgraspnet_partial_v1 \
@@ -180,7 +199,8 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
 Each partial-view sample contains visible scaled object surface points in object
 and synthetic gripper frames, `object_T_gripper`, `gripper_T_wrist`,
 `object_T_wrist`, approach direction, Shadow Hand joint positions, and the
-concatenated 31D Shadow Hand pose target.
+concatenated 31D Shadow Hand pose target. This dataset is now complete and can
+serve as the supervision source for the next MANO-centered modeling stage.
 
 The current partial-view sampler keeps only hidden-surface-removed front
 surfaces from the synthetic gripper view. The builder can run in parallel over
@@ -194,7 +214,7 @@ builder is the current main path.
 For frame sanity checks, run:
 
 ```bash
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.export_partial_sample_ply \
   --dataset-root outputs/grasp_generator/dexgraspnet_partial_v1 \
   --output-dir outputs/grasp_generator/grasp_data_debug \
@@ -206,3 +226,28 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
 
 Each debug sample contains object-frame and gripper-frame PLY files with partial
 points, coordinate axes, and the full Shadow Hand mesh.
+
+The first offline retargeting stage now exists as a separate CLI:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.retargeting.build_shadow_to_mano \
+  --input-root outputs/grasp_generator/dexgraspnet_partial_v1 \
+  --output-root outputs/grasp_generator/dexgraspnet_shadow_to_mano_v1 \
+  --mano-root data/HandsAndObejects/mano \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --mano-side right \
+  --overwrite
+```
+
+This uses Shadow Hand joint angles only as an initial MANO seed. The actual
+retargeting path selects the MANO global orientation with semantic FK landmark
+error, then fits palm/finger landmarks from the Shadow Hand FK chain to MANO
+joints. Mesh overlap is intentionally excluded from this stage so it cannot
+break explicit finger correspondence. Static force-closure is evaluated after
+the landmark-only MANO fit, but pose optimization is disabled by default because
+the current static objective does not include a robust non-penetration term and
+can introduce object-hand penetration. The dataset writer stores the mapped MANO
+root pose, the 16D initial finger vector, the 45D MANO hand pose, the 3D global
+orient, the 48D full pose container, eval-only refined MANO pose fields, and
+retargeting metadata.

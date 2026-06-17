@@ -82,6 +82,53 @@ class ShadowHandMeshBuilder:
             faces=np.concatenate(faces_out, axis=0),
         )
 
+    def landmarks_from_hand_pose(self, hand_pose: np.ndarray) -> dict[str, np.ndarray]:
+        hand_pose = np.asarray(hand_pose, dtype=np.float32).reshape(-1)
+        expected_dim = 3 + 6 + len(self.chain.get_joint_parameter_names())
+        if hand_pose.shape != (expected_dim,):
+            raise ValueError(f"hand_pose must have shape ({expected_dim},), got {hand_pose.shape}")
+        translation = hand_pose[:3]
+        rotation = _rotation_from_ortho6d(hand_pose[3:9])
+        joint_values = torch.as_tensor(
+            hand_pose[9:][None, :],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        status = self.chain.forward_kinematics(joint_values)
+        landmark_specs = {
+            "palm": ("robot0:palm", (0.0, 0.0, 0.0)),
+            "thumb_middle": ("robot0:thmiddle", (0.0, 0.0, 0.0)),
+            "thumb_distal": ("robot0:thdistal", (0.0, 0.0, 0.0)),
+            "thumb_tip": ("robot0:thdistal", (0.0, 0.0, 0.0275)),
+            "index_middle": ("robot0:ffmiddle", (0.0, 0.0, 0.0)),
+            "index_distal": ("robot0:ffdistal", (0.0, 0.0, 0.0)),
+            "index_tip": ("robot0:ffdistal", (0.0, 0.0, 0.026)),
+            "middle_middle": ("robot0:mfmiddle", (0.0, 0.0, 0.0)),
+            "middle_distal": ("robot0:mfdistal", (0.0, 0.0, 0.0)),
+            "middle_tip": ("robot0:mfdistal", (0.0, 0.0, 0.026)),
+            "ring_middle": ("robot0:rfmiddle", (0.0, 0.0, 0.0)),
+            "ring_distal": ("robot0:rfdistal", (0.0, 0.0, 0.0)),
+            "ring_tip": ("robot0:rfdistal", (0.0, 0.0, 0.026)),
+            "pinky_middle": ("robot0:lfmiddle", (0.0, 0.0, 0.0)),
+            "pinky_distal": ("robot0:lfdistal", (0.0, 0.0, 0.0)),
+            "pinky_tip": ("robot0:lfdistal", (0.0, 0.0, 0.026)),
+        }
+        landmarks: dict[str, np.ndarray] = {}
+        for landmark_name, (link_name, local_offset) in landmark_specs.items():
+            if link_name not in status:
+                raise ValueError(f"FK status missing link: {link_name}")
+            local_point = torch.as_tensor(
+                [local_offset],
+                dtype=torch.float32,
+                device=self.device,
+            )
+            point = status[link_name].transform_points(local_point)
+            if point.ndim == 3:
+                point = point[0]
+            point_np = point.detach().cpu().numpy().reshape(3).astype(np.float32)
+            landmarks[landmark_name] = (point_np @ rotation.T + translation).astype(np.float32)
+        return landmarks
+
     def _build_link_meshes(self) -> dict[str, HandMesh]:
         meshes: dict[str, HandMesh] = {}
 

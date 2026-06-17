@@ -7,18 +7,38 @@ gripper frames for training a first gripper-conditioned grasp generator.
 
 ## Environment
 
-Use the DexGraspNet environment for the current scripts:
+Create the dedicated environment:
 
 ```bash
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python ...
+conda env create -f code/grasp_generator/env.yml
 ```
+
+Run commands through that environment:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python ...
+```
+
+MANO support comes from `smplx`. The MANO assets themselves are external files
+and should follow this convention:
+
+```text
+MANO_ROOT=data/HandsAndObejects/mano
+MANO_MODEL_ROOT=$MANO_ROOT/models
+MANO_RIGHT_PKL=$MANO_MODEL_ROOT/MANO_RIGHT.pkl
+MANO_LEFT_PKL=$MANO_MODEL_ROOT/MANO_LEFT.pkl
+```
+
+For the current project, `MANO_RIGHT.pkl` is the minimum required asset. Use
+`MANO_LEFT.pkl` only if you need a left-hand canonical branch or mirrored
+retargeting.
 
 ## Build DexGraspNet Partial-View Dataset
 
 Recommended full dataset build from the repository root:
 
 ```bash
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.datasets.build_dexgraspnet_partial \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_partial_v1_hsr \
@@ -44,7 +64,7 @@ dataset directory.
 Useful smoke-test command:
 
 ```bash
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.datasets.build_dexgraspnet_partial \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --output-root outputs/grasp_generator/dexgraspnet_partial \
@@ -61,7 +81,7 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
 The older full-surface diagnostic builder is still available:
 
 ```bash
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.datasets.build_dexgraspnet_full \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --output-root outputs/grasp_generator/dexgraspnet_full_v0 \
@@ -145,7 +165,7 @@ The full-surface builder writes:
 ## Load Dataset
 
 ```bash
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python - <<'PY'
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python - <<'PY'
 from grasp_generator.datasets.torch_dataset import DexGraspNetGraspDataset
 
 dataset = DexGraspNetGraspDataset("outputs/grasp_generator/dexgraspnet_partial_v1")
@@ -161,7 +181,7 @@ Batch export partial-view samples with point clouds, frame axes, and the full
 Shadow Hand mesh:
 
 ```bash
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/dexgraspnet/bin/python \
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.export_partial_sample_ply \
   --dataset-root outputs/grasp_generator/dexgraspnet_partial \
   --output-dir outputs/grasp_generator/grasp_data_debug \
@@ -193,3 +213,31 @@ Each sample directory contains:
 
 Axis colors follow the common convention: x red, y green, z blue. Partial
 points are gray, and the hand mesh is yellow.
+
+## Shadow Hand To MANO Retargeting
+
+The first offline retargeting stage has a dedicated entry point:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.retargeting.build_shadow_to_mano \
+  --input-root outputs/grasp_generator/dexgraspnet_partial_v1 \
+  --output-root outputs/grasp_generator/dexgraspnet_shadow_to_mano_v1 \
+  --mano-root data/HandsAndObejects/mano \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --mano-side right \
+  --overwrite
+```
+
+This exports a MANO target per Shadow Hand sample. The Shadow Hand joint-angle
+mapping is used only as an initialization seed; the fitted MANO pose is selected
+and optimized with semantic FK landmarks for the palm and each finger. Mesh
+overlap is intentionally not used in this stage, because nearest-surface
+matching can break explicit finger correspondence. Static force-closure is
+evaluated after the landmark fit by selecting contact points and building a
+discretized friction-cone wrench metric. It reports `qfc_margin`, contact count,
+contact-region count, and an `admitted_static` gate, but pose optimization is
+disabled by default because the current static objective has no robust
+non-penetration term and can push the MANO hand into the object. The `refined`
+MANO fields therefore match the landmark-only MANO fields unless force-closure
+optimization is explicitly re-enabled in code.
