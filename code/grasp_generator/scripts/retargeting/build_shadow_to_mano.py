@@ -14,7 +14,6 @@ import numpy as np
 from tqdm import tqdm
 
 from grasp_generator.datasets.dexgraspnet import write_json
-from grasp_generator.datasets.torch_dataset import DexGraspNetGraspDataset
 from grasp_generator.retargeting.shadow_to_mano import (
     ShadowHandToManoRetargeter,
     ShadowToManoRetargetResult,
@@ -22,7 +21,7 @@ from grasp_generator.retargeting.shadow_to_mano import (
 )
 
 
-_WORKER_DATASET: DexGraspNetGraspDataset | None = None
+_WORKER_DATASET: RetargetSourceDataset | None = None
 _WORKER_RETARGETER: ShadowHandToManoRetargeter | None = None
 _WORKER_OUTPUT_ROOT: Path | None = None
 _WORKER_MANO_ROOT: Path | None = None
@@ -46,7 +45,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--mano-side", choices=("right", "left"), default="right")
     parser.add_argument("--max-samples", type=int, default=None)
+    parser.add_argument("--landmark-fit-steps", type=int, default=200)
     parser.add_argument("--force-closure-steps", type=int, default=0)
+    parser.add_argument(
+        "--skip-force-closure",
+        action="store_true",
+        help="Skip static force-closure diagnostics for faster landmark-only export.",
+    )
     parser.add_argument("--num-workers", type=int, default=1)
     parser.add_argument(
         "--gpu-ids",
@@ -80,7 +85,7 @@ def build_dataset(args: argparse.Namespace) -> dict[str, object]:
         shutil.rmtree(output_root)
     output_root.mkdir(parents=True)
 
-    dataset = DexGraspNetGraspDataset(input_root)
+    dataset = RetargetSourceDataset(input_root)
     if args.max_samples is not None:
         sample_count = min(len(dataset), args.max_samples)
     else:
@@ -97,6 +102,8 @@ def build_dataset(args: argparse.Namespace) -> dict[str, object]:
         mano_side=args.mano_side,
         dexgraspnet_root=args.dexgraspnet_root.resolve(),
         force_closure_steps=int(args.force_closure_steps),
+        landmark_fit_steps=int(args.landmark_fit_steps),
+        skip_force_closure=bool(args.skip_force_closure),
         num_workers=int(args.num_workers),
         gpu_ids=gpu_ids,
         no_progress=bool(args.no_progress),
@@ -115,7 +122,9 @@ def build_dataset(args: argparse.Namespace) -> dict[str, object]:
         "num_workers": int(args.num_workers),
         "gpu_ids": gpu_ids,
         "chunk_size": int(args.chunk_size),
+        "landmark_fit_steps": int(args.landmark_fit_steps),
         "force_closure_steps": int(args.force_closure_steps),
+        "skip_force_closure": bool(args.skip_force_closure),
         "mano_init_joint_vector_dim": 16,
         "mano_root_translation_dim": 3,
         "mano_global_orient_dim": 3,
@@ -143,6 +152,8 @@ def _validate_args(args: argparse.Namespace, input_root: Path) -> None:
         raise ValueError("--max-samples must be positive")
     if args.force_closure_steps < 0:
         raise ValueError("--force-closure-steps must be non-negative")
+    if args.landmark_fit_steps <= 0:
+        raise ValueError("--landmark-fit-steps must be positive")
     if args.num_workers <= 0:
         raise ValueError("--num-workers must be positive")
     if args.chunk_size <= 0:
@@ -163,6 +174,58 @@ class RetargetShardResult:
     manifest_part_path: Path
 
 
+@dataclass(frozen=True)
+class RetargetSourceSample:
+    sample_path: Path
+    object_code: str
+    grasp_index: int
+
+
+class RetargetSourceDataset:
+    def __init__(self, dataset_root: Path) -> None:
+        self.dataset_root = Path(dataset_root)
+        metadata = _read_json(self.dataset_root / "dataset.json")
+        dataset_format = str(metadata["dataset_format"])
+        if dataset_format != "grasp_generator_dexgraspnet_partial_v1":
+            raise ValueError(f"unsupported dataset_format: {dataset_format}")
+        self.samples = [
+            RetargetSourceSample(
+                sample_path=self.dataset_root / row["sample_path"],
+                object_code=str(row["object_code"]),
+                grasp_index=int(row["grasp_index"]),
+            )
+            for row in _read_jsonl(self.dataset_root / "manifest.jsonl")
+        ]
+        if not self.samples:
+            raise ValueError(f"dataset has no samples: {self.dataset_root}")
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, index: int) -> dict[str, object]:
+        spec = self.samples[index]
+        with np.load(spec.sample_path, allow_pickle=False) as sample:
+            return {
+                "partial_points_object": np.asarray(
+                    sample["partial_points_object"],
+                    dtype=np.float32,
+                ),
+                "wrist_translation": np.asarray(sample["wrist_translation"], dtype=np.float32),
+                "wrist_rotation_matrix": np.asarray(
+                    sample["wrist_rotation_matrix"],
+                    dtype=np.float32,
+                ),
+                "hand_joint_positions": np.asarray(
+                    sample["hand_joint_positions"],
+                    dtype=np.float32,
+                ),
+                "hand_pose": np.asarray(sample["hand_pose"], dtype=np.float32),
+                "grasp_index": int(sample["grasp_index"]),
+                "object_code": spec.object_code,
+                "sample_path": spec.sample_path.as_posix(),
+            }
+
+
 def _run_shards(
     shards: list[RetargetShard],
     *,
@@ -172,6 +235,8 @@ def _run_shards(
     mano_side: str,
     dexgraspnet_root: Path,
     force_closure_steps: int,
+    landmark_fit_steps: int,
+    skip_force_closure: bool,
     num_workers: int,
     gpu_ids: list[int],
     no_progress: bool,
@@ -187,6 +252,8 @@ def _run_shards(
             mano_side,
             dexgraspnet_root,
             force_closure_steps,
+            landmark_fit_steps,
+            skip_force_closure,
         )
         results = []
         progress = tqdm(
@@ -229,6 +296,8 @@ def _run_shards(
                         mano_side,
                         dexgraspnet_root,
                         force_closure_steps,
+                        landmark_fit_steps,
+                        skip_force_closure,
                         progress_queue,
                     ),
                 )
@@ -251,6 +320,8 @@ def _run_shards(
                         mano_side,
                         dexgraspnet_root,
                         force_closure_steps,
+                        landmark_fit_steps,
+                        skip_force_closure,
                         progress_queue,
                     ),
                 )
@@ -282,6 +353,8 @@ def _init_worker(
     mano_side: str,
     dexgraspnet_root: Path,
     force_closure_steps: int,
+    landmark_fit_steps: int,
+    skip_force_closure: bool,
     progress_queue: object | None = None,
 ) -> None:
     global _WORKER_DATASET
@@ -293,13 +366,15 @@ def _init_worker(
 
     if gpu_id is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-    _WORKER_DATASET = DexGraspNetGraspDataset(input_root)
+    _WORKER_DATASET = RetargetSourceDataset(input_root)
     _WORKER_RETARGETER = ShadowHandToManoRetargeter(
         ShadowToManoRetargetConfig(
             mano_root=mano_root,
             mano_side=mano_side,
             dexgraspnet_root=dexgraspnet_root,
+            landmark_fit_steps=landmark_fit_steps,
             force_closure_steps=force_closure_steps,
+            skip_force_closure=skip_force_closure,
         )
     )
     _WORKER_OUTPUT_ROOT = output_root
@@ -407,6 +482,25 @@ def _drain_progress_queue(progress_queue: object | None, progress: tqdm) -> None
             progress.update(int(progress_queue.get_nowait()))
         except queue.Empty:
             break
+
+
+def _read_json(path: Path) -> dict[str, object]:
+    with path.open("r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ValueError(f"expected JSON object: {path}")
+    return data
+
+
+def _read_jsonl(path: Path) -> list[dict[str, object]]:
+    rows = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError(f"expected JSON object at {path}:{line_number}")
+            rows.append(row)
+    return rows
 
 
 def _make_shards(*, sample_count: int, chunk_size: int) -> list[RetargetShard]:

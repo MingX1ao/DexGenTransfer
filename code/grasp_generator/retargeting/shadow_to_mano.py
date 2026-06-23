@@ -28,7 +28,9 @@ class ShadowToManoRetargetConfig:
     mano_root: Path = Path("data/HandsAndObejects/mano")
     mano_side: str = "right"
     dexgraspnet_root: Path = Path("data/githubRepo/DexGraspNet")
+    landmark_fit_steps: int = 200
     force_closure_steps: int = 0
+    skip_force_closure: bool = False
 
 
 @dataclass(frozen=True)
@@ -65,17 +67,22 @@ class ShadowHandToManoRetargeter:
                 mano_side=self.config.mano_side,
             )
         )
-        self._force_closure_refiner = ManoForceClosureRefiner(
-            ForceClosureRefineConfig(
-                mano_root=self.config.mano_root,
-                mano_side=self.config.mano_side,
-                steps=int(self.config.force_closure_steps),
+        self._force_closure_refiner = (
+            None
+            if self.config.skip_force_closure
+            else ManoForceClosureRefiner(
+                ForceClosureRefineConfig(
+                    mano_root=self.config.mano_root,
+                    mano_side=self.config.mano_side,
+                    steps=int(self.config.force_closure_steps),
+                )
             )
         )
         self._landmark_fitter = ManoLandmarkFitter(
             ManoLandmarkFitConfig(
                 mano_root=self.config.mano_root,
                 mano_side=self.config.mano_side,
+                steps=int(self.config.landmark_fit_steps),
             )
         )
 
@@ -109,9 +116,13 @@ class ShadowHandToManoRetargeter:
             init_transl=wrist_translation,
         )
         mano_fit = self._mano_result_from_landmark_fit(mano_landmark_fit)
-        force_closure = self._force_closure_refiner.refine(
-            object_points=np.asarray(sample["partial_points_object"], dtype=np.float32),
-            init_result=mano_fit,
+        force_closure = (
+            None
+            if self._force_closure_refiner is None
+            else self._force_closure_refiner.refine(
+                object_points=np.asarray(sample["partial_points_object"], dtype=np.float32),
+                init_result=mano_fit,
+            )
         )
         mano_global_orient = mano_fit.global_orient.astype(np.float32)
         mano_hand_pose = mano_fit.hand_pose.astype(np.float32)
@@ -127,35 +138,11 @@ class ShadowHandToManoRetargeter:
             "landmark_fit_loss": float(mano_landmark_fit.loss),
             "landmark_rmse_m": float(mano_landmark_fit.metadata["landmark_rmse_m"]),
         }
-        force_closure_error = {
-            "force_closure_loss": float(force_closure.loss),
-            "force_closure_residual_rms": float(force_closure.residual_rms),
-            "force_closure_steps": float(force_closure.metadata.get("steps", 0)),
-            "eval_only": float(
-                force_closure.metadata.get("refinement_stage")
-                == "static_force_closure_eval_only"
-            ),
-        }
-        final_static_metrics = force_closure.metadata.get("final_static_metrics")
-        if isinstance(final_static_metrics, dict):
-            force_closure_error.update(
-                {
-                    "qfc_margin": float(final_static_metrics["qfc_margin"]),
-                    "qfc_loss": float(final_static_metrics["qfc_loss"]),
-                    "wrench_balance": float(final_static_metrics["wrench_balance"]),
-                    "contact_count": float(final_static_metrics["contact_count"]),
-                    "contact_region_count": float(final_static_metrics["contact_region_count"]),
-                    "mean_contact_distance_m": float(
-                        final_static_metrics["mean_contact_distance_m"]
-                    ),
-                    "max_contact_distance_m": float(
-                        final_static_metrics["max_contact_distance_m"]
-                    ),
-                    "contact_feasible": float(final_static_metrics["contact_feasible"]),
-                    "force_closure": float(final_static_metrics["force_closure"]),
-                    "admitted_static": float(final_static_metrics["admitted_static"]),
-                }
-            )
+        force_closure_error = (
+            {"skipped": 1.0, "force_closure_steps": 0.0}
+            if force_closure is None
+            else _force_closure_error_from_result(force_closure)
+        )
         mano_mapping = {
             "mano_side": self.config.mano_side,
             "shadow_to_mano_joint_mapping": self._joint_mapping,
@@ -206,6 +193,8 @@ class ShadowHandToManoRetargeter:
             raise FileNotFoundError(f"missing MANO model file: {mano_model}")
         if self.config.force_closure_steps < 0:
             raise ValueError("force_closure_steps must be non-negative")
+        if self.config.landmark_fit_steps <= 0:
+            raise ValueError("landmark_fit_steps must be positive")
 
     def _select_initial_mano_pose(
         self,
@@ -307,6 +296,40 @@ def _shadow_to_mano_joint_mapping() -> dict[str, Any]:
             "THJ5",
         ),
     }
+
+
+def _force_closure_error_from_result(force_closure: ManoFitResult) -> dict[str, float]:
+    output = {
+        "skipped": 0.0,
+        "force_closure_loss": float(force_closure.loss),
+        "force_closure_residual_rms": float(force_closure.residual_rms),
+        "force_closure_steps": float(force_closure.metadata.get("steps", 0)),
+        "eval_only": float(
+            force_closure.metadata.get("refinement_stage")
+            == "static_force_closure_eval_only"
+        ),
+    }
+    final_static_metrics = force_closure.metadata.get("final_static_metrics")
+    if isinstance(final_static_metrics, dict):
+        output.update(
+            {
+                "qfc_margin": float(final_static_metrics["qfc_margin"]),
+                "qfc_loss": float(final_static_metrics["qfc_loss"]),
+                "wrench_balance": float(final_static_metrics["wrench_balance"]),
+                "contact_count": float(final_static_metrics["contact_count"]),
+                "contact_region_count": float(final_static_metrics["contact_region_count"]),
+                "mean_contact_distance_m": float(
+                    final_static_metrics["mean_contact_distance_m"]
+                ),
+                "max_contact_distance_m": float(
+                    final_static_metrics["max_contact_distance_m"]
+                ),
+                "contact_feasible": float(final_static_metrics["contact_feasible"]),
+                "force_closure": float(final_static_metrics["force_closure"]),
+                "admitted_static": float(final_static_metrics["admitted_static"]),
+            }
+        )
+    return output
 
 
 def _mano_global_orient_candidates(wrist_rotation_matrix: np.ndarray) -> list[np.ndarray]:

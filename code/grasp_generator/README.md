@@ -237,9 +237,10 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --mano-root data/HandsAndObejects/mano \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --mano-side right \
-  --num-workers 16 \
+  --num-workers 24 \
   --gpu-ids 0,1,2,3,4,5,6,7 \
   --chunk-size 128 \
+  --landmark-fit-steps 200 \
   --overwrite
 ```
 
@@ -259,7 +260,9 @@ The retargeting builder runs in sample shards. Each worker loads the dataset and
 retargeter once, binds to one fixed `CUDA_VISIBLE_DEVICES` value when `--gpu-ids`
 is provided, writes a manifest fragment, and the parent process merges fragments
 deterministically at the end. For quick checks, use `--max-samples` with a small
-`--chunk-size`.
+`--chunk-size`. For faster landmark-only exports, lower `--landmark-fit-steps`
+after checking fit quality on a representative subset. Use
+`--skip-force-closure` when you do not need static force-closure diagnostics.
 
 ### Retargeted MANO Dataset Contract
 
@@ -284,7 +287,9 @@ Output layout:
 - `mano_side`: `right` or `left`
 - `num_samples`: number of written samples
 - `num_workers`, `gpu_ids`, `chunk_size`: builder parallelism settings
+- `landmark_fit_steps`: MANO landmark optimization steps per sample
 - `force_closure_steps`: force-closure diagnostic optimization steps
+- `skip_force_closure`: whether force-closure diagnostics were skipped
 - `mano_init_joint_vector_dim`: `16`
 - `mano_root_translation_dim`: `3`
 - `mano_global_orient_dim`: `3`
