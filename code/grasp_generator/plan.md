@@ -52,15 +52,45 @@ partial points + gripper SE(3) context
   -> heads
 ```
 
+Current structural direction:
+
+- Use an independently implemented PointNet++ MSG encoder for the partial point
+  cloud to extract stable local geometry features.
+- Encode gripper SE(3) context through a separate geometric branch so it does
+  not get drowned out by high-dimensional point features.
+- Inject gripper context into the point-cloud representation with FiLM-style
+  conditioning before the shared latent projection.
+- Keep the shared latent compact and semantic, with the explicit goal of
+  compressing high-dimensional hand/object contact structure into a lower-
+  dimensional grasp representation.
+- Let the main decoder use a diffusion-style generative form so it can model
+  multi-modal grasp distributions. The diffusion target should couple
+  gripper-frame wrist SE(3) and MANO parameters rather than predicting them from
+  unrelated heads.
+- Use a hand-specific embodiment head for each target hand type. Each head has
+  two internal stages: fixed lookup/kinematic MANO-to-hand retargeting for the
+  base hand target, then learned residual prediction for correction and
+  calibration.
+- Condition the residual prediction stage on the shared latent, MANO parameters,
+  and base hand target. Different hand types should use separate head
+  parameters rather than a shared hand-conditioned head.
+- Keep the backbone frozen during later refinement, and use simulation rollout
+  only to train the lightweight residual prediction head or head parameters.
+  This makes rollout necessary for the residual stage without destabilizing the
+  main representation.
+
 Expected heads:
 
-- `WristHead`: predicts gripper-frame wrist/palm SE(3) target or residual.
+- `GraspDiffusionDecoder`: jointly predicts gripper-frame wrist/palm SE(3) and
+  MANO parameters.
 - `CriticHead`: predicts confidence or success proxy.
-- `ManoHead`: predicts canonical MANO pose/shape parameters.
-- `EmbodimentHead`: maps MANO parameters to a target hand via explicit
-  kinematic correspondence and residual correction.
-- `CalibrationHead`: produces one-shot adaptation variables for unseen hand
-  types from a small calibration set.
+- `HandEmbodimentHead`: hand-specific output head. It first maps MANO parameters
+  to a target hand with fixed kinematic or lookup correspondence, then predicts
+  an embodiment-specific residual from latent, MANO parameters, and the base
+  hand target.
+- Zero-shot calibration remains a later option for unseen hand types, while
+  rollout/RL refinement is treated as a one-shot adaptation path for a target
+  hand-specific residual head.
 - Later hand-specific joint/pose heads can be added independently.
 
 ## Module Boundary
@@ -153,19 +183,23 @@ Completed:
     loading, per-sample progress updates, `--landmark-fit-steps`, and
     `--skip-force-closure`. The MANO shape-coefficient warning from `smplx` is
     filtered at model construction time.
+17. Completed the MANO retargeted dataset generation sweep and representative
+    visual audit. The audited MANO dataset is accepted as the first canonical
+    supervision source for the MANO-centered grasp generator.
 
 Next:
 
-1. Finish the current MANO data generation sweep, then lock the resulting
-   dataset root, sample count, builder settings (`device`, `batch_size`,
-   `landmark_fit_steps`, `skip_force_closure`, workers/GPU ids), and any failed
-   samples if they occur.
-2. Run a representative visual audit on the generated MANO samples and source
-   partial views. Focus on several object categories, grasp indices, and fit-error
-   quantiles; record whether any categories need filtering or weighting.
-3. Freeze the first model structure and training target schema for the MANO-
-   centered generator: input features, output frame convention, shared latent,
-   MANO heads, and the minimal offline metrics to supervise the baseline.
+1. Freeze the first model structure for the MANO-centered generator: encoder,
+   latent type, decoder, deterministic or multi-candidate output path, and the
+   initial set of heads.
+2. Freeze the training target schema and frame convention: gripper-frame wrist
+   target, MANO root translation/orientation, MANO hand pose, optional shape
+   betas policy, and any source partial-view fields required for supervision.
+3. Add dataset loading support for pairing DexGraspNet partial-view inputs with
+   the accepted MANO retargeted targets.
+4. Implement the first baseline training path with minimal losses and offline
+   metrics: wrist SE(3), MANO pose, landmark reconstruction, and fit/diagnostic
+   filtering or weighting hooks.
 
 ## Open Questions
 
