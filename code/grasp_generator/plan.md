@@ -134,43 +134,46 @@ Completed:
     validation. Local smoke check passed with MuJoCo 3.9.0 and rtree 1.4.1.
 11. Added the first MuJoCo MANO debug evaluator. It builds a MANO landmark/tip
     proxy, evaluates object proximity and a short MuJoCo rollout, and exports
-    JSON metrics plus PLY files for the refined MANO mesh, original retargeted
-    MANO mesh, and object point cloud.
-12. Added explicit force-closure optimization control to the MuJoCo debug path.
-    Positive `--force-closure-steps` writes a force-closure optimized
-    `mano_refined_mesh.ply`; MuJoCo metrics are reported for both retargeted and
-    refined MANO poses.
-13. Added simulator-backed rollback in the MuJoCo debug path. The refined mesh
-    now uses the force-closure candidate only if the MuJoCo gate accepts it and
-    it scores no worse than the retargeted pose; otherwise it rolls back to the
-    original retargeted MANO mesh.
+    JSON metrics plus PLY files for the landmark-only retargeted MANO mesh and
+    object point cloud.
+12. Kept static force-closure as a diagnostic after the landmark-only MANO fit.
+    The retargeted dataset stores force-closure metrics, but it does not store
+    force-closure-optimized MANO pose fields.
+13. Removed force-closure-refined MANO pose fields from the retargeted dataset
+    contract. Later rollout/refinement will happen in the MANO-to-hands stage.
+14. Added GPU-parallel Shadow Hand -> MANO retargeting dataset generation. The
+    builder now shards samples across worker processes, binds workers to fixed
+    GPU ids when requested, writes per-shard manifest fragments, and merges the
+    final manifest deterministically.
 
 Next:
 
-1. Inspect the first MuJoCo debug outputs on several object categories and tune
+1. Run the GPU-parallel retargeting builder over the full audited DexGraspNet
+   partial-view dataset to produce the first large Shadow Hand -> MANO dataset.
+2. Inspect the first MuJoCo debug outputs on several object categories and tune
    MANO proxy radii/contact thresholds so visual PLY diagnostics match the
    intended contact interpretation.
-2. Replace or augment the current proxy-point model with capsule geoms per
+3. Replace or augment the current proxy-point model with capsule geoms per
    MANO finger segment so MuJoCo contact impulses are less sparse than point
    spheres.
-3. Add a batch evaluator CLI for representative subset scoring, with stable
+4. Add a batch evaluator CLI for representative subset scoring, with stable
    manifest output and failure reasons.
-4. Decide acceptance thresholds for non-penetration, contact distribution,
+5. Decide acceptance thresholds for non-penetration, contact distribution,
    object displacement/slip, and rollout stability.
-5. Once the evaluator is stable, run it over a representative subset of the
+6. Once the evaluator is stable, run it over a representative subset of the
    retargeted MANO dataset and decide whether to filter, score, or generate
    corrected candidates.
-6. After simulation labels are reliable, define the canonical MANO
+7. After simulation labels are reliable, define the canonical MANO
    parameterization for the shared decoder output and the exact MANO pose/shape
    fields to supervise.
-7. Design explicit embodiment heads that map MANO parameters to Shadow Hand
+8. Design explicit embodiment heads that map MANO parameters to Shadow Hand
    and later hand-specific parameters with residual correction, including a
    one-shot calibration path for unseen hand types.
-8. Decide the canonical synthetic gripper frame convention for DexGraspNet:
+9. Decide the canonical synthetic gripper frame convention for DexGraspNet:
    wrist axis choice, gripper origin offset, and axis sign rules.
-9. Define the common target schema around gripper-frame wrist/palm SE(3),
+10. Define the common target schema around gripper-frame wrist/palm SE(3),
     MANO parameters, confidence, and embodiment metadata.
-10. Implement a first deterministic baseline:
+11. Implement a first deterministic baseline:
 
    ```text
    partial points + gripper SE(3) context
@@ -180,10 +183,10 @@ Next:
      -> EmbodimentHead + CalibrationHead
    ```
 
-11. Add evaluation metrics for gripper-frame wrist error, MANO parameter error,
+12. Add evaluation metrics for gripper-frame wrist error, MANO parameter error,
     embodiment-head joint error, unseen-hand adaptation error, simulation
     stability labels, and confidence calibration.
-12. Integrate the trained generator into the Shadow Hand staged rollout path and
+13. Integrate the trained generator into the Shadow Hand staged rollout path and
     run any pose optimization only inside a simulator-backed accept/reject loop.
 
 ## Open Questions
@@ -252,11 +255,14 @@ The first offline retargeting stage now exists as a separate CLI:
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.retargeting.build_shadow_to_mano \
-  --input-root outputs/grasp_generator/dexgraspnet_partial_v1 \
-  --output-root outputs/grasp_generator/dexgraspnet_shadow_to_mano_v1 \
+  --input-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_partial_v1_hsr \
+  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_shadow_to_mano_v1 \
   --mano-root data/HandsAndObejects/mano \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --mano-side right \
+  --num-workers 16 \
+  --gpu-ids 0,1,2,3,4,5,6,7 \
+  --chunk-size 128 \
   --overwrite
 ```
 
@@ -265,12 +271,13 @@ retargeting path selects the MANO global orientation with semantic FK landmark
 error, then fits palm/finger landmarks from the Shadow Hand FK chain to MANO
 joints. Mesh overlap is intentionally excluded from this stage so it cannot
 break explicit finger correspondence. Static force-closure is evaluated after
-the landmark-only MANO fit, but pose optimization is disabled by default because
-the current static objective does not include a robust non-penetration term and
-can introduce object-hand penetration. The dataset writer stores the mapped MANO
-root pose, the 16D initial finger vector, the 45D MANO hand pose, the 3D global
-orient, the 48D full pose container, eval-only refined MANO pose fields, and
-retargeting metadata.
+the landmark-only MANO fit and stored as diagnostics only. The dataset writer
+stores the mapped MANO root pose, the 16D initial finger vector, the 45D MANO
+hand pose, the 3D global orient, the 48D full pose container, shape betas, source
+metadata, fit diagnostics, force-closure diagnostics, and retargeting metadata.
+It does not store force-closure-refined MANO pose fields. The builder can shard
+samples across worker processes and bind those workers to fixed GPU ids with
+`--gpu-ids`, so it is ready for the full DexGraspNet-scale conversion.
 
 The next simulation stage should use MuJoCo to validate retargeted MANO grasps.
 The simulator's purpose is MANO grasp stability checking, not validation of the
@@ -311,7 +318,7 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --mano-root data/HandsAndObejects/mano \
   --sim-steps 30 \
-  --force-closure-steps 10 \
+  --force-closure-steps 0 \
   --overwrite
 ```
 
@@ -319,7 +326,6 @@ It writes:
 
 ```text
 metrics.json
-mano_refined_mesh.ply
 mano_retargeted_mesh.ply
 object_point_cloud.ply
 ```

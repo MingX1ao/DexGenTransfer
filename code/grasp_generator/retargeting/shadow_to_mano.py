@@ -34,17 +34,12 @@ class ShadowToManoRetargetConfig:
 @dataclass(frozen=True)
 class ShadowToManoRetargetResult:
     mano_root_translation: np.ndarray
-    mano_refined_root_translation: np.ndarray
     mano_root_rotation_6d: np.ndarray
     mano_init_joint_vector: np.ndarray
     mano_global_orient: np.ndarray
     mano_hand_pose: np.ndarray
     mano_pose: np.ndarray
     mano_betas: np.ndarray
-    mano_refined_global_orient: np.ndarray
-    mano_refined_hand_pose: np.ndarray
-    mano_refined_pose: np.ndarray
-    mano_refined_betas: np.ndarray
     mano_mapping: dict[str, Any]
     force_closure_error: dict[str, float]
     fit_error: dict[str, float]
@@ -100,7 +95,6 @@ class ShadowHandToManoRetargeter:
         mano_root_rotation_6d = _rotation_matrix_to_6d(wrist_rotation_matrix)
 
         mano_init_joint_vector = _build_initial_mano_joint_vector(joint_positions, self._joint_mapping)
-        hand_mesh = self._hand_builder.mesh_from_hand_pose(hand_pose)
         shadow_landmarks = self._hand_builder.landmarks_from_hand_pose(hand_pose)
         init_global_orient, init_hand_pose = self._select_initial_mano_pose(
             mano_init_joint_vector=mano_init_joint_vector,
@@ -115,7 +109,7 @@ class ShadowHandToManoRetargeter:
             init_transl=wrist_translation,
         )
         mano_fit = self._mano_result_from_landmark_fit(mano_landmark_fit)
-        mano_refined = self._force_closure_refiner.refine(
+        force_closure = self._force_closure_refiner.refine(
             object_points=np.asarray(sample["partial_points_object"], dtype=np.float32),
             init_result=mano_fit,
         )
@@ -124,13 +118,6 @@ class ShadowHandToManoRetargeter:
         mano_pose = np.concatenate([mano_global_orient, mano_hand_pose], axis=0).astype(np.float32)
         mano_betas = mano_fit.betas.astype(np.float32)
         mano_root_translation = mano_fit.transl.astype(np.float32)
-        mano_refined_global_orient = mano_refined.global_orient.astype(np.float32)
-        mano_refined_hand_pose = mano_refined.hand_pose.astype(np.float32)
-        mano_refined_pose = np.concatenate(
-            [mano_refined_global_orient, mano_refined_hand_pose], axis=0
-        ).astype(np.float32)
-        mano_refined_betas = mano_refined.betas.astype(np.float32)
-        mano_refined_root_translation = mano_refined.transl.astype(np.float32)
         fit_error = {
             "mapped_joint_count": float(len(self._joint_mapping["mano_joint_names"])),
             "ignored_shadow_dof_count": float(len(self._joint_mapping["ignored_shadow_joint_names"])),
@@ -141,15 +128,15 @@ class ShadowHandToManoRetargeter:
             "landmark_rmse_m": float(mano_landmark_fit.metadata["landmark_rmse_m"]),
         }
         force_closure_error = {
-            "refined_loss": float(mano_refined.loss),
-            "refined_residual_rms": float(mano_refined.residual_rms),
-            "refinement_steps": float(mano_refined.metadata.get("steps", 0)),
+            "force_closure_loss": float(force_closure.loss),
+            "force_closure_residual_rms": float(force_closure.residual_rms),
+            "force_closure_steps": float(force_closure.metadata.get("steps", 0)),
             "eval_only": float(
-                mano_refined.metadata.get("refinement_stage")
+                force_closure.metadata.get("refinement_stage")
                 == "static_force_closure_eval_only"
             ),
         }
-        final_static_metrics = mano_refined.metadata.get("final_static_metrics")
+        final_static_metrics = force_closure.metadata.get("final_static_metrics")
         if isinstance(final_static_metrics, dict):
             force_closure_error.update(
                 {
@@ -175,17 +162,12 @@ class ShadowHandToManoRetargeter:
         }
         return ShadowToManoRetargetResult(
             mano_root_translation=mano_root_translation,
-            mano_refined_root_translation=mano_refined_root_translation,
             mano_root_rotation_6d=mano_root_rotation_6d,
             mano_init_joint_vector=mano_init_joint_vector,
             mano_global_orient=mano_global_orient,
             mano_hand_pose=mano_hand_pose,
             mano_pose=mano_pose,
             mano_betas=mano_betas,
-            mano_refined_global_orient=mano_refined_global_orient,
-            mano_refined_hand_pose=mano_refined_hand_pose,
-            mano_refined_pose=mano_refined_pose,
-            mano_refined_betas=mano_refined_betas,
             mano_mapping=mano_mapping,
             force_closure_error=force_closure_error,
             fit_error=fit_error,

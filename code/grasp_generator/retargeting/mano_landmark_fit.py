@@ -11,7 +11,7 @@ from grasp_generator.retargeting.mano_landmarks import (
     select_mano_landmarks,
     target_landmark_array,
 )
-from grasp_generator.retargeting.mano_model import patch_numpy_for_chumpy
+from grasp_generator.retargeting.mano_model import create_mano_model_quietly
 
 
 @dataclass(frozen=True)
@@ -131,10 +131,7 @@ class ManoLandmarkFitter:
         return select_mano_landmarks(output.joints[0], output.vertices[0])
 
     def _create_mano_model(self) -> Any:
-        patch_numpy_for_chumpy()
-        import smplx
-
-        return smplx.MANO(
+        return create_mano_model_quietly(
             model_path=(self.config.mano_root / "models").as_posix(),
             is_rhand=self.config.mano_side == "right",
             use_pca=False,

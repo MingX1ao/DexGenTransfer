@@ -7,7 +7,10 @@ from typing import Any
 import numpy as np
 import torch
 
-from grasp_generator.retargeting.mano_model import ManoFitResult, patch_numpy_for_chumpy
+from grasp_generator.retargeting.mano_model import (
+    ManoFitResult,
+    create_mano_model_quietly,
+)
 
 
 @dataclass(frozen=True)
@@ -224,16 +227,8 @@ class ManoForceClosureRefiner:
         return torch.as_tensor(indices, dtype=torch.long, device=self.device)
 
     def _create_mano_model(self) -> Any:
-        patch_numpy_for_chumpy()
-        try:
-            import smplx
-        except ModuleNotFoundError as exc:  # pragma: no cover - env dependent
-            raise ModuleNotFoundError(
-                "smplx is required for MANO force-closure refinement"
-            ) from exc
-        mano_model_path = self.config.mano_root / "models"
-        return smplx.MANO(
-            model_path=mano_model_path.as_posix(),
+        return create_mano_model_quietly(
+            model_path=(self.config.mano_root / "models").as_posix(),
             is_rhand=self.config.mano_side == "right",
             use_pca=False,
             flat_hand_mean=False,

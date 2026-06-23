@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
+import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -70,15 +72,7 @@ class ManoModel:
         return np.asarray(self._mano.faces, dtype=np.int64)
 
     def _create_mano_model(self) -> Any:
-        patch_numpy_for_chumpy()
-        try:
-            import smplx
-        except ModuleNotFoundError as exc:  # pragma: no cover - depends on env
-            raise ModuleNotFoundError(
-                "smplx is required for MANO retargeting; install the grasp-generator environment"
-            ) from exc
-
-        return smplx.MANO(
+        return create_mano_model_quietly(
             model_path=(self.config.mano_root / "models").as_posix(),
             is_rhand=self.config.mano_side == "right",
             use_pca=False,
@@ -110,3 +104,26 @@ def patch_numpy_for_chumpy() -> None:
     for name, value in aliases.items():
         if name not in np.__dict__:
             setattr(np, name, value)
+
+
+def create_mano_model_quietly(**kwargs: Any) -> Any:
+    patch_numpy_for_chumpy()
+    import smplx
+
+    with contextlib.redirect_stdout(_SmplxShapeWarningFilter(sys.stdout)):
+        return smplx.MANO(**kwargs)
+
+
+class _SmplxShapeWarningFilter:
+    _SUPPRESSED = "WARNING: You are using a MANO model, with only 10 shape coefficients."
+
+    def __init__(self, wrapped: TextIO) -> None:
+        self._wrapped = wrapped
+
+    def write(self, text: str) -> int:
+        if self._SUPPRESSED in text:
+            return len(text)
+        return self._wrapped.write(text)
+
+    def flush(self) -> None:
+        self._wrapped.flush()

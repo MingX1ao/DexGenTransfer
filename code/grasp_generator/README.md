@@ -232,11 +232,14 @@ The first offline retargeting stage has a dedicated entry point:
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.retargeting.build_shadow_to_mano \
-  --input-root outputs/grasp_generator/dexgraspnet_partial_v1 \
-  --output-root outputs/grasp_generator/dexgraspnet_shadow_to_mano_v1 \
+  --input-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_partial_v1_hsr \
+  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano \
   --mano-root data/HandsAndObejects/mano \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --mano-side right \
+  --num-workers 16 \
+  --gpu-ids 0,1,2,3,4,5,6,7 \
+  --chunk-size 128 \
   --overwrite
 ```
 
@@ -247,11 +250,79 @@ overlap is intentionally not used in this stage, because nearest-surface
 matching can break explicit finger correspondence. Static force-closure is
 evaluated after the landmark fit by selecting contact points and building a
 discretized friction-cone wrench metric. It reports `qfc_margin`, contact count,
-contact-region count, and an `admitted_static` gate, but pose optimization is
-disabled by default because the current static objective has no robust
-non-penetration term and can push the MANO hand into the object. The `refined`
-MANO fields therefore match the landmark-only MANO fields unless force-closure
-optimization is explicitly re-enabled in code.
+contact-region count, and an `admitted_static` gate. The retargeted dataset
+stores only the landmark-fit MANO pose. Force-closure is kept as a diagnostic
+metric, but force-closure-optimized MANO pose fields are intentionally not
+written to the dataset.
+
+The retargeting builder runs in sample shards. Each worker loads the dataset and
+retargeter once, binds to one fixed `CUDA_VISIBLE_DEVICES` value when `--gpu-ids`
+is provided, writes a manifest fragment, and the parent process merges fragments
+deterministically at the end. For quick checks, use `--max-samples` with a small
+`--chunk-size`.
+
+### Retargeted MANO Dataset Contract
+
+Output layout:
+
+```text
+<output-root>/
+  dataset.json
+  manifest.jsonl
+  samples/
+    <object_code>/
+      grasp_000000.npz
+      grasp_000001.npz
+```
+
+`dataset.json` stores dataset-level metadata:
+
+- `dataset_format`: `grasp_generator_shadow_to_mano_v1`
+- `input_root`: source DexGraspNet partial-view dataset root
+- `output_root`: retargeted MANO dataset root
+- `mano_root`: MANO asset root used for fitting
+- `mano_side`: `right` or `left`
+- `num_samples`: number of written samples
+- `num_workers`, `gpu_ids`, `chunk_size`: builder parallelism settings
+- `force_closure_steps`: force-closure diagnostic optimization steps
+- `mano_init_joint_vector_dim`: `16`
+- `mano_root_translation_dim`: `3`
+- `mano_global_orient_dim`: `3`
+- `mano_hand_pose_dim`: `45`
+- `mano_pose_dim`: `48`
+- `mano_betas_dim`: `10`
+
+`manifest.jsonl` has one JSON object per sample:
+
+- `sample_path`: relative path to the retargeted `.npz`
+- `source_sample_path`: source partial-view `.npz`
+- `source_object_code`: DexGraspNet object code
+- `source_grasp_index`: source grasp index
+- `mano_side`, `mano_root`
+- MANO field dimension entries matching `dataset.json`
+- `fit_error`: landmark fitting diagnostics
+- `force_closure_error`: static force-closure diagnostics
+- `mano_mapping`: Shadow Hand joint to MANO joint mapping metadata
+
+Each sample `.npz` stores:
+
+- `mano_root_translation`: `(3,) float32`
+- `mano_root_rotation_6d`: `(6,) float32`, source Shadow wrist rotation seed
+- `mano_init_joint_vector`: `(16,) float32`, Shadow-to-MANO finger angle seed
+- `mano_global_orient`: `(3,) float32`, MANO root axis-angle
+- `mano_hand_pose`: `(45,) float32`, MANO 15-joint axis-angle hand pose
+- `mano_pose`: `(48,) float32`, `mano_global_orient + mano_hand_pose`
+- `mano_betas`: `(10,) float32`
+- `source_sample_path`: scalar string
+- `source_object_code`: scalar string
+- `source_grasp_index`: scalar `int64`
+- `fit_error`: scalar JSON string
+- `force_closure_error`: scalar JSON string
+
+The retargeted dataset does not duplicate source partial point clouds,
+`object_T_gripper`, `gripper_T_wrist`, or Shadow Hand pose fields. Training code
+should join this dataset with the source partial-view dataset through
+`source_sample_path`.
 
 ## MuJoCo MANO Stability Debug
 
@@ -269,17 +340,13 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --mano-root data/HandsAndObejects/mano \
   --mano-side right \
   --sim-steps 30 \
-  --force-closure-steps 10 \
+  --force-closure-steps 0 \
   --overwrite
 ```
 
 Visualization outputs:
 
-- `mano_refined_mesh.ply`: MANO mesh after the current refinement stage. With
-  `--force-closure-steps 0`, this matches `mano_retargeted_mesh.ply`. With
-  positive `--force-closure-steps`, this is the force-closure optimized MANO
-  pose evaluated by MuJoCo.
-- `mano_retargeted_mesh.ply`: original landmark-only retargeted MANO mesh.
+- `mano_retargeted_mesh.ply`: landmark-only retargeted MANO mesh.
 - `object_point_cloud.ply`: object partial point cloud used by the sample.
 - `metrics.json`: scalar stability metrics and paths to the exported PLY files.
 
@@ -291,11 +358,6 @@ Important metrics in `metrics.json`:
 - `object_displacement_m`: object displacement over the short MuJoCo rollout.
 - `max_mujoco_contacts`: maximum MuJoCo contact count observed during rollout.
 
-The debug metrics include both `retargeted_metrics` and `refined_metrics`.
-MuJoCo does not automatically prevent force-closure optimization from producing
-penetration; it reports penetration and rollout stability so the optimized pose
-can be accepted, rejected, or rolled back. `mano_refined_mesh.ply` is the
-simulator-gated result: it uses the force-closure candidate only when that
-candidate passes the MuJoCo gate and scores no worse than the retargeted pose;
-otherwise it is rolled back to `mano_retargeted_mesh.ply`. The raw force-closure
-candidate metrics are stored under `force_closure_candidate_metrics`.
+The debug metrics include `retargeted_metrics` for the landmark-only MANO pose
+and `force_closure_error` for the static force-closure diagnostic. They do not
+include or export a force-closure-optimized MANO pose.

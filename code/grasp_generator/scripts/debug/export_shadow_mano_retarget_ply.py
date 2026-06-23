@@ -22,13 +22,12 @@ from grasp_generator.retargeting.mano_model import (
 
 SHADOW_COLOR = (230, 210, 120)
 MANO_FIT_COLOR = (120, 180, 255)
-MANO_REFINED_COLOR = (120, 230, 160)
 OBJECT_COLOR = (180, 180, 180)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Export Shadow Hand, MANO fit, and refined MANO PLYs for one partial sample."
+        description="Export Shadow Hand and MANO retargeting PLYs for one partial sample."
     )
     parser.add_argument("--dataset-root", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -96,7 +95,6 @@ def export_sample(args: argparse.Namespace) -> dict[str, object]:
     object_points_path = output_dir / "object_partial_points.ply"
     shadow_path = output_dir / "shadow_hand_original.ply"
     mano_fit_path = output_dir / "mano_fit.ply"
-    mano_refined_path = output_dir / "mano_refined_static_fc.ply"
     combined_path = output_dir / "combined_shadow_mano.ply"
 
     write_point_cloud_ply(
@@ -116,17 +114,6 @@ def export_sample(args: argparse.Namespace) -> dict[str, object]:
         transl=result.mano_root_translation,
         color=MANO_FIT_COLOR,
     )
-    _write_mano_mesh(
-        mano_refined_path,
-        mano_root=args.mano_root.resolve(),
-        mano_side=args.mano_side,
-        mano_model=mano_model,
-        global_orient=result.mano_refined_global_orient,
-        hand_pose=result.mano_refined_hand_pose,
-        betas=result.mano_refined_betas,
-        transl=result.mano_refined_root_translation,
-        color=MANO_REFINED_COLOR,
-    )
     mano_fit_vertices = _mano_vertices(
         mano_root=args.mano_root.resolve(),
         mano_side=args.mano_side,
@@ -136,21 +123,11 @@ def export_sample(args: argparse.Namespace) -> dict[str, object]:
         betas=result.mano_betas,
         transl=result.mano_root_translation,
     )
-    mano_refined_vertices = _mano_vertices(
-        mano_root=args.mano_root.resolve(),
-        mano_side=args.mano_side,
-        mano_model=mano_model,
-        global_orient=result.mano_refined_global_orient,
-        hand_pose=result.mano_refined_hand_pose,
-        betas=result.mano_refined_betas,
-        transl=result.mano_refined_root_translation,
-    )
     _write_combined_mesh(
         combined_path,
         meshes=(
             (shadow_mesh.vertices, shadow_mesh.faces, SHADOW_COLOR),
             (mano_fit_vertices, mano_faces, MANO_FIT_COLOR),
-            (mano_refined_vertices, mano_faces, MANO_REFINED_COLOR),
         ),
     )
 
@@ -163,7 +140,6 @@ def export_sample(args: argparse.Namespace) -> dict[str, object]:
         "object_partial_points_ply": object_points_path.as_posix(),
         "shadow_hand_original_ply": shadow_path.as_posix(),
         "mano_fit_ply": mano_fit_path.as_posix(),
-        "mano_refined_static_fc_ply": mano_refined_path.as_posix(),
         "combined_ply": combined_path.as_posix(),
         "fit_error": result.fit_error,
         "force_closure_error": result.force_closure_error,

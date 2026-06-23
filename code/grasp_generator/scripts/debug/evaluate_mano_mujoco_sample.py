@@ -27,7 +27,6 @@ from grasp_generator.simulation.mano_mujoco import (
 
 OBJECT_COLOR = (180, 180, 180)
 MANO_RETARGETED_COLOR = (120, 180, 255)
-MANO_REFINED_COLOR = (120, 230, 160)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -53,7 +52,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--penetration-threshold-m", type=float, default=0.003)
     parser.add_argument("--max-displacement-m", type=float, default=0.03)
     parser.add_argument("--sim-steps", type=int, default=120)
-    parser.add_argument("--force-closure-steps", type=int, default=10)
+    parser.add_argument("--force-closure-steps", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
     return parser
 
@@ -115,40 +114,18 @@ def evaluate_sample(args: argparse.Namespace) -> dict[str, Any]:
         residual_rms=float(retargeted.fit_error["residual_rms"]),
         metadata=retargeted.fit_error,
     )
-    mano_refined = ManoFitResult(
-        global_orient=retargeted.mano_refined_global_orient,
-        hand_pose=retargeted.mano_refined_hand_pose,
-        betas=retargeted.mano_refined_betas,
-        transl=retargeted.mano_refined_root_translation,
-        vertices=np.zeros((0, 3), dtype=np.float32),
-        joints=np.zeros((0, 3), dtype=np.float32),
-        loss=float(retargeted.force_closure_error["refined_loss"]),
-        residual_rms=float(retargeted.force_closure_error["refined_residual_rms"]),
-        metadata=retargeted.force_closure_error,
-    )
     retargeted_eval = evaluator.evaluate(
         mano=mano_retargeted,
         object_code=str(sample["object_code"]),
         object_scale=float(sample_np["scale"]),
         partial_points_object=sample_np["partial_points_object"],
     )
-    refined_eval = evaluator.evaluate(
-        mano=mano_refined,
-        object_code=str(sample["object_code"]),
-        object_scale=float(sample_np["scale"]),
-        partial_points_object=sample_np["partial_points_object"],
-    )
-    selected_name, selected_mano, selected_eval = _select_refined_candidate(
-        retargeted=(mano_retargeted, retargeted_eval),
-        force_closure=(mano_refined, refined_eval),
-    )
 
     object_ply = output_dir / "object_point_cloud.ply"
     mano_retargeted_ply = output_dir / "mano_retargeted_mesh.ply"
-    mano_refined_ply = output_dir / "mano_refined_mesh.ply"
     metrics_path = output_dir / "metrics.json"
 
-    write_point_cloud_ply(object_ply, refined_eval.object_points, OBJECT_COLOR)
+    write_point_cloud_ply(object_ply, retargeted_eval.object_points, OBJECT_COLOR)
     _write_mano_mesh(
         mano_retargeted_ply,
         mano_model=mano_model,
@@ -158,61 +135,22 @@ def evaluate_sample(args: argparse.Namespace) -> dict[str, Any]:
         transl=retargeted.mano_root_translation,
         color=MANO_RETARGETED_COLOR,
     )
-    _write_mano_mesh(
-        mano_refined_ply,
-        mano_model=mano_model,
-        global_orient=selected_mano.global_orient,
-        hand_pose=selected_mano.hand_pose,
-        betas=selected_mano.betas,
-        transl=selected_mano.transl,
-        color=MANO_REFINED_COLOR,
-    )
     payload = {
         "dataset_root": args.dataset_root.resolve().as_posix(),
         "sample_index": int(args.sample_index),
         "sample_path": str(sample["sample_path"]),
         "object_code": str(sample["object_code"]),
         "grasp_index": int(sample["grasp_index"]),
-        "metrics": _json_safe(selected_eval.metrics),
+        "metrics": _json_safe(retargeted_eval.metrics),
         "retargeted_metrics": _json_safe(retargeted_eval.metrics),
-        "force_closure_candidate_metrics": _json_safe(refined_eval.metrics),
-        "refined_metrics": _json_safe(selected_eval.metrics),
-        "selected_refined_source": selected_name,
-        "rolled_back_to_retargeted": bool(selected_name == "retargeted"),
         "fit_error": _json_safe(retargeted.fit_error),
         "force_closure_error": _json_safe(retargeted.force_closure_error),
         "force_closure_steps": int(args.force_closure_steps),
         "object_point_cloud_ply": object_ply.as_posix(),
         "mano_retargeted_mesh_ply": mano_retargeted_ply.as_posix(),
-        "mano_refined_mesh_ply": mano_refined_ply.as_posix(),
     }
     _write_json(metrics_path, payload)
     return payload
-
-
-def _select_refined_candidate(
-    *,
-    retargeted: tuple[ManoFitResult, Any],
-    force_closure: tuple[ManoFitResult, Any],
-) -> tuple[str, ManoFitResult, Any]:
-    retargeted_mano, retargeted_eval = retargeted
-    force_closure_mano, force_closure_eval = force_closure
-    retargeted_metrics = retargeted_eval.metrics
-    force_closure_metrics = force_closure_eval.metrics
-    if bool(force_closure_metrics["accepted"]) and not bool(retargeted_metrics["accepted"]):
-        return "force_closure", force_closure_mano, force_closure_eval
-    if bool(force_closure_metrics["accepted"]) and bool(retargeted_metrics["accepted"]):
-        if _simulation_score(force_closure_metrics) <= _simulation_score(retargeted_metrics):
-            return "force_closure", force_closure_mano, force_closure_eval
-    return "retargeted", retargeted_mano, retargeted_eval
-
-
-def _simulation_score(metrics: dict[str, Any]) -> float:
-    penetration = float(metrics["max_penetration_m"])
-    displacement = float(metrics["object_displacement_m"])
-    contact_count = float(metrics["contact_count"])
-    contacts_bonus = min(contact_count, 10.0) * 1e-4
-    return 10.0 * penetration + displacement - contacts_bonus
 
 
 def _write_mano_mesh(
