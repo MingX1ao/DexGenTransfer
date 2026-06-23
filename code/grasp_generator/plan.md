@@ -156,46 +156,16 @@ Completed:
 
 Next:
 
-1. Wait for the full GPU-parallel Shadow Hand -> MANO conversion to finish and
-   record the final dataset root, sample count, builder settings
-   (`landmark_fit_steps`, `skip_force_closure`, workers/GPU ids), and any failed
-   samples if failures occur.
-2. Run a focused visual audit on a representative subset of the generated MANO
-   dataset. Export Shadow Hand, landmark-fit MANO mesh, and source partial
-   object points across several object categories, grasp indices, and fit-error
-   quantiles.
-3. Summarize retargeting data quality before model design: distributions of
-   `landmark_rmse_m`, fit loss, MANO pose magnitudes, betas, force-closure
-   diagnostics when present, and obvious outlier categories.
-4. Decide whether the initial model should train on all retargeted samples or
-   filter/weight samples by visual audit and fit diagnostics. This should be a
-   dataset-quality gate, not a MuJoCo rollout gate yet.
-5. Define the exact training target schema that joins source partial-view
-   samples with retargeted MANO samples through `source_sample_path`: gripper
-   frame point cloud, gripper/wrist transforms, MANO root translation/orient,
-   MANO hand pose, betas, confidence labels if any, and metadata.
-6. Design the first model structure for the MANO-centered generator:
-   point-cloud encoder, gripper-context encoding, latent representation, wrist
-   target head, MANO pose/shape head, and optional critic/confidence head.
-7. Decide the canonical output frame for the first model: predict MANO root in
-   gripper frame, object frame, or as residual from `gripper_T_wrist`, and define
-   the corresponding target conversion utilities.
-8. Implement the first deterministic baseline:
-
-   ```text
-   partial points + gripper SE(3) context
-     -> shared latent
-     -> wrist/critic heads
-     -> ManoHead
-   ```
-
-9. Add offline supervised metrics for the first baseline: gripper-frame MANO
-   root translation/orientation error, MANO pose error, vertex/joint landmark
-   error, and calibration by fit-error buckets.
-10. After the MANO generator baseline is stable, return to MANO-to-hands rollout
-    and simulator-backed accept/reject design. Embodiment heads for Shadow Hand,
-    Allegro, LEAP, and one-shot calibration should be designed after the MANO
-    target path is validated.
+1. Finish the current MANO data generation sweep, then lock the resulting
+   dataset root, sample count, builder settings (`device`, `batch_size`,
+   `landmark_fit_steps`, `skip_force_closure`, workers/GPU ids), and any failed
+   samples if they occur.
+2. Run a representative visual audit on the generated MANO samples and source
+   partial views. Focus on several object categories, grasp indices, and fit-error
+   quantiles; record whether any categories need filtering or weighting.
+3. Freeze the first model structure and training target schema for the MANO-
+   centered generator: input features, output frame convention, shared latent,
+   MANO heads, and the minimal offline metrics to supervise the baseline.
 
 ## Open Questions
 
@@ -268,9 +238,11 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --mano-root data/HandsAndObejects/mano \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --mano-side right \
+  --device auto \
   --num-workers 16 \
   --gpu-ids 0,1,2,3,4,5,6,7 \
   --chunk-size 128 \
+  --batch-size 32 \
   --landmark-fit-steps 200 \
   --overwrite
 ```
@@ -287,7 +259,8 @@ metadata, fit diagnostics, force-closure diagnostics, and retargeting metadata.
 It does not store force-closure-refined MANO pose fields. The builder can shard
 samples across worker processes and bind those workers to fixed GPU ids with
 `--gpu-ids`, uses a direct NumPy source loader to avoid torch tensor conversion
-overhead during export, and exposes `--landmark-fit-steps` plus
+overhead during export, supports batch MANO landmark fitting inside each worker
+with `--batch-size`, and exposes `--device`, `--landmark-fit-steps`, plus
 `--skip-force-closure` for faster large-scale conversion sweeps.
 
 Once the full retargeted dataset is available, the immediate work should be

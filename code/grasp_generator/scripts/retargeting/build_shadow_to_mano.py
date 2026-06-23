@@ -27,6 +27,7 @@ _WORKER_OUTPUT_ROOT: Path | None = None
 _WORKER_MANO_ROOT: Path | None = None
 _WORKER_MANO_SIDE: str | None = None
 _WORKER_PROGRESS_QUEUE: object | None = None
+_WORKER_BATCH_SIZE: int = 1
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -44,6 +45,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=Path("data/githubRepo/DexGraspNet"),
     )
     parser.add_argument("--mano-side", choices=("right", "left"), default="right")
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="Torch device for MANO fitting, e.g. auto, cpu, cuda, cuda:0.",
+    )
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--landmark-fit-steps", type=int, default=200)
     parser.add_argument("--force-closure-steps", type=int, default=0)
@@ -64,6 +71,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=128,
         help="Number of samples processed by each worker shard.",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=1,
+        help="Number of samples fitted together inside each worker.",
     )
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
@@ -101,9 +114,11 @@ def build_dataset(args: argparse.Namespace) -> dict[str, object]:
         mano_root=args.mano_root.resolve(),
         mano_side=args.mano_side,
         dexgraspnet_root=args.dexgraspnet_root.resolve(),
+        device=args.device,
         force_closure_steps=int(args.force_closure_steps),
         landmark_fit_steps=int(args.landmark_fit_steps),
         skip_force_closure=bool(args.skip_force_closure),
+        batch_size=int(args.batch_size),
         num_workers=int(args.num_workers),
         gpu_ids=gpu_ids,
         no_progress=bool(args.no_progress),
@@ -118,10 +133,12 @@ def build_dataset(args: argparse.Namespace) -> dict[str, object]:
         "output_root": output_root.as_posix(),
         "mano_root": args.mano_root.resolve().as_posix(),
         "mano_side": args.mano_side,
+        "device": args.device,
         "num_samples": sum(result.num_samples for result in results),
         "num_workers": int(args.num_workers),
         "gpu_ids": gpu_ids,
         "chunk_size": int(args.chunk_size),
+        "batch_size": int(args.batch_size),
         "landmark_fit_steps": int(args.landmark_fit_steps),
         "force_closure_steps": int(args.force_closure_steps),
         "skip_force_closure": bool(args.skip_force_closure),
@@ -158,6 +175,8 @@ def _validate_args(args: argparse.Namespace, input_root: Path) -> None:
         raise ValueError("--num-workers must be positive")
     if args.chunk_size <= 0:
         raise ValueError("--chunk-size must be positive")
+    if args.batch_size <= 0:
+        raise ValueError("--batch-size must be positive")
 
 
 @dataclass(frozen=True)
@@ -234,9 +253,11 @@ def _run_shards(
     mano_root: Path,
     mano_side: str,
     dexgraspnet_root: Path,
+    device: str,
     force_closure_steps: int,
     landmark_fit_steps: int,
     skip_force_closure: bool,
+    batch_size: int,
     num_workers: int,
     gpu_ids: list[int],
     no_progress: bool,
@@ -251,9 +272,11 @@ def _run_shards(
             mano_root,
             mano_side,
             dexgraspnet_root,
+            device,
             force_closure_steps,
             landmark_fit_steps,
             skip_force_closure,
+            batch_size,
         )
         results = []
         progress = tqdm(
@@ -295,9 +318,11 @@ def _run_shards(
                         mano_root,
                         mano_side,
                         dexgraspnet_root,
+                        device,
                         force_closure_steps,
                         landmark_fit_steps,
                         skip_force_closure,
+                        batch_size,
                         progress_queue,
                     ),
                 )
@@ -319,9 +344,11 @@ def _run_shards(
                         mano_root,
                         mano_side,
                         dexgraspnet_root,
+                        device,
                         force_closure_steps,
                         landmark_fit_steps,
                         skip_force_closure,
+                        batch_size,
                         progress_queue,
                     ),
                 )
@@ -352,9 +379,11 @@ def _init_worker(
     mano_root: Path,
     mano_side: str,
     dexgraspnet_root: Path,
+    device: str,
     force_closure_steps: int,
     landmark_fit_steps: int,
     skip_force_closure: bool,
+    batch_size: int,
     progress_queue: object | None = None,
 ) -> None:
     global _WORKER_DATASET
@@ -363,6 +392,7 @@ def _init_worker(
     global _WORKER_MANO_ROOT
     global _WORKER_MANO_SIDE
     global _WORKER_PROGRESS_QUEUE
+    global _WORKER_BATCH_SIZE
 
     if gpu_id is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
@@ -372,6 +402,7 @@ def _init_worker(
             mano_root=mano_root,
             mano_side=mano_side,
             dexgraspnet_root=dexgraspnet_root,
+            device=device,
             landmark_fit_steps=landmark_fit_steps,
             force_closure_steps=force_closure_steps,
             skip_force_closure=skip_force_closure,
@@ -381,6 +412,7 @@ def _init_worker(
     _WORKER_MANO_ROOT = mano_root.resolve()
     _WORKER_MANO_SIDE = mano_side
     _WORKER_PROGRESS_QUEUE = progress_queue
+    _WORKER_BATCH_SIZE = int(batch_size)
 
 
 def _process_shard(shard: RetargetShard) -> RetargetShardResult:
@@ -397,19 +429,21 @@ def _process_shard(shard: RetargetShard) -> RetargetShardResult:
     manifest_parts_dir.mkdir(parents=True, exist_ok=True)
     manifest_part_path = manifest_parts_dir / f"{shard.shard_index:06d}.jsonl"
     with manifest_part_path.open("w", encoding="utf-8") as manifest:
-        for index in range(shard.start_index, shard.end_index):
-            sample = _WORKER_DATASET[index]
-            result = _WORKER_RETARGETER.retarget_sample(sample)
-            row = _write_retargeted_sample(
-                output_root=_WORKER_OUTPUT_ROOT,
-                mano_root=_WORKER_MANO_ROOT,
-                mano_side=_WORKER_MANO_SIDE,
-                sample=sample,
-                result=result,
-            )
-            manifest.write(json.dumps(row, sort_keys=True) + "\n")
-            if _WORKER_PROGRESS_QUEUE is not None:
-                _WORKER_PROGRESS_QUEUE.put(1)
+        for start in range(shard.start_index, shard.end_index, _WORKER_BATCH_SIZE):
+            end = min(shard.end_index, start + _WORKER_BATCH_SIZE)
+            samples = [_WORKER_DATASET[index] for index in range(start, end)]
+            results = _WORKER_RETARGETER.retarget_samples(samples)
+            for sample, result in zip(samples, results):
+                row = _write_retargeted_sample(
+                    output_root=_WORKER_OUTPUT_ROOT,
+                    mano_root=_WORKER_MANO_ROOT,
+                    mano_side=_WORKER_MANO_SIDE,
+                    sample=sample,
+                    result=result,
+                )
+                manifest.write(json.dumps(row, sort_keys=True) + "\n")
+                if _WORKER_PROGRESS_QUEUE is not None:
+                    _WORKER_PROGRESS_QUEUE.put(1)
     return RetargetShardResult(
         shard_index=shard.shard_index,
         num_samples=shard.end_index - shard.start_index,

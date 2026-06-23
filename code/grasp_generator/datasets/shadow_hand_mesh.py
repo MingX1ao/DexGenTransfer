@@ -129,6 +129,62 @@ class ShadowHandMeshBuilder:
             landmarks[landmark_name] = (point_np @ rotation.T + translation).astype(np.float32)
         return landmarks
 
+    def landmarks_from_hand_poses(self, hand_poses: np.ndarray) -> np.ndarray:
+        hand_poses = np.asarray(hand_poses, dtype=np.float32)
+        expected_dim = 3 + 6 + len(self.chain.get_joint_parameter_names())
+        if hand_poses.ndim != 2 or hand_poses.shape[1] != expected_dim:
+            raise ValueError(
+                f"hand_poses must have shape (B, {expected_dim}), got {hand_poses.shape}"
+            )
+        translations = torch.as_tensor(
+            hand_poses[:, :3],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        rotations = _rotation_from_ortho6d_batch_torch(
+            torch.as_tensor(hand_poses[:, 3:9], dtype=torch.float32, device=self.device)
+        )
+        joint_values = torch.as_tensor(
+            hand_poses[:, 9:],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        status = self.chain.forward_kinematics(joint_values)
+        landmark_specs = (
+            ("robot0:palm", (0.0, 0.0, 0.0)),
+            ("robot0:thmiddle", (0.0, 0.0, 0.0)),
+            ("robot0:thdistal", (0.0, 0.0, 0.0)),
+            ("robot0:thdistal", (0.0, 0.0, 0.0275)),
+            ("robot0:ffmiddle", (0.0, 0.0, 0.0)),
+            ("robot0:ffdistal", (0.0, 0.0, 0.0)),
+            ("robot0:ffdistal", (0.0, 0.0, 0.026)),
+            ("robot0:mfmiddle", (0.0, 0.0, 0.0)),
+            ("robot0:mfdistal", (0.0, 0.0, 0.0)),
+            ("robot0:mfdistal", (0.0, 0.0, 0.026)),
+            ("robot0:rfmiddle", (0.0, 0.0, 0.0)),
+            ("robot0:rfdistal", (0.0, 0.0, 0.0)),
+            ("robot0:rfdistal", (0.0, 0.0, 0.026)),
+            ("robot0:lfmiddle", (0.0, 0.0, 0.0)),
+            ("robot0:lfdistal", (0.0, 0.0, 0.0)),
+            ("robot0:lfdistal", (0.0, 0.0, 0.026)),
+        )
+        points = []
+        for link_name, local_offset in landmark_specs:
+            if link_name not in status:
+                raise ValueError(f"FK status missing link: {link_name}")
+            local_point = torch.as_tensor(
+                [[local_offset]],
+                dtype=torch.float32,
+                device=self.device,
+            ).expand(hand_poses.shape[0], -1, -1)
+            point = status[link_name].transform_points(local_point)
+            if point.ndim == 2:
+                point = point.unsqueeze(1)
+            point = point[:, 0, :]
+            point = torch.bmm(point.unsqueeze(1), rotations.transpose(1, 2)).squeeze(1)
+            points.append(point + translations)
+        return torch.stack(points, dim=1).detach().cpu().numpy().astype(np.float32)
+
     def _build_link_meshes(self) -> dict[str, HandMesh]:
         meshes: dict[str, HandMesh] = {}
 
@@ -279,6 +335,19 @@ def _rotation_from_ortho6d(rot6d: np.ndarray) -> np.ndarray:
     y_vec = _normalize(middle - orthmid)
     z_vec = _normalize(np.cross(x_vec, y_vec))
     return np.stack([x_vec, y_vec, z_vec], axis=1).astype(np.float32)
+
+
+def _rotation_from_ortho6d_batch_torch(rot6d: torch.Tensor) -> torch.Tensor:
+    x_raw = rot6d[:, :3]
+    y_raw = rot6d[:, 3:6]
+    x_vec = torch.nn.functional.normalize(x_raw, dim=1, eps=1e-8)
+    y_vec = torch.nn.functional.normalize(y_raw, dim=1, eps=1e-8)
+    middle = torch.nn.functional.normalize(x_vec + y_vec, dim=1, eps=1e-8)
+    orthmid = torch.nn.functional.normalize(x_vec - y_vec, dim=1, eps=1e-8)
+    x_vec = torch.nn.functional.normalize(middle + orthmid, dim=1, eps=1e-8)
+    y_vec = torch.nn.functional.normalize(middle - orthmid, dim=1, eps=1e-8)
+    z_vec = torch.nn.functional.normalize(torch.cross(x_vec, y_vec, dim=1), dim=1, eps=1e-8)
+    return torch.stack([x_vec, y_vec, z_vec], dim=2)
 
 
 def _normalize(vector: np.ndarray) -> np.ndarray:

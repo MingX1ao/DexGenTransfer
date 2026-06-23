@@ -28,6 +28,7 @@ class ShadowToManoRetargetConfig:
     mano_root: Path = Path("data/HandsAndObejects/mano")
     mano_side: str = "right"
     dexgraspnet_root: Path = Path("data/githubRepo/DexGraspNet")
+    device: str = "auto"
     landmark_fit_steps: int = 200
     force_closure_steps: int = 0
     skip_force_closure: bool = False
@@ -74,91 +75,151 @@ class ShadowHandToManoRetargeter:
                 ForceClosureRefineConfig(
                     mano_root=self.config.mano_root,
                     mano_side=self.config.mano_side,
+                    device=self.config.device,
                     steps=int(self.config.force_closure_steps),
                 )
             )
         )
         self._landmark_fitter = ManoLandmarkFitter(
-            ManoLandmarkFitConfig(
-                mano_root=self.config.mano_root,
-                mano_side=self.config.mano_side,
-                steps=int(self.config.landmark_fit_steps),
+                ManoLandmarkFitConfig(
+                    mano_root=self.config.mano_root,
+                    mano_side=self.config.mano_side,
+                    device=self.config.device,
+                    steps=int(self.config.landmark_fit_steps),
+                )
             )
-        )
 
     def retarget_sample(self, sample: dict[str, Any]) -> ShadowToManoRetargetResult:
-        hand_pose = np.asarray(sample["hand_pose"], dtype=np.float32).reshape(-1)
-        if hand_pose.shape != (31,):
-            raise ValueError(f"expected hand_pose shape (31,), got {hand_pose.shape}")
+        return self.retarget_samples([sample])[0]
 
-        joint_positions = np.asarray(sample["hand_joint_positions"], dtype=np.float32).reshape(-1)
-        if joint_positions.shape != (22,):
-            raise ValueError(
-                f"expected hand_joint_positions shape (22,), got {joint_positions.shape}"
+    def retarget_samples(self, samples: list[dict[str, Any]]) -> list[ShadowToManoRetargetResult]:
+        if not samples:
+            return []
+        hand_poses = np.stack(
+            [_validate_hand_pose(sample["hand_pose"]) for sample in samples],
+            axis=0,
+        )
+        joint_positions = np.stack(
+            [_validate_joint_positions(sample["hand_joint_positions"]) for sample in samples],
+            axis=0,
+        )
+        wrist_translations = np.stack(
+            [
+                np.asarray(sample["wrist_translation"], dtype=np.float32).reshape(3)
+                for sample in samples
+            ],
+            axis=0,
+        )
+        wrist_rotation_matrices = np.stack(
+            [
+                np.asarray(sample["wrist_rotation_matrix"], dtype=np.float32).reshape(3, 3)
+                for sample in samples
+            ],
+            axis=0,
+        )
+        mano_root_rotation_6d = np.stack(
+            [_rotation_matrix_to_6d(rotation) for rotation in wrist_rotation_matrices],
+            axis=0,
+        )
+        mano_init_joint_vectors = np.stack(
+            [
+                _build_initial_mano_joint_vector(joints, self._joint_mapping)
+                for joints in joint_positions
+            ],
+            axis=0,
+        )
+        shadow_landmarks = self._hand_builder.landmarks_from_hand_poses(hand_poses)
+        init_global_orient = []
+        init_hand_pose = []
+        for index in range(len(samples)):
+            orient, pose = self._select_initial_mano_pose(
+                mano_init_joint_vector=mano_init_joint_vectors[index],
+                target_landmarks=_landmark_dict_from_array(shadow_landmarks[index]),
+                wrist_rotation_matrix=wrist_rotation_matrices[index],
+                init_transl=wrist_translations[index],
             )
-
-        wrist_translation = np.asarray(sample["wrist_translation"], dtype=np.float32).reshape(3)
-        wrist_rotation_matrix = np.asarray(sample["wrist_rotation_matrix"], dtype=np.float32).reshape(3, 3)
-        mano_root_rotation_6d = _rotation_matrix_to_6d(wrist_rotation_matrix)
-
-        mano_init_joint_vector = _build_initial_mano_joint_vector(joint_positions, self._joint_mapping)
-        shadow_landmarks = self._hand_builder.landmarks_from_hand_pose(hand_pose)
-        init_global_orient, init_hand_pose = self._select_initial_mano_pose(
-            mano_init_joint_vector=mano_init_joint_vector,
+            init_global_orient.append(orient)
+            init_hand_pose.append(pose)
+        mano_landmark_fit = self._landmark_fitter.fit_batch(
             target_landmarks=shadow_landmarks,
-            wrist_rotation_matrix=wrist_rotation_matrix,
-            init_transl=wrist_translation,
-        )
-        mano_landmark_fit = self._landmark_fitter.fit(
-            target_landmarks=shadow_landmarks,
-            init_global_orient=init_global_orient,
-            init_hand_pose=init_hand_pose,
-            init_transl=wrist_translation,
-        )
-        mano_fit = self._mano_result_from_landmark_fit(mano_landmark_fit)
-        force_closure = (
-            None
-            if self._force_closure_refiner is None
-            else self._force_closure_refiner.refine(
-                object_points=np.asarray(sample["partial_points_object"], dtype=np.float32),
-                init_result=mano_fit,
-            )
-        )
-        mano_global_orient = mano_fit.global_orient.astype(np.float32)
-        mano_hand_pose = mano_fit.hand_pose.astype(np.float32)
-        mano_pose = np.concatenate([mano_global_orient, mano_hand_pose], axis=0).astype(np.float32)
-        mano_betas = mano_fit.betas.astype(np.float32)
-        mano_root_translation = mano_fit.transl.astype(np.float32)
-        fit_error = {
-            "mapped_joint_count": float(len(self._joint_mapping["mano_joint_names"])),
-            "ignored_shadow_dof_count": float(len(self._joint_mapping["ignored_shadow_joint_names"])),
-            "angle_seed_delta": float(np.linalg.norm(mano_fit.hand_pose[: mano_init_joint_vector.shape[0]] - mano_init_joint_vector)),
-            "fit_loss": float(mano_fit.loss),
-            "residual_rms": float(mano_fit.residual_rms),
-            "landmark_fit_loss": float(mano_landmark_fit.loss),
-            "landmark_rmse_m": float(mano_landmark_fit.metadata["landmark_rmse_m"]),
-        }
-        force_closure_error = (
-            {"skipped": 1.0, "force_closure_steps": 0.0}
-            if force_closure is None
-            else _force_closure_error_from_result(force_closure)
+            init_global_orient=np.stack(init_global_orient, axis=0),
+            init_hand_pose=np.stack(init_hand_pose, axis=0),
+            init_transl=wrist_translations,
         )
         mano_mapping = {
             "mano_side": self.config.mano_side,
             "shadow_to_mano_joint_mapping": self._joint_mapping,
         }
-        return ShadowToManoRetargetResult(
-            mano_root_translation=mano_root_translation,
-            mano_root_rotation_6d=mano_root_rotation_6d,
-            mano_init_joint_vector=mano_init_joint_vector,
-            mano_global_orient=mano_global_orient,
-            mano_hand_pose=mano_hand_pose,
-            mano_pose=mano_pose,
-            mano_betas=mano_betas,
-            mano_mapping=mano_mapping,
-            force_closure_error=force_closure_error,
-            fit_error=fit_error,
-        )
+        results = []
+        for index, sample in enumerate(samples):
+            mano_global_orient = mano_landmark_fit.global_orient[index].astype(np.float32)
+            mano_hand_pose = mano_landmark_fit.hand_pose[index].astype(np.float32)
+            mano_pose = np.concatenate([mano_global_orient, mano_hand_pose], axis=0).astype(
+                np.float32
+            )
+            mano_betas = mano_landmark_fit.betas[index].astype(np.float32)
+            mano_root_translation = mano_landmark_fit.transl[index].astype(np.float32)
+            mano_fit = ManoFitResult(
+                global_orient=mano_global_orient,
+                hand_pose=mano_hand_pose,
+                betas=mano_betas,
+                transl=mano_root_translation,
+                vertices=np.zeros((0, 3), dtype=np.float32),
+                joints=np.zeros((0, 3), dtype=np.float32),
+                loss=float(mano_landmark_fit.loss[index]),
+                residual_rms=float(mano_landmark_fit.metadata[index]["landmark_rmse_m"]),
+                metadata={
+                    "fit_stage": "semantic_landmark_only",
+                    **mano_landmark_fit.metadata[index],
+                },
+            )
+            force_closure = (
+                None
+                if self._force_closure_refiner is None
+                else self._force_closure_refiner.refine(
+                    object_points=np.asarray(
+                        sample["partial_points_object"],
+                        dtype=np.float32,
+                    ),
+                    init_result=mano_fit,
+                )
+            )
+            fit_error = {
+                "mapped_joint_count": float(len(self._joint_mapping["mano_joint_names"])),
+                "ignored_shadow_dof_count": float(
+                    len(self._joint_mapping["ignored_shadow_joint_names"])
+                ),
+                "angle_seed_delta": float(
+                    np.linalg.norm(
+                        mano_hand_pose[: mano_init_joint_vectors[index].shape[0]]
+                        - mano_init_joint_vectors[index]
+                    )
+                ),
+                "fit_loss": float(mano_fit.loss),
+                "residual_rms": float(mano_fit.residual_rms),
+                "landmark_fit_loss": float(mano_landmark_fit.loss[index]),
+                "landmark_rmse_m": float(mano_landmark_fit.metadata[index]["landmark_rmse_m"]),
+            }
+            force_closure_error = (
+                {"skipped": 1.0, "force_closure_steps": 0.0}
+                if force_closure is None
+                else _force_closure_error_from_result(force_closure)
+            )
+            results.append(
+                ShadowToManoRetargetResult(
+                    mano_root_translation=mano_root_translation,
+                    mano_root_rotation_6d=mano_root_rotation_6d[index],
+                    mano_init_joint_vector=mano_init_joint_vectors[index],
+                    mano_global_orient=mano_global_orient,
+                    mano_hand_pose=mano_hand_pose,
+                    mano_pose=mano_pose,
+                    mano_betas=mano_betas,
+                    mano_mapping=mano_mapping,
+                    force_closure_error=force_closure_error,
+                    fit_error=fit_error,
+                )
+            )
+        return results
 
     def _mano_result_from_landmark_fit(self, fit: Any) -> ManoFitResult:
         output = self._mano_model.forward(
@@ -295,6 +356,30 @@ def _shadow_to_mano_joint_mapping() -> dict[str, Any]:
             "LFJ4",
             "THJ5",
         ),
+    }
+
+
+def _validate_hand_pose(value: Any) -> np.ndarray:
+    hand_pose = np.asarray(value, dtype=np.float32).reshape(-1)
+    if hand_pose.shape != (31,):
+        raise ValueError(f"expected hand_pose shape (31,), got {hand_pose.shape}")
+    return hand_pose
+
+
+def _validate_joint_positions(value: Any) -> np.ndarray:
+    joint_positions = np.asarray(value, dtype=np.float32).reshape(-1)
+    if joint_positions.shape != (22,):
+        raise ValueError(
+            f"expected hand_joint_positions shape (22,), got {joint_positions.shape}"
+        )
+    return joint_positions
+
+
+def _landmark_dict_from_array(landmarks: np.ndarray) -> dict[str, np.ndarray]:
+    landmarks = np.asarray(landmarks, dtype=np.float32).reshape(len(MANO_LANDMARK_NAMES), 3)
+    return {
+        name: landmarks[index]
+        for index, name in enumerate(MANO_LANDMARK_NAMES)
     }
 
 

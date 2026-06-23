@@ -233,13 +233,15 @@ The first offline retargeting stage has a dedicated entry point:
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.retargeting.build_shadow_to_mano \
   --input-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_partial_v1_hsr \
-  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano \
+  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_ver \
   --mano-root data/HandsAndObejects/mano \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --mano-side right \
+  --device auto \
   --num-workers 24 \
   --gpu-ids 0,1,2,3,4,5,6,7 \
   --chunk-size 128 \
+  --batch-size 64 \
   --landmark-fit-steps 200 \
   --overwrite
 ```
@@ -263,6 +265,9 @@ deterministically at the end. For quick checks, use `--max-samples` with a small
 `--chunk-size`. For faster landmark-only exports, lower `--landmark-fit-steps`
 after checking fit quality on a representative subset. Use
 `--skip-force-closure` when you do not need static force-closure diagnostics.
+Use `--batch-size` to fit multiple MANO samples together inside each worker;
+this only runs on GPU when the active PyTorch environment reports CUDA
+available.
 
 ### Retargeted MANO Dataset Contract
 
@@ -285,8 +290,10 @@ Output layout:
 - `output_root`: retargeted MANO dataset root
 - `mano_root`: MANO asset root used for fitting
 - `mano_side`: `right` or `left`
+- `device`: torch device setting used for MANO fitting
 - `num_samples`: number of written samples
-- `num_workers`, `gpu_ids`, `chunk_size`: builder parallelism settings
+- `num_workers`, `gpu_ids`, `chunk_size`, `batch_size`: builder parallelism
+  settings
 - `landmark_fit_steps`: MANO landmark optimization steps per sample
 - `force_closure_steps`: force-closure diagnostic optimization steps
 - `skip_force_closure`: whether force-closure diagnostics were skipped
@@ -366,3 +373,35 @@ Important metrics in `metrics.json`:
 The debug metrics include `retargeted_metrics` for the landmark-only MANO pose
 and `force_closure_error` for the static force-closure diagnostic. They do not
 include or export a force-closure-optimized MANO pose.
+
+## MANO Visualization
+
+Use the MANO debug exporter to inspect retargeted MANO samples with their
+source partial object points. This reads the MANO dataset, resolves the source
+partial-view sample through `source_sample_path`, and writes one folder per
+sample.
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.debug.export_mano_sample_ply \
+  --dataset-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_ver \
+  --output-dir outputs/grasp_generator/mano_debug_export \
+  --mano-root data/HandsAndObejects/mano \
+  --start-index 0 \
+  --max-samples 16 \
+  --overwrite
+```
+
+Optional `--source-dataset-root` can be used when `source_sample_path` is not
+absolute or no longer exists locally.
+
+Each sample directory contains:
+
+```text
+object_view_partial_mano.ply
+gripper_view_partial_mano.ply
+metadata.json
+```
+
+Each PLY contains the source partial object points plus the retargeted MANO
+mesh in the corresponding frame. No coordinate axes are exported.
