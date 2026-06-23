@@ -28,6 +28,7 @@ class ShadowToManoRetargetConfig:
     mano_root: Path = Path("data/HandsAndObejects/mano")
     mano_side: str = "right"
     dexgraspnet_root: Path = Path("data/githubRepo/DexGraspNet")
+    force_closure_steps: int = 0
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,7 @@ class ShadowHandToManoRetargeter:
             ForceClosureRefineConfig(
                 mano_root=self.config.mano_root,
                 mano_side=self.config.mano_side,
+                steps=int(self.config.force_closure_steps),
             )
         )
         self._landmark_fitter = ManoLandmarkFitter(
@@ -220,6 +222,8 @@ class ShadowHandToManoRetargeter:
         mano_model = mano_root / "models" / f"MANO_{self.config.mano_side.upper()}.pkl"
         if not mano_model.is_file():
             raise FileNotFoundError(f"missing MANO model file: {mano_model}")
+        if self.config.force_closure_steps < 0:
+            raise ValueError("force_closure_steps must be non-negative")
 
     def _select_initial_mano_pose(
         self,

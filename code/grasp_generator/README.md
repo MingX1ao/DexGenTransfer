@@ -252,3 +252,50 @@ disabled by default because the current static objective has no robust
 non-penetration term and can push the MANO hand into the object. The `refined`
 MANO fields therefore match the landmark-only MANO fields unless force-closure
 optimization is explicitly re-enabled in code.
+
+## MuJoCo MANO Stability Debug
+
+Use the MuJoCo debug evaluator to inspect whether a retargeted MANO grasp is
+stable. This evaluates the MANO grasp only; it is not a Shadow Hand label
+validator.
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.debug.evaluate_mano_mujoco_sample \
+  --dataset-root outputs/grasp_generator/dexgraspnet_partial \
+  --output-dir outputs/grasp_generator/mano_mujoco_sample \
+  --sample-index 0 \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --mano-root data/HandsAndObejects/mano \
+  --mano-side right \
+  --sim-steps 30 \
+  --force-closure-steps 10 \
+  --overwrite
+```
+
+Visualization outputs:
+
+- `mano_refined_mesh.ply`: MANO mesh after the current refinement stage. With
+  `--force-closure-steps 0`, this matches `mano_retargeted_mesh.ply`. With
+  positive `--force-closure-steps`, this is the force-closure optimized MANO
+  pose evaluated by MuJoCo.
+- `mano_retargeted_mesh.ply`: original landmark-only retargeted MANO mesh.
+- `object_point_cloud.ply`: object partial point cloud used by the sample.
+- `metrics.json`: scalar stability metrics and paths to the exported PLY files.
+
+Important metrics in `metrics.json`:
+
+- `accepted`: final boolean gate for the current thresholds.
+- `max_penetration_m`: proxy penetration estimate against the object mesh.
+- `contact_count`: number of proxy points close enough to count as contacts.
+- `object_displacement_m`: object displacement over the short MuJoCo rollout.
+- `max_mujoco_contacts`: maximum MuJoCo contact count observed during rollout.
+
+The debug metrics include both `retargeted_metrics` and `refined_metrics`.
+MuJoCo does not automatically prevent force-closure optimization from producing
+penetration; it reports penetration and rollout stability so the optimized pose
+can be accepted, rejected, or rolled back. `mano_refined_mesh.ply` is the
+simulator-gated result: it uses the force-closure candidate only when that
+candidate passes the MuJoCo gate and scores no worse than the retargeted pose;
+otherwise it is rolled back to `mano_retargeted_mesh.ply`. The raw force-closure
+candidate metrics are stored under `force_closure_candidate_metrics`.
