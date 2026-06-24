@@ -10,8 +10,6 @@ from torch import nn
 class GraspEncoderOutput:
     point_features: torch.Tensor
     global_feature: torch.Tensor
-    conditioned_global_feature: torch.Tensor
-    gripper_feature: torch.Tensor
     latent_input: torch.Tensor
 
 
@@ -46,37 +44,8 @@ class PointNetPlusPlusPointEncoder(nn.Module):
         return GraspEncoderOutput(
             point_features=hierarchy.sa1_features,
             global_feature=hierarchy.global_feature,
-            conditioned_global_feature=hierarchy.global_feature,
-            gripper_feature=torch.empty(0, device=points.device),
             latent_input=hierarchy.global_feature,
         )
-
-
-class GripperContextEncoder(nn.Module):
-    def __init__(
-        self,
-        *,
-        context_dim: int = 18,
-        hidden_dims: tuple[int, ...] = (64, 128),
-        out_dim: int = 128,
-    ) -> None:
-        super().__init__()
-        if context_dim <= 0:
-            raise ValueError("context_dim must be positive")
-        if not hidden_dims:
-            raise ValueError("hidden_dims must not be empty")
-        if out_dim <= 0:
-            raise ValueError("out_dim must be positive")
-        self.context_dim = context_dim
-        self.out_dim = out_dim
-        self.net = _SharedMLP(context_dim, (*hidden_dims, out_dim))
-
-    def forward(self, context: torch.Tensor) -> torch.Tensor:
-        if context.ndim != 2 or context.shape[-1] != self.context_dim:
-            raise ValueError(
-                f"context must have shape (B, {self.context_dim}), got {tuple(context.shape)}"
-            )
-        return self.net(context.unsqueeze(1)).squeeze(1)
 
 
 class GraspEncoder(nn.Module):
@@ -84,9 +53,7 @@ class GraspEncoder(nn.Module):
         self,
         *,
         point_dim: int = 3,
-        context_dim: int = 18,
         point_feature_dim: int = 256,
-        context_feature_dim: int = 128,
         latent_input_dim: int = 384,
     ) -> None:
         super().__init__()
@@ -95,29 +62,19 @@ class GraspEncoder(nn.Module):
             hidden_dim=max(64, point_feature_dim // 2),
             out_dim=point_feature_dim,
         )
-        self.context_encoder = GripperContextEncoder(
-            context_dim=context_dim,
-            out_dim=context_feature_dim,
-        )
-        self.context_to_film = nn.Linear(context_feature_dim, point_feature_dim * 2)
-        self.fusion = nn.Sequential(
-            nn.Linear(point_feature_dim + context_feature_dim, latent_input_dim),
+        self.latent_projection = nn.Sequential(
+            nn.Linear(point_feature_dim, latent_input_dim),
             nn.ReLU(inplace=True),
             nn.Linear(latent_input_dim, latent_input_dim),
             nn.ReLU(inplace=True),
         )
 
-    def forward(self, points: torch.Tensor, context: torch.Tensor) -> GraspEncoderOutput:
+    def forward(self, points: torch.Tensor) -> GraspEncoderOutput:
         point_output = self.point_encoder(points)
-        gripper_feature = self.context_encoder(context)
-        gamma, beta = torch.chunk(self.context_to_film(gripper_feature), 2, dim=-1)
-        conditioned_global = point_output.global_feature * (1.0 + gamma) + beta
-        latent_input = self.fusion(torch.cat([conditioned_global, gripper_feature], dim=-1))
+        latent_input = self.latent_projection(point_output.global_feature)
         return GraspEncoderOutput(
             point_features=point_output.point_features,
             global_feature=point_output.global_feature,
-            conditioned_global_feature=conditioned_global,
-            gripper_feature=gripper_feature,
             latent_input=latent_input,
         )
 

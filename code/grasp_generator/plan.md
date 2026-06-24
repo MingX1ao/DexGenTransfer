@@ -22,8 +22,11 @@ unseen hand types with different finger counts and joint counts.
 ## Intended Input
 
 - Local partial object point cloud in the selected gripper candidate frame.
-- Gripper SE(3) context: selected candidate frame, approach axis, closing axis,
-  width, score, rank, and policy metadata.
+- The first training baseline should use only the partial point cloud because
+  it is already expressed in the selected gripper frame and carries the local
+  geometry/view context.
+- Optional future gripper or policy metadata: selected candidate frame,
+  approach axis, closing axis, width, score, rank, and policy metadata.
 - Optional predicted gripper-contact map from the existing contact prior.
 
 ## Intended Output
@@ -45,7 +48,7 @@ Embodiment-specific outputs:
 Target architecture:
 
 ```text
-partial points + gripper SE(3) context
+partial points in the selected gripper frame
   -> encoder
   -> hand-agnostic grasp latent
   -> decoder
@@ -56,10 +59,10 @@ Current structural direction:
 
 - Use an independently implemented PointNet++ MSG encoder for the partial point
   cloud to extract stable local geometry features.
-- Encode gripper SE(3) context through a separate geometric branch so it does
-  not get drowned out by high-dimensional point features.
-- Inject gripper context into the point-cloud representation with FiLM-style
-  conditioning before the shared latent projection.
+- Do not use an explicit gripper-context branch in the first baseline. The
+  partial cloud is already represented in the selected gripper frame, so adding
+  a separate context vector is deferred until there is evidence it improves the
+  model.
 - Keep the shared latent compact and semantic, with the explicit goal of
   compressing high-dimensional hand/object contact structure into a lower-
   dimensional grasp representation.
@@ -103,103 +106,46 @@ collection, derived VGN datasets, simulator integration, and runtime execution.
 The generator can be called from `contact_adapter` once its inference interface
 is stable.
 
-Recommended package layout:
-
-```text
-grasp_generator/
-  models/
-    encoder.py
-    decoder.py
-    heads.py
-  targets/
-    common.py        # gripper-frame wrist/contact/critic targets
-    shadow_hand.py   # Shadow Hand joint target encoding
-  datasets/
-    dexgraspnet.py
-    torch_dataset.py
-    view_sampling.py
-    shadow_hand_mesh.py
-    ply.py
-  scripts/
-    datasets/
-      build_dexgraspnet_partial.py
-      build_dexgraspnet_full.py
-    debug/
-      export_partial_sample_ply.py
-  losses.py
-  inference.py
-```
+Concrete usage examples and CLI commands belong in `README.md`; this plan
+should track design intent, implementation state, and near-term work.
 
 ## Near-Term Tasks
 
 Completed:
 
-1. Added strict DexGraspNet full-surface builder as a diagnostic path.
-2. Added strict DexGraspNet partial-view builder as the current main data path.
-   It creates synthetic gripper frames from DexGraspNet wrist poses and exports
-   `partial_points_object`, `partial_points_gripper`, `object_T_gripper`,
-   `gripper_T_wrist`, and `object_T_wrist`.
-3. Added optional PLY export for both full and partial dataset builders.
-4. Added batch debug export for partial datasets. It writes partial point
-   clouds, object/gripper/wrist axes, and full Shadow Hand mesh in both object
-   and gripper frames.
-5. Implemented full Shadow Hand debug mesh export without depending on
-   DexGraspNet `HandModel`, because the current environment lacks `pytorch3d`.
-   The debug mesh is generated from the MJCF visual geometry and
-   `pytorch_kinematics` FK.
-6. Completed partial-view data quality audit for the current DexGraspNet
-   builder. The visible point sampling now performs hidden-surface removal
-   after front-facing candidate sampling, avoiding occluded internal surfaces
-   such as bottle-cap underside points seen from below.
-7. Added parallel object-level data generation to the partial-view builder.
-   Workers write per-object manifest fragments and merge them deterministically,
-   with optional fixed GPU assignment through `--gpu-ids`.
-8. Generated the audited DexGraspNet partial-view dataset with the parallel
-   builder. Data collection is complete for the current grasp-generator input
-   path.
-9. Added the Shadow Hand -> MANO retargeting path. Shadow Hand joint angles are
-   used only as an initialization seed; the final MANO target is fitted with
-   semantic palm/finger/tip FK landmarks. Mesh overlap supervision is disabled.
-10. Configured the `grasp-generator` environment for MuJoCo MANO stability
-    validation. Local smoke check passed with MuJoCo 3.9.0 and rtree 1.4.1.
-11. Added the first MuJoCo MANO debug evaluator. It builds a MANO landmark/tip
-    proxy, evaluates object proximity and a short MuJoCo rollout, and exports
-    JSON metrics plus PLY files for the landmark-only retargeted MANO mesh and
-    object point cloud.
-12. Kept static force-closure as a diagnostic after the landmark-only MANO fit.
-    The retargeted dataset stores force-closure metrics, but it does not store
-    force-closure-optimized MANO pose fields.
-13. Removed force-closure-refined MANO pose fields from the retargeted dataset
-    contract. Later rollout/refinement will happen in the MANO-to-hands stage.
-14. Added GPU-parallel Shadow Hand -> MANO retargeting dataset generation. The
-    builder now shards samples across worker processes, binds workers to fixed
-    GPU ids when requested, writes per-shard manifest fragments, and merges the
-    final manifest deterministically.
-15. Simplified the retargeted MANO dataset contract to store only the
-    landmark-fit MANO target plus fit and force-closure diagnostics. Refined
-    force-closure pose fields are intentionally omitted; later rollout and
-    embodiment-specific refinement will happen in the MANO-to-hands stage.
-16. Added practical retargeting throughput controls: direct NumPy source sample
-    loading, per-sample progress updates, `--landmark-fit-steps`, and
-    `--skip-force-closure`. The MANO shape-coefficient warning from `smplx` is
-    filtered at model construction time.
-17. Completed the MANO retargeted dataset generation sweep and representative
-    visual audit. The audited MANO dataset is accepted as the first canonical
-    supervision source for the MANO-centered grasp generator.
+1. Built and audited the DexGraspNet partial-view data path. The current
+   dataset stores hidden-surface-removed partial points in object and gripper
+   frames, gripper/wrist transforms, Shadow Hand joints, and debug PLY exports.
+   Parallel generation and deterministic manifest merging are implemented.
+2. Built the Shadow Hand -> MANO retargeting path. The final MANO targets are
+   fitted with semantic palm/finger/tip landmarks; mesh-overlap and
+   force-closure-refined pose fields are intentionally excluded from the dataset
+   contract. Static force-closure remains a diagnostic only.
+3. Completed the MANO retargeted dataset generation sweep and representative
+   visual audit. The accepted MANO dataset is the first canonical supervision
+   source for the MANO-centered generator.
+4. Added MANO debug and validation utilities, including batch PLY exports and a
+   MuJoCo diagnostic evaluator. MuJoCo remains a debug tool rather than the gate
+   for the first supervised dataset.
+5. Added the first modular model skeleton: independent PointNet++ partial-cloud
+   encoder, diffusion-style joint grasp decoder for wrist SE(3) + MANO
+   parameters, critic head, and hand-specific embodiment head with retargeting
+   plus residual prediction.
+6. Added the first supervised training support: paired partial-view/MANO
+   dataset loader, grouped training losses, and a train script with direct and
+   simple diffusion-noise modes.
 
 Next:
 
-1. Freeze the first model structure for the MANO-centered generator: encoder,
-   latent type, decoder, deterministic or multi-candidate output path, and the
-   initial set of heads.
-2. Freeze the training target schema and frame convention: gripper-frame wrist
-   target, MANO root translation/orientation, MANO hand pose, optional shape
-   betas policy, and any source partial-view fields required for supervision.
-3. Add dataset loading support for pairing DexGraspNet partial-view inputs with
-   the accepted MANO retargeted targets.
-4. Implement the first baseline training path with minimal losses and offline
-   metrics: wrist SE(3), MANO pose, landmark reconstruction, and fit/diagnostic
-   filtering or weighting hooks.
+1. Run a small real-data smoke training job and verify dataloader throughput,
+   loss scale, checkpoint writing, and train/validation split behavior.
+2. Tighten the first training target schema if needed after smoke training,
+   especially wrist-frame convention, MANO pose representation, and whether
+   betas should be fixed, predicted, or ignored.
+3. Add validation/debug exports for predicted wrist, MANO mesh, and final hand
+   target so early training failures can be inspected visually.
+4. Replace the placeholder diffusion-noise mode with a real timestep schedule
+   once the direct supervised baseline is stable.
 
 ## Open Questions
 
@@ -218,131 +164,26 @@ Next:
 
 ## Current Implementation
 
-The first implemented path is a strict DexGraspNet derived dataset builder:
+The current data path starts from the strict DexGraspNet partial-view builder.
+Each sample stores hidden-surface-removed object points in the selected gripper
+frame, object/gripper/wrist transforms, Shadow Hand joints, and metadata needed
+for paired MANO supervision. The full-surface builder remains a diagnostic path.
 
-```bash
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.datasets.build_dexgraspnet_partial \
-  --dexgraspnet-root data/githubRepo/DexGraspNet \
-  --output-root outputs/grasp_generator/dexgraspnet_partial_v1 \
-  --num-points 2048 \
-  --num-workers 8 \
-  --gpu-ids 0,1,2,3,4,5,6,7 \
-  --overwrite
-```
+The first offline retargeting stage converts Shadow Hand supervision into MANO
+targets. Shadow Hand joint angles are used only as an initialization seed; final
+MANO targets are produced by semantic palm/finger/tip landmark fitting. Static
+force-closure is retained as diagnostics, while force-closure-refined pose
+fields are intentionally omitted from the dataset contract.
 
-Each partial-view sample contains visible scaled object surface points in object
-and synthetic gripper frames, `object_T_gripper`, `gripper_T_wrist`,
-`object_T_wrist`, approach direction, Shadow Hand joint positions, and the
-concatenated 31D Shadow Hand pose target. This dataset is now complete and can
-serve as the supervision source for the next MANO-centered modeling stage.
+The model package now contains the first MANO-centered generator skeleton:
+PointNet++ partial-cloud encoder, diffusion-style joint decoder for wrist SE(3)
+plus MANO parameters, critic head, and a hand-specific embodiment head that
+combines fixed retargeting with learned residual prediction.
 
-The current partial-view sampler keeps only hidden-surface-removed front
-surfaces from the synthetic gripper view. The builder can run in parallel over
-objects with `--num-workers`; `--gpu-ids` binds each worker process to a fixed
-`CUDA_VISIBLE_DEVICES` value.
+The training package now contains the first supervised baseline support: paired
+partial-view/MANO dataset loading, grouped losses, and a training script with a
+direct supervised mode plus a simple placeholder diffusion-noise mode.
 
-The full-surface builder remains available as a diagnostic path under
-`grasp_generator.scripts.datasets.build_dexgraspnet_full`. The partial-view
-builder is the current main path.
-
-For frame sanity checks, run:
-
-```bash
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.debug.export_partial_sample_ply \
-  --dataset-root outputs/grasp_generator/dexgraspnet_partial_v1 \
-  --output-dir outputs/grasp_generator/grasp_data_debug \
-  --dexgraspnet-root data/githubRepo/DexGraspNet \
-  --start-index 0 \
-  --max-samples 16 \
-  --overwrite
-```
-
-Each debug sample contains object-frame and gripper-frame PLY files with partial
-points, coordinate axes, and the full Shadow Hand mesh.
-
-The first offline retargeting stage now exists as a separate CLI:
-
-```bash
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.retargeting.build_shadow_to_mano \
-  --input-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_partial_v1_hsr \
-  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_shadow_to_mano_v1 \
-  --mano-root data/HandsAndObejects/mano \
-  --dexgraspnet-root data/githubRepo/DexGraspNet \
-  --mano-side right \
-  --device auto \
-  --num-workers 16 \
-  --gpu-ids 0,1,2,3,4,5,6,7 \
-  --chunk-size 128 \
-  --batch-size 32 \
-  --landmark-fit-steps 200 \
-  --overwrite
-```
-
-This uses Shadow Hand joint angles only as an initial MANO seed. The actual
-retargeting path selects the MANO global orientation with semantic FK landmark
-error, then fits palm/finger landmarks from the Shadow Hand FK chain to MANO
-joints. Mesh overlap is intentionally excluded from this stage so it cannot
-break explicit finger correspondence. Static force-closure is evaluated after
-the landmark-only MANO fit and stored as diagnostics only. The dataset writer
-stores the mapped MANO root pose, the 16D initial finger vector, the 45D MANO
-hand pose, the 3D global orient, the 48D full pose container, shape betas, source
-metadata, fit diagnostics, force-closure diagnostics, and retargeting metadata.
-It does not store force-closure-refined MANO pose fields. The builder can shard
-samples across worker processes and bind those workers to fixed GPU ids with
-`--gpu-ids`, uses a direct NumPy source loader to avoid torch tensor conversion
-overhead during export, supports batch MANO landmark fitting inside each worker
-with `--batch-size`, and exposes `--device`, `--landmark-fit-steps`, plus
-`--skip-force-closure` for faster large-scale conversion sweeps.
-
-Once the full retargeted dataset is available, the immediate work should be
-visual audit and target/model design rather than simulator rollout. MuJoCo
-remains a useful debug tool, but rollout and embodiment-specific refinement are
-deferred to the later MANO-to-hands stage.
-
-The local `grasp-generator` environment has the required first-stage simulator
-dependencies installed:
-
-```text
-mujoco 3.9.0
-rtree 1.4.1
-trimesh 4.12.2
-torch 2.5.1
-```
-
-The current MuJoCo debug tools are:
-
-```text
-grasp_generator/simulation/mano_mujoco.py
-grasp_generator/scripts/debug/evaluate_mano_mujoco_sample.py
-```
-
-The debug CLI takes a source partial sample, runs Shadow Hand -> MANO
-retargeting for that sample, evaluates the landmark-only MANO pose with a short
-MuJoCo rollout, and writes JSON metrics plus visualization PLY files. It is not
-the gate for the first MANO-centered model dataset.
-
-Current debug command:
-
-```bash
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.debug.evaluate_mano_mujoco_sample \
-  --dataset-root outputs/grasp_generator/dexgraspnet_partial \
-  --output-dir outputs/grasp_generator/debug_mano_mujoco_sample \
-  --sample-index 0 \
-  --dexgraspnet-root data/githubRepo/DexGraspNet \
-  --mano-root data/HandsAndObejects/mano \
-  --sim-steps 30 \
-  --force-closure-steps 0 \
-  --overwrite
-```
-
-It writes:
-
-```text
-metrics.json
-mano_retargeted_mesh.ply
-object_point_cloud.ply
-```
+Debug utilities cover partial-view PLY export, MANO sample export, and MuJoCo
+diagnostic evaluation. These tools are for audit and failure inspection; they
+are not the gate for the first supervised model dataset.

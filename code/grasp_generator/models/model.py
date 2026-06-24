@@ -19,6 +19,7 @@ class GraspGeneratorOutput:
     grasp_target: torch.Tensor
     mano_params: torch.Tensor
     wrist_se3: torch.Tensor
+    noise_prediction: torch.Tensor
     critic_score: torch.Tensor
     base_hand_target: torch.Tensor
     residual: torch.Tensor
@@ -30,7 +31,6 @@ class GraspGeneratorModel(nn.Module):
         self,
         *,
         point_dim: int = 3,
-        context_dim: int = 18,
         latent_dim: int = 384,
         wrist_dim: int = 9,
         mano_param_dim: int = 48,
@@ -40,7 +40,6 @@ class GraspGeneratorModel(nn.Module):
         super().__init__()
         self.encoder = GraspEncoder(
             point_dim=point_dim,
-            context_dim=context_dim,
             latent_input_dim=latent_dim,
         )
         self.decoder = GraspDiffusionDecoder(
@@ -65,10 +64,9 @@ class GraspGeneratorModel(nn.Module):
     def forward(
         self,
         points: torch.Tensor,
-        context: torch.Tensor,
         noisy_grasp_target: torch.Tensor | None = None,
     ) -> GraspGeneratorOutput:
-        encoded = self.encoder(points, context)
+        encoded = self.encoder(points)
         decoded = self.decoder(
             encoded.latent_input,
             noisy_grasp_target=noisy_grasp_target,
@@ -83,6 +81,7 @@ class GraspGeneratorModel(nn.Module):
             grasp_target=decoded.grasp_target,
             mano_params=decoded.mano_params,
             wrist_se3=decoded.wrist_se3,
+            noise_prediction=decoded.noise_prediction,
             critic_score=critic.score,
             base_hand_target=hand.base_hand_target,
             residual=hand.residual,

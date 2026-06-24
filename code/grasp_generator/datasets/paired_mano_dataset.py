@@ -1,0 +1,188 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+import torch
+from torch.utils.data import Dataset
+
+
+@dataclass(frozen=True)
+class PairedManoSampleSpec:
+    mano_sample_path: Path
+    source_sample_path: Path
+    object_code: str
+    grasp_index: int
+    metadata: dict[str, Any]
+
+
+class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
+    """Pairs DexGraspNet partial-view inputs with retargeted MANO targets."""
+
+    def __init__(
+        self,
+        *,
+        partial_root: str | Path,
+        mano_root: str | Path,
+        max_samples: int | None = None,
+    ) -> None:
+        self.partial_root = Path(partial_root)
+        self.mano_root = Path(mano_root)
+        self._validate_roots()
+        rows = _read_jsonl(self.mano_root / "manifest.jsonl")
+        if max_samples is not None:
+            if max_samples <= 0:
+                raise ValueError("max_samples must be positive")
+            rows = rows[:max_samples]
+        self.samples = [self._sample_spec_from_row(row) for row in rows]
+        if not self.samples:
+            raise ValueError(f"dataset has no samples: {self.mano_root}")
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        spec = self.samples[index]
+        with np.load(spec.source_sample_path, allow_pickle=False) as source_sample:
+            partial_points = np.asarray(
+                source_sample["partial_points_gripper"],
+                dtype=np.float32,
+            )
+            object_t_gripper = np.asarray(source_sample["object_T_gripper"], dtype=np.float32)
+            hand_target = np.asarray(source_sample["hand_joint_positions"], dtype=np.float32)
+            scale = np.asarray(source_sample["scale"], dtype=np.float32)
+
+        with np.load(spec.mano_sample_path, allow_pickle=True) as mano_sample:
+            mano_global_orient = np.asarray(
+                mano_sample["mano_global_orient"],
+                dtype=np.float32,
+            ).reshape(3)
+            mano_root_translation = np.asarray(
+                mano_sample["mano_root_translation"],
+                dtype=np.float32,
+            ).reshape(3)
+            mano_pose = np.asarray(mano_sample["mano_pose"], dtype=np.float32).reshape(48)
+            mano_betas = np.asarray(mano_sample["mano_betas"], dtype=np.float32).reshape(10)
+
+        gripper_t_mano_root = _mano_root_in_gripper_frame(
+            object_t_gripper=object_t_gripper,
+            mano_global_orient=mano_global_orient,
+            mano_root_translation=mano_root_translation,
+        )
+        wrist_se3 = _transform_to_translation_rot6d(gripper_t_mano_root)
+        grasp_target = np.concatenate([wrist_se3, mano_pose], axis=0).astype(np.float32)
+        return {
+            "partial_points": _float_tensor(partial_points),
+            "wrist_se3": _float_tensor(wrist_se3),
+            "mano_params": _float_tensor(mano_pose),
+            "mano_betas": _float_tensor(mano_betas),
+            "grasp_target": _float_tensor(grasp_target),
+            "hand_target": _float_tensor(hand_target),
+            "scale": _float_tensor(scale),
+            "object_code": spec.object_code,
+            "grasp_index": spec.grasp_index,
+            "source_sample_path": spec.source_sample_path.as_posix(),
+            "mano_sample_path": spec.mano_sample_path.as_posix(),
+        }
+
+    def _validate_roots(self) -> None:
+        if not self.partial_root.is_dir():
+            raise FileNotFoundError(f"partial_root does not exist: {self.partial_root}")
+        if not self.mano_root.is_dir():
+            raise FileNotFoundError(f"mano_root does not exist: {self.mano_root}")
+        partial_metadata = _read_json(self.partial_root / "dataset.json")
+        if str(partial_metadata["dataset_format"]) != "grasp_generator_dexgraspnet_partial_v1":
+            raise ValueError(f"unsupported partial dataset: {partial_metadata['dataset_format']}")
+        mano_metadata = _read_json(self.mano_root / "dataset.json")
+        if str(mano_metadata["dataset_format"]) != "grasp_generator_shadow_to_mano_v1":
+            raise ValueError(f"unsupported MANO dataset: {mano_metadata['dataset_format']}")
+
+    def _sample_spec_from_row(self, row: dict[str, Any]) -> PairedManoSampleSpec:
+        object_code = str(row["source_object_code"])
+        grasp_index = int(row["source_grasp_index"])
+        mano_sample_path = self.mano_root / str(row["sample_path"])
+        if not mano_sample_path.is_file():
+            raise FileNotFoundError(f"missing MANO sample: {mano_sample_path}")
+        source_sample_path = self._resolve_source_sample_path(row, object_code, grasp_index)
+        return PairedManoSampleSpec(
+            mano_sample_path=mano_sample_path,
+            source_sample_path=source_sample_path,
+            object_code=object_code,
+            grasp_index=grasp_index,
+            metadata=row,
+        )
+
+    def _resolve_source_sample_path(
+        self,
+        row: dict[str, Any],
+        object_code: str,
+        grasp_index: int,
+    ) -> Path:
+        source_sample_path = Path(str(row["source_sample_path"]))
+        if source_sample_path.is_file():
+            return source_sample_path
+        fallback = self.partial_root / "samples" / object_code / f"grasp_{grasp_index:06d}.npz"
+        if fallback.is_file():
+            return fallback
+        raise FileNotFoundError(
+            "source sample path does not exist and fallback was missing: "
+            f"{source_sample_path} ; {fallback}"
+        )
+
+
+def _transform_to_translation_rot6d(transform: np.ndarray) -> np.ndarray:
+    transform = np.asarray(transform, dtype=np.float32).reshape(4, 4)
+    translation = transform[:3, 3]
+    rot6d = transform[:3, :2].T.reshape(-1)
+    return np.concatenate([translation, rot6d], axis=0).astype(np.float32)
+
+
+def _mano_root_in_gripper_frame(
+    *,
+    object_t_gripper: np.ndarray,
+    mano_global_orient: np.ndarray,
+    mano_root_translation: np.ndarray,
+) -> np.ndarray:
+    object_t_gripper = np.asarray(object_t_gripper, dtype=np.float32).reshape(4, 4)
+    gripper_t_object = _invert_transform(object_t_gripper)
+    object_t_mano = np.eye(4, dtype=np.float32)
+    object_t_mano[:3, :3] = Rotation.from_rotvec(
+        np.asarray(mano_global_orient, dtype=np.float32).reshape(3)
+    ).as_matrix().astype(np.float32)
+    object_t_mano[:3, 3] = np.asarray(mano_root_translation, dtype=np.float32).reshape(3)
+    return (gripper_t_object @ object_t_mano).astype(np.float32)
+
+
+def _invert_transform(transform: np.ndarray) -> np.ndarray:
+    transform = np.asarray(transform, dtype=np.float32).reshape(4, 4)
+    inverse = np.eye(4, dtype=np.float32)
+    inverse[:3, :3] = transform[:3, :3].T
+    inverse[:3, 3] = -inverse[:3, :3] @ transform[:3, 3]
+    return inverse
+
+
+def _float_tensor(array: np.ndarray) -> torch.Tensor:
+    return torch.as_tensor(np.asarray(array, dtype=np.float32), dtype=torch.float32)
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ValueError(f"expected JSON object: {path}")
+    return data
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError(f"expected JSON object at {path}:{line_number}")
+            rows.append(row)
+    return rows

@@ -7,7 +7,6 @@ from .decoder import (
 from .encoder import (
     GraspEncoder,
     GraspEncoderOutput,
-    GripperContextEncoder,
     PointNetLikeEncoder,
     PointNetPlusPlusPointEncoder,
 )
