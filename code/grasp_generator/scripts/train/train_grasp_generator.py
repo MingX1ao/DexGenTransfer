@@ -5,7 +5,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 from statistics import mean
-from typing import Any, Literal
+from typing import Any
 
 import numpy as np
 import torch
@@ -14,10 +14,8 @@ from tqdm import tqdm
 
 from grasp_generator.datasets import DexGraspNetManoPairedDataset
 from grasp_generator.models import GraspGeneratorModel
+from grasp_generator.models import DDPMSchedule
 from grasp_generator.training import compute_grasp_generator_loss
-
-
-DecoderMode = Literal["direct", "diffusion"]
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -25,6 +23,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Train the first MANO-centered grasp generator baseline."
     )
     parser.add_argument("--partial-root", type=Path, required=True)
+    parser.add_argument("--full-root", type=Path, required=True)
     parser.add_argument("--mano-root", type=Path, required=True)
     parser.add_argument(
         "--output-root",
@@ -44,13 +43,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--val-fraction", type=float, default=0.05)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
-    parser.add_argument("--latent-dim", type=int, default=384)
     parser.add_argument("--wrist-weight", type=float, default=1.0)
     parser.add_argument("--mano-weight", type=float, default=1.0)
     parser.add_argument("--hand-weight", type=float, default=0.1)
     parser.add_argument("--diffusion-weight", type=float, default=1.0)
-    parser.add_argument("--decoder-mode", choices=("direct", "diffusion"), default="direct")
-    parser.add_argument("--diffusion-noise-std", type=float, default=0.1)
+    parser.add_argument("--kl-weight", type=float, default=1e-3)
     parser.add_argument("--save-every", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", type=str, default="auto")
@@ -69,6 +66,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     dataset = DexGraspNetManoPairedDataset(
         partial_root=args.partial_root,
+        full_root=args.full_root,
         mano_root=args.mano_root,
         max_samples=args.max_samples,
     )
@@ -96,12 +94,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         persistent_workers=args.num_workers > 0,
     )
 
-    model = GraspGeneratorModel(latent_dim=args.latent_dim).to(device)
+    model = GraspGeneratorModel().to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=float(args.learning_rate),
         weight_decay=float(args.weight_decay),
     )
+    diffusion_schedule = DDPMSchedule.create(device=device)
 
     run_id, run_dir = make_run_dir(args.output_root, args.run_id)
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -121,8 +120,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             optimizer,
             args=args,
             device=device,
+            diffusion_schedule=diffusion_schedule,
         )
-        val_metrics = evaluate(model, val_loader, args=args, device=device)
+        val_metrics = evaluate(
+            model,
+            val_loader,
+            args=args,
+            device=device,
+            diffusion_schedule=diffusion_schedule,
+        )
         row = {"epoch": epoch + 1, **train_metrics, **val_metrics}
         history.append(row)
         with (run_dir / "metrics.jsonl").open("a", encoding="utf-8") as handle:
@@ -169,22 +175,31 @@ def train_one_epoch(
     *,
     args: argparse.Namespace,
     device: torch.device,
+    diffusion_schedule: DDPMSchedule,
 ) -> dict[str, float]:
     model.train()
     stats = MetricAccumulator()
     for batch in tqdm(loader, desc="train", leave=False):
         batch = move_tensor_batch(batch, device)
-        noisy_target, diffusion_noise = make_decoder_input(batch, args)
-        output = model(batch["partial_points"], noisy_grasp_target=noisy_target)
+        noisy_target, diffusion_noise, timesteps = make_decoder_input(
+            batch,
+            diffusion_schedule,
+        )
+        output = model(
+            batch["partial_points"],
+            batch["full_points"],
+            batch["grasp_target"],
+            timesteps,
+            noisy_grasp_target=noisy_target,
+        )
         loss = compute_grasp_generator_loss(
             output,
             batch,
             wrist_weight=args.wrist_weight,
             mano_weight=args.mano_weight,
             hand_weight=args.hand_weight,
-            diffusion_weight=(
-                args.diffusion_weight if args.decoder_mode == "diffusion" else 0.0
-            ),
+            diffusion_weight=args.diffusion_weight,
+            kl_weight=args.kl_weight,
             diffusion_noise=diffusion_noise,
         )
         optimizer.zero_grad(set_to_none=True)
@@ -195,6 +210,7 @@ def train_one_epoch(
         stats.update("mano_loss", loss.mano)
         stats.update("hand_loss", loss.hand)
         stats.update("diffusion_loss", loss.diffusion)
+        stats.update("kl_loss", loss.kl)
     return stats.metrics(prefix="train")
 
 
@@ -205,22 +221,32 @@ def evaluate(
     *,
     args: argparse.Namespace,
     device: torch.device,
+    diffusion_schedule: DDPMSchedule,
 ) -> dict[str, float]:
     model.eval()
     stats = MetricAccumulator()
     for batch in tqdm(loader, desc="val", leave=False):
         batch = move_tensor_batch(batch, device)
-        noisy_target, diffusion_noise = make_decoder_input(batch, args)
-        output = model(batch["partial_points"], noisy_grasp_target=noisy_target)
+        noisy_target, diffusion_noise, timesteps = make_decoder_input(
+            batch,
+            diffusion_schedule,
+        )
+        output = model(
+            batch["partial_points"],
+            batch["full_points"],
+            batch["grasp_target"],
+            timesteps,
+            noisy_grasp_target=noisy_target,
+            sample_latent=False,
+        )
         loss = compute_grasp_generator_loss(
             output,
             batch,
             wrist_weight=args.wrist_weight,
             mano_weight=args.mano_weight,
             hand_weight=args.hand_weight,
-            diffusion_weight=(
-                args.diffusion_weight if args.decoder_mode == "diffusion" else 0.0
-            ),
+            diffusion_weight=args.diffusion_weight,
+            kl_weight=args.kl_weight,
             diffusion_noise=diffusion_noise,
         )
         stats.update("loss", loss.total)
@@ -228,18 +254,18 @@ def evaluate(
         stats.update("mano_loss", loss.mano)
         stats.update("hand_loss", loss.hand)
         stats.update("diffusion_loss", loss.diffusion)
+        stats.update("kl_loss", loss.kl)
     return stats.metrics(prefix="val")
 
 
 def make_decoder_input(
     batch: dict[str, Any],
-    args: argparse.Namespace,
-) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    if args.decoder_mode == "direct":
-        return None, None
+    diffusion_schedule: DDPMSchedule,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     target = batch["grasp_target"]
-    noise = torch.randn_like(target) * float(args.diffusion_noise_std)
-    return target + noise, noise
+    timesteps = diffusion_schedule.sample_timesteps(target.shape[0])
+    noisy_target, noise = diffusion_schedule.add_noise(target, timesteps)
+    return noisy_target, noise, timesteps
 
 
 class MetricAccumulator:
@@ -358,8 +384,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--learning-rate must be positive")
     if args.weight_decay < 0.0:
         raise ValueError("--weight-decay must be non-negative")
-    if args.diffusion_noise_std <= 0.0:
-        raise ValueError("--diffusion-noise-std must be positive")
+    if args.kl_weight < 0.0:
+        raise ValueError("--kl-weight must be non-negative")
     if args.save_every < 0:
         raise ValueError("--save-every must be non-negative")
 

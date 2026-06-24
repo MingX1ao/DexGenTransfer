@@ -341,7 +341,3 @@ def _make_point_mlp(in_dim: int, dims: tuple[int, ...]) -> nn.Module:
             layers.append(nn.ReLU(inplace=True))
         current_dim = dim
     return nn.Sequential(*layers)
-
-
-# Backward-compatible alias for earlier skeleton naming.
-PointNetLikeEncoder = PointNetPlusPlusPointEncoder

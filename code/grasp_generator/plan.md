@@ -66,10 +66,17 @@ Current structural direction:
 - Keep the shared latent compact and semantic, with the explicit goal of
   compressing high-dimensional hand/object contact structure into a lower-
   dimensional grasp representation.
+- Use a CVAE-style training structure with a shared PointNet++ encoder for
+  full and partial object point clouds. During training, the posterior encoder
+  uses full object geometry plus the grasp target to infer `q(z | full_obj,
+  grasp)`. The posterior fuses full-cloud features and grasp targets with
+  FiLM-style conditioning. The decoder uses `z` and the partial-cloud condition
+  to predict the grasp target.
 - Let the main decoder use a diffusion-style generative form so it can model
-  multi-modal grasp distributions. The diffusion target should couple
-  gripper-frame wrist SE(3) and MANO parameters rather than predicting them from
-  unrelated heads.
+  multi-modal grasp distributions. The diffusion target couples gripper-frame
+  wrist SE(3) and MANO parameters rather than predicting them from unrelated
+  heads. The denoising decoder should follow a Diffusion Policy-like 1D CNN
+  design, with `condition_feature + z` injected as global conditioning.
 - Use a hand-specific embodiment head for each target hand type. Each head has
   two internal stages: fixed lookup/kinematic MANO-to-hand retargeting for the
   base hand target, then learned residual prediction for correction and
@@ -84,8 +91,10 @@ Current structural direction:
 
 Expected heads:
 
-- `GraspDiffusionDecoder`: jointly predicts gripper-frame wrist/palm SE(3) and
-  MANO parameters.
+- `PosteriorEncoder`: predicts the CVAE posterior from shared full-cloud
+  features and the paired grasp target.
+- `GraspDiffusionDecoder`: predicts gripper-frame wrist/palm SE(3) and MANO
+  parameters from sampled latent code and partial-cloud condition features.
 - `CriticHead`: predicts confidence or success proxy.
 - `HandEmbodimentHead`: hand-specific output head. It first maps MANO parameters
   to a target hand with fixed kinematic or lookup correspondence, then predicts
@@ -127,10 +136,10 @@ Completed:
 4. Added MANO debug and validation utilities, including batch PLY exports and a
    MuJoCo diagnostic evaluator. MuJoCo remains a debug tool rather than the gate
    for the first supervised dataset.
-5. Added the first modular model skeleton: independent PointNet++ partial-cloud
-   encoder, diffusion-style joint grasp decoder for wrist SE(3) + MANO
-   parameters, critic head, and hand-specific embodiment head with retargeting
-   plus residual prediction.
+5. Added the first modular model skeleton: shared PointNet++ encoder for full
+   and partial clouds, CVAE posterior encoder, diffusion-style joint grasp
+   decoder for wrist SE(3) + MANO parameters, critic head, and hand-specific
+   embodiment head with retargeting plus residual prediction.
 6. Added the first supervised training support: paired partial-view/MANO
    dataset loader, grouped training losses, and a train script with direct and
    simple diffusion-noise modes.
@@ -140,8 +149,9 @@ Next:
 1. Run a small real-data smoke training job and verify dataloader throughput,
    loss scale, checkpoint writing, and train/validation split behavior.
 2. Tighten the first training target schema if needed after smoke training,
-   especially wrist-frame convention, MANO pose representation, and whether
-   betas should be fixed, predicted, or ignored.
+   especially wrist-frame convention, full/partial point-cloud pairing, MANO
+   pose representation, and whether betas should be fixed, predicted, or
+   ignored.
 3. Add validation/debug exports for predicted wrist, MANO mesh, and final hand
    target so early training failures can be inspected visually.
 4. Replace the placeholder diffusion-noise mode with a real timestep schedule
@@ -175,10 +185,11 @@ MANO targets are produced by semantic palm/finger/tip landmark fitting. Static
 force-closure is retained as diagnostics, while force-closure-refined pose
 fields are intentionally omitted from the dataset contract.
 
-The model package now contains the first MANO-centered generator skeleton:
-PointNet++ partial-cloud encoder, diffusion-style joint decoder for wrist SE(3)
-plus MANO parameters, critic head, and a hand-specific embodiment head that
-combines fixed retargeting with learned residual prediction.
+The model package now contains the first MANO-centered CVAE generator skeleton:
+shared PointNet++ full/partial-cloud encoder, posterior encoder, diffusion-
+style joint decoder for wrist SE(3) plus MANO parameters, critic head, and a
+hand-specific embodiment head that combines fixed retargeting with learned
+residual prediction.
 
 The training package now contains the first supervised baseline support: paired
 partial-view/MANO dataset loading, grouped losses, and a training script with a

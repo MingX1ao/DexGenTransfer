@@ -15,6 +15,7 @@ from torch.utils.data import Dataset
 class PairedManoSampleSpec:
     mano_sample_path: Path
     source_sample_path: Path
+    full_sample_path: Path
     object_code: str
     grasp_index: int
     metadata: dict[str, Any]
@@ -27,10 +28,12 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
         self,
         *,
         partial_root: str | Path,
+        full_root: str | Path,
         mano_root: str | Path,
         max_samples: int | None = None,
     ) -> None:
         self.partial_root = Path(partial_root)
+        self.full_root = Path(full_root)
         self.mano_root = Path(mano_root)
         self._validate_roots()
         rows = _read_jsonl(self.mano_root / "manifest.jsonl")
@@ -56,6 +59,9 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
             hand_target = np.asarray(source_sample["hand_joint_positions"], dtype=np.float32)
             scale = np.asarray(source_sample["scale"], dtype=np.float32)
 
+        with np.load(spec.full_sample_path, allow_pickle=False) as full_sample:
+            full_points_object = np.asarray(full_sample["object_points"], dtype=np.float32)
+
         with np.load(spec.mano_sample_path, allow_pickle=True) as mano_sample:
             mano_global_orient = np.asarray(
                 mano_sample["mano_global_orient"],
@@ -75,8 +81,10 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
         )
         wrist_se3 = _transform_to_translation_rot6d(gripper_t_mano_root)
         grasp_target = np.concatenate([wrist_se3, mano_pose], axis=0).astype(np.float32)
+        full_points = _transform_points(_invert_transform(object_t_gripper), full_points_object)
         return {
             "partial_points": _float_tensor(partial_points),
+            "full_points": _float_tensor(full_points),
             "wrist_se3": _float_tensor(wrist_se3),
             "mano_params": _float_tensor(mano_pose),
             "mano_betas": _float_tensor(mano_betas),
@@ -86,17 +94,23 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
             "object_code": spec.object_code,
             "grasp_index": spec.grasp_index,
             "source_sample_path": spec.source_sample_path.as_posix(),
+            "full_sample_path": spec.full_sample_path.as_posix(),
             "mano_sample_path": spec.mano_sample_path.as_posix(),
         }
 
     def _validate_roots(self) -> None:
         if not self.partial_root.is_dir():
             raise FileNotFoundError(f"partial_root does not exist: {self.partial_root}")
+        if not self.full_root.is_dir():
+            raise FileNotFoundError(f"full_root does not exist: {self.full_root}")
         if not self.mano_root.is_dir():
             raise FileNotFoundError(f"mano_root does not exist: {self.mano_root}")
         partial_metadata = _read_json(self.partial_root / "dataset.json")
         if str(partial_metadata["dataset_format"]) != "grasp_generator_dexgraspnet_partial_v1":
             raise ValueError(f"unsupported partial dataset: {partial_metadata['dataset_format']}")
+        full_metadata = _read_json(self.full_root / "dataset.json")
+        if str(full_metadata["dataset_format"]) != "grasp_generator_dexgraspnet_v0":
+            raise ValueError(f"unsupported full dataset: {full_metadata['dataset_format']}")
         mano_metadata = _read_json(self.mano_root / "dataset.json")
         if str(mano_metadata["dataset_format"]) != "grasp_generator_shadow_to_mano_v1":
             raise ValueError(f"unsupported MANO dataset: {mano_metadata['dataset_format']}")
@@ -108,9 +122,15 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
         if not mano_sample_path.is_file():
             raise FileNotFoundError(f"missing MANO sample: {mano_sample_path}")
         source_sample_path = self._resolve_source_sample_path(row, object_code, grasp_index)
+        full_sample_path = (
+            self.full_root / "samples" / object_code / f"grasp_{grasp_index:06d}.npz"
+        )
+        if not full_sample_path.is_file():
+            raise FileNotFoundError(f"missing full object sample: {full_sample_path}")
         return PairedManoSampleSpec(
             mano_sample_path=mano_sample_path,
             source_sample_path=source_sample_path,
+            full_sample_path=full_sample_path,
             object_code=object_code,
             grasp_index=grasp_index,
             metadata=row,
@@ -163,6 +183,14 @@ def _invert_transform(transform: np.ndarray) -> np.ndarray:
     inverse[:3, :3] = transform[:3, :3].T
     inverse[:3, 3] = -inverse[:3, :3] @ transform[:3, 3]
     return inverse
+
+
+def _transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
+    transform = np.asarray(transform, dtype=np.float32).reshape(4, 4)
+    points = np.asarray(points, dtype=np.float32)
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError(f"points must have shape (N, 3), got {points.shape}")
+    return (points @ transform[:3, :3].T + transform[:3, 3]).astype(np.float32)
 
 
 def _float_tensor(array: np.ndarray) -> torch.Tensor:

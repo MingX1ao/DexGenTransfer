@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import torch
 from torch import nn
@@ -25,37 +26,70 @@ class GraspDiffusionDecoder(nn.Module):
     def __init__(
         self,
         *,
-        latent_dim: int = 384,
+        condition_dim: int = 384,
+        latent_dim: int = 128,
         wrist_dim: int = 9,
         mano_param_dim: int = 48,
-        hidden_dims: tuple[int, ...] = (512, 256, 256),
+        hidden_dim: int = 128,
+        block_count: int = 4,
+        kernel_size: int = 5,
     ) -> None:
         super().__init__()
+        if condition_dim <= 0:
+            raise ValueError("condition_dim must be positive")
         if latent_dim <= 0:
             raise ValueError("latent_dim must be positive")
         if wrist_dim <= 0:
             raise ValueError("wrist_dim must be positive")
         if mano_param_dim <= 0:
             raise ValueError("mano_param_dim must be positive")
-        if not hidden_dims:
-            raise ValueError("hidden_dims must not be empty")
+        if hidden_dim <= 0:
+            raise ValueError("hidden_dim must be positive")
+        if block_count <= 0:
+            raise ValueError("block_count must be positive")
+        if kernel_size <= 0 or kernel_size % 2 == 0:
+            raise ValueError("kernel_size must be a positive odd integer")
+        self.condition_dim = condition_dim
         self.latent_dim = latent_dim
         self.wrist_dim = wrist_dim
         self.mano_param_dim = mano_param_dim
         self.grasp_target_dim = wrist_dim + mano_param_dim
-        self.backbone = _MLP(latent_dim + self.grasp_target_dim, hidden_dims)
-        self.noise_head = nn.Linear(hidden_dims[-1], self.grasp_target_dim)
-        self.target_head = nn.Linear(hidden_dims[-1], self.grasp_target_dim)
+        time_dim = hidden_dim
+        global_cond_dim = condition_dim + latent_dim + time_dim
+        self.time_embedding = SinusoidalTimeEmbedding(time_dim)
+        self.input_proj = nn.Conv1d(1, hidden_dim, kernel_size=1)
+        self.blocks = nn.ModuleList(
+            [
+                ConditionalResidualBlock1d(
+                    channels=hidden_dim,
+                    cond_dim=global_cond_dim,
+                    kernel_size=kernel_size,
+                )
+                for _ in range(block_count)
+            ]
+        )
+        self.output_proj = nn.Conv1d(hidden_dim, 2, kernel_size=1)
 
     def forward(
         self,
+        condition_feature: torch.Tensor,
         latent: torch.Tensor,
+        timesteps: torch.Tensor,
         noisy_grasp_target: torch.Tensor | None = None,
     ) -> GraspDiffusionDecoderOutput:
+        if condition_feature.ndim != 2 or condition_feature.shape[-1] != self.condition_dim:
+            raise ValueError(
+                "condition_feature must have shape "
+                f"(B, {self.condition_dim}), got {tuple(condition_feature.shape)}"
+            )
         if latent.ndim != 2 or latent.shape[-1] != self.latent_dim:
             raise ValueError(
                 f"latent must have shape (B, {self.latent_dim}), got {tuple(latent.shape)}"
             )
+        if condition_feature.shape[0] != latent.shape[0]:
+            raise ValueError("condition_feature and latent must share batch dimension")
+        if timesteps.ndim != 1 or timesteps.shape[0] != latent.shape[0]:
+            raise ValueError("timesteps must have shape (B,) and match batch size")
         if noisy_grasp_target is None:
             noisy_grasp_target = torch.zeros(
                 latent.shape[0],
@@ -71,9 +105,14 @@ class GraspDiffusionDecoder(nn.Module):
                 "noisy_grasp_target must have shape "
                 f"(B, {self.grasp_target_dim}), got {tuple(noisy_grasp_target.shape)}"
             )
-        hidden = self.backbone(torch.cat([latent, noisy_grasp_target], dim=-1))
-        noise_prediction = self.noise_head(hidden)
-        grasp_target = self.target_head(hidden)
+        time_feature = self.time_embedding(timesteps, dtype=condition_feature.dtype)
+        global_cond = torch.cat([condition_feature, latent, time_feature], dim=-1)
+        hidden = self.input_proj(noisy_grasp_target.unsqueeze(1))
+        for block in self.blocks:
+            hidden = block(hidden, global_cond)
+        output = self.output_proj(hidden)
+        noise_prediction = output[:, 0, :]
+        grasp_target = output[:, 1, :]
         wrist_se3, mano_params = torch.split(
             grasp_target,
             [self.wrist_dim, self.mano_param_dim],
@@ -87,7 +126,13 @@ class GraspDiffusionDecoder(nn.Module):
             hidden=hidden,
         )
 
-    def sample(self, latent: torch.Tensor, steps: int = 1) -> torch.Tensor:
+    def sample(
+        self,
+        condition_feature: torch.Tensor,
+        latent: torch.Tensor,
+        timesteps: torch.Tensor,
+        steps: int = 1,
+    ) -> torch.Tensor:
         if steps <= 0:
             raise ValueError("steps must be positive")
         params = torch.zeros(
@@ -97,26 +142,63 @@ class GraspDiffusionDecoder(nn.Module):
             device=latent.device,
         )
         for _ in range(steps):
-            params = self.forward(latent, params).grasp_target
+            params = self.forward(condition_feature, latent, timesteps, params).grasp_target
         return params
 
-
-# Backward-compatible names for earlier skeleton imports.
-ManoDiffusionDecoder = GraspDiffusionDecoder
-ManoDiffusionDecoderOutput = GraspDiffusionDecoderOutput
-
-
-class _MLP(nn.Module):
-    def __init__(self, in_dim: int, dims: tuple[int, ...]) -> None:
+class SinusoidalTimeEmbedding(nn.Module):
+    def __init__(self, dim: int) -> None:
         super().__init__()
-        layers: list[nn.Module] = []
-        current_dim = in_dim
-        for index, dim in enumerate(dims):
-            layers.append(nn.Linear(current_dim, dim))
-            if index != len(dims) - 1:
-                layers.append(nn.ReLU(inplace=True))
-            current_dim = dim
-        self.net = nn.Sequential(*layers)
+        if dim <= 0:
+            raise ValueError("dim must be positive")
+        self.dim = dim
+        self.proj = nn.Sequential(
+            nn.Linear(dim, dim),
+            nn.SiLU(),
+            nn.Linear(dim, dim),
+        )
 
-    def forward(self, values: torch.Tensor) -> torch.Tensor:
-        return self.net(values)
+    def forward(self, timesteps: torch.Tensor, *, dtype: torch.dtype) -> torch.Tensor:
+        if timesteps.ndim != 1:
+            raise ValueError(f"timesteps must have shape (B,), got {tuple(timesteps.shape)}")
+        half_dim = self.dim // 2
+        if half_dim == 0:
+            embedding = timesteps.to(dtype=dtype).unsqueeze(-1)
+        else:
+            frequencies = torch.exp(
+                torch.arange(half_dim, device=timesteps.device, dtype=dtype)
+                * (-math.log(10000.0) / max(half_dim - 1, 1))
+            )
+            angles = timesteps.to(dtype=dtype).unsqueeze(-1) * frequencies.unsqueeze(0)
+            embedding = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+            if embedding.shape[-1] < self.dim:
+                embedding = torch.nn.functional.pad(embedding, (0, self.dim - embedding.shape[-1]))
+        return self.proj(embedding)
+
+
+class ConditionalResidualBlock1d(nn.Module):
+    def __init__(self, *, channels: int, cond_dim: int, kernel_size: int) -> None:
+        super().__init__()
+        if channels <= 0:
+            raise ValueError("channels must be positive")
+        if cond_dim <= 0:
+            raise ValueError("cond_dim must be positive")
+        padding = kernel_size // 2
+        self.conv1 = nn.Conv1d(channels, channels, kernel_size, padding=padding)
+        self.conv2 = nn.Conv1d(channels, channels, kernel_size, padding=padding)
+        self.norm1 = nn.GroupNorm(8 if channels % 8 == 0 else 1, channels)
+        self.norm2 = nn.GroupNorm(8 if channels % 8 == 0 else 1, channels)
+        self.cond_proj = nn.Linear(cond_dim, channels * 2)
+        self.activation = nn.SiLU()
+
+    def forward(self, values: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        if values.ndim != 3:
+            raise ValueError(f"values must have shape (B, C, T), got {tuple(values.shape)}")
+        if cond.ndim != 2 or cond.shape[0] != values.shape[0]:
+            raise ValueError("cond must have shape (B, D) and match values batch size")
+        gamma, beta = torch.chunk(self.cond_proj(cond), 2, dim=-1)
+        gamma = gamma.unsqueeze(-1)
+        beta = beta.unsqueeze(-1)
+        hidden = self.activation(self.norm1(self.conv1(values)))
+        hidden = hidden * (1.0 + gamma) + beta
+        hidden = self.activation(self.norm2(self.conv2(hidden)))
+        return values + hidden

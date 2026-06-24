@@ -7,11 +7,6 @@ from torch import nn
 
 
 @dataclass(frozen=True)
-class WristHeadOutput:
-    wrist_se3: torch.Tensor
-
-
-@dataclass(frozen=True)
 class CriticHeadOutput:
     score: torch.Tensor
 
@@ -31,15 +26,6 @@ class HandEmbodimentHeadOutput:
     base_hand_target: torch.Tensor
     residual: torch.Tensor
     final_hand_target: torch.Tensor
-
-
-class WristHead(nn.Module):
-    def __init__(self, *, latent_dim: int = 384, out_dim: int = 9) -> None:
-        super().__init__()
-        self.net = _HeadMLP(latent_dim, out_dim)
-
-    def forward(self, latent: torch.Tensor) -> WristHeadOutput:
-        return WristHeadOutput(wrist_se3=self.net(latent))
 
 
 class CriticHead(nn.Module):

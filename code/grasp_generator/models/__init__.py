@@ -1,13 +1,11 @@
 from .decoder import (
     GraspDiffusionDecoder,
     GraspDiffusionDecoderOutput,
-    ManoDiffusionDecoder,
-    ManoDiffusionDecoderOutput,
 )
+from .diffusion import DDPMSchedule
 from .encoder import (
     GraspEncoder,
     GraspEncoderOutput,
-    PointNetLikeEncoder,
     PointNetPlusPlusPointEncoder,
 )
 from .heads import (
@@ -16,6 +14,6 @@ from .heads import (
     HandEmbodimentHeadOutput,
     ManoRetargetHead,
     ResidualRetargetHead,
-    WristHead,
 )
+from .latent import PosteriorEncoder, PosteriorOutput
 from .model import GraspGeneratorModel, GraspGeneratorOutput
