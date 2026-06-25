@@ -76,7 +76,7 @@ Current structural direction:
   multi-modal grasp distributions. The diffusion target couples gripper-frame
   wrist SE(3) and MANO parameters rather than predicting them from unrelated
   heads. The denoising decoder should follow a Diffusion Policy-like 1D CNN
-  design, with `condition_feature + z` injected as global conditioning.
+  U-Net design, with `condition_feature + z` injected as global conditioning.
 - Use a hand-specific embodiment head for each target hand type. Each head has
   two internal stages: fixed lookup/kinematic MANO-to-hand retargeting for the
   base hand target, then learned residual prediction for correction and
@@ -141,8 +141,8 @@ Completed:
    decoder for wrist SE(3) + MANO parameters, critic head, and hand-specific
    embodiment head with retargeting plus residual prediction.
 6. Added the first supervised training support: paired partial-view/MANO
-   dataset loader, grouped training losses, and a train script with direct and
-   simple diffusion-noise modes.
+   dataset loader, grouped CVAE/DDPM training losses, and a train script with
+   timestep-conditioned diffusion training and EMA validation/checkpointing.
 
 Next:
 
@@ -154,8 +154,8 @@ Next:
    ignored.
 3. Add validation/debug exports for predicted wrist, MANO mesh, and final hand
    target so early training failures can be inspected visually.
-4. Replace the placeholder diffusion-noise mode with a real timestep schedule
-   once the direct supervised baseline is stable.
+4. Add stronger validation/debug exports for predicted wrist, MANO mesh, and
+   final hand target once the first real-data smoke run is complete.
 
 ## Open Questions
 
@@ -192,8 +192,8 @@ hand-specific embodiment head that combines fixed retargeting with learned
 residual prediction.
 
 The training package now contains the first supervised baseline support: paired
-partial-view/MANO dataset loading, grouped losses, and a training script with a
-direct supervised mode plus a simple placeholder diffusion-noise mode.
+partial-view/MANO dataset loading, grouped CVAE/DDPM losses, and a training
+script with timestep-conditioned diffusion training plus EMA model tracking.
 
 Debug utilities cover partial-view PLY export, MANO sample export, and MuJoCo
 diagnostic evaluation. These tools are for audit and failure inspection; they

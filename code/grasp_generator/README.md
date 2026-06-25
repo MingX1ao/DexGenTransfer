@@ -100,6 +100,19 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --overwrite
 ```
 
+To generate the full object clouds aligned with the accepted MANO dataset:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.datasets.build_dexgraspnet_mano_full \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --mano-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano \
+  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_full \
+  --num-points 2048 \
+  --no-compress \
+  --overwrite
+```
+
 ## CLI Arguments
 
 - `--dexgraspnet-root`: DexGraspNet repository/data root. Expected to contain

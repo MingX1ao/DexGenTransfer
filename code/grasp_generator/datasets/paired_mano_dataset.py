@@ -21,6 +21,54 @@ class PairedManoSampleSpec:
     metadata: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class GraspDataNormalizer:
+    """Fixed unit normalization used by the first grasp-generator baseline."""
+
+    point_scale_m: float = 0.2
+    wrist_translation_scale_m: float = 0.2
+    mano_pose_scale_rad: float = float(np.pi)
+    hand_joint_scale_rad: float = float(np.pi)
+
+    def normalize_points(self, points: np.ndarray) -> np.ndarray:
+        return _scale_array(points, self.point_scale_m)
+
+    def denormalize_points(self, points: np.ndarray) -> np.ndarray:
+        return _unscale_array(points, self.point_scale_m)
+
+    def normalize_wrist_se3(self, wrist_se3: np.ndarray) -> np.ndarray:
+        wrist_se3 = np.asarray(wrist_se3, dtype=np.float32).reshape(9)
+        output = wrist_se3.copy()
+        output[:3] = _scale_array(output[:3], self.wrist_translation_scale_m)
+        return output
+
+    def denormalize_wrist_se3(self, wrist_se3: np.ndarray) -> np.ndarray:
+        wrist_se3 = np.asarray(wrist_se3, dtype=np.float32).reshape(9)
+        output = wrist_se3.copy()
+        output[:3] = _unscale_array(output[:3], self.wrist_translation_scale_m)
+        return output
+
+    def normalize_mano_pose(self, mano_pose: np.ndarray) -> np.ndarray:
+        return _scale_array(mano_pose, self.mano_pose_scale_rad)
+
+    def denormalize_mano_pose(self, mano_pose: np.ndarray) -> np.ndarray:
+        return _unscale_array(mano_pose, self.mano_pose_scale_rad)
+
+    def normalize_hand_target(self, hand_target: np.ndarray) -> np.ndarray:
+        return _scale_array(hand_target, self.hand_joint_scale_rad)
+
+    def denormalize_hand_target(self, hand_target: np.ndarray) -> np.ndarray:
+        return _unscale_array(hand_target, self.hand_joint_scale_rad)
+
+    def config(self) -> dict[str, float]:
+        return {
+            "point_scale_m": float(self.point_scale_m),
+            "wrist_translation_scale_m": float(self.wrist_translation_scale_m),
+            "mano_pose_scale_rad": float(self.mano_pose_scale_rad),
+            "hand_joint_scale_rad": float(self.hand_joint_scale_rad),
+        }
+
+
 class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
     """Pairs DexGraspNet partial-view inputs with retargeted MANO targets."""
 
@@ -31,10 +79,12 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
         full_root: str | Path,
         mano_root: str | Path,
         max_samples: int | None = None,
+        normalizer: GraspDataNormalizer | None = None,
     ) -> None:
         self.partial_root = Path(partial_root)
         self.full_root = Path(full_root)
         self.mano_root = Path(mano_root)
+        self.normalizer = normalizer if normalizer is not None else GraspDataNormalizer()
         self._validate_roots()
         rows = _read_jsonl(self.mano_root / "manifest.jsonl")
         if max_samples is not None:
@@ -80,8 +130,19 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
             mano_root_translation=mano_root_translation,
         )
         wrist_se3 = _transform_to_translation_rot6d(gripper_t_mano_root)
-        grasp_target = np.concatenate([wrist_se3, mano_pose], axis=0).astype(np.float32)
         full_points = _transform_points(_invert_transform(object_t_gripper), full_points_object)
+        partial_points_raw = partial_points
+        full_points_raw = full_points
+        wrist_se3_raw = wrist_se3
+        mano_pose_raw = mano_pose
+        hand_target_raw = hand_target
+
+        partial_points = self.normalizer.normalize_points(partial_points_raw)
+        full_points = self.normalizer.normalize_points(full_points_raw)
+        wrist_se3 = self.normalizer.normalize_wrist_se3(wrist_se3_raw)
+        mano_pose = self.normalizer.normalize_mano_pose(mano_pose_raw)
+        hand_target = self.normalizer.normalize_hand_target(hand_target_raw)
+        grasp_target = np.concatenate([wrist_se3, mano_pose], axis=0).astype(np.float32)
         return {
             "partial_points": _float_tensor(partial_points),
             "full_points": _float_tensor(full_points),
@@ -90,6 +151,11 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
             "mano_betas": _float_tensor(mano_betas),
             "grasp_target": _float_tensor(grasp_target),
             "hand_target": _float_tensor(hand_target),
+            "partial_points_raw": _float_tensor(partial_points_raw),
+            "full_points_raw": _float_tensor(full_points_raw),
+            "wrist_se3_raw": _float_tensor(wrist_se3_raw),
+            "mano_params_raw": _float_tensor(mano_pose_raw),
+            "hand_target_raw": _float_tensor(hand_target_raw),
             "scale": _float_tensor(scale),
             "object_code": spec.object_code,
             "grasp_index": spec.grasp_index,
@@ -195,6 +261,18 @@ def _transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
 
 def _float_tensor(array: np.ndarray) -> torch.Tensor:
     return torch.as_tensor(np.asarray(array, dtype=np.float32), dtype=torch.float32)
+
+
+def _scale_array(array: np.ndarray, scale: float) -> np.ndarray:
+    if not np.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"normalization scale must be positive, got {scale}")
+    return (np.asarray(array, dtype=np.float32) / np.float32(scale)).astype(np.float32)
+
+
+def _unscale_array(array: np.ndarray, scale: float) -> np.ndarray:
+    if not np.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"normalization scale must be positive, got {scale}")
+    return (np.asarray(array, dtype=np.float32) * np.float32(scale)).astype(np.float32)
 
 
 def _read_json(path: Path) -> dict[str, Any]:

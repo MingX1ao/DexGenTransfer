@@ -15,7 +15,7 @@ from tqdm import tqdm
 from grasp_generator.datasets import DexGraspNetManoPairedDataset
 from grasp_generator.models import GraspGeneratorModel
 from grasp_generator.models import DDPMSchedule
-from grasp_generator.training import compute_grasp_generator_loss
+from grasp_generator.training import ExponentialMovingAverage, compute_grasp_generator_loss
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -100,11 +100,18 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         lr=float(args.learning_rate),
         weight_decay=float(args.weight_decay),
     )
+    ema = ExponentialMovingAverage(model)
     diffusion_schedule = DDPMSchedule.create(device=device)
 
     run_id, run_dir = make_run_dir(args.output_root, args.run_id)
     run_dir.mkdir(parents=True, exist_ok=False)
-    write_json(run_dir / "args.json", vars(args))
+    write_json(
+        run_dir / "args.json",
+        {
+            **vars(args),
+            "normalization": dataset.normalizer.config(),
+        },
+    )
 
     latest_checkpoint_path = run_dir / "latest.pt"
     best_checkpoint_path = run_dir / "best.pt"
@@ -121,14 +128,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             args=args,
             device=device,
             diffusion_schedule=diffusion_schedule,
+            ema=ema,
         )
-        val_metrics = evaluate(
-            model,
-            val_loader,
-            args=args,
-            device=device,
-            diffusion_schedule=diffusion_schedule,
-        )
+        with ema.apply_to(model):
+            val_metrics = evaluate(
+                model,
+                val_loader,
+                args=args,
+                device=device,
+                diffusion_schedule=diffusion_schedule,
+            )
         row = {"epoch": epoch + 1, **train_metrics, **val_metrics}
         history.append(row)
         with (run_dir / "metrics.jsonl").open("a", encoding="utf-8") as handle:
@@ -140,6 +149,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             args=args,
             epoch=epoch + 1,
             metrics=row,
+            ema=ema,
+            normalization=dataset.normalizer.config(),
         )
         torch.save(checkpoint, latest_checkpoint_path)
         if args.save_every > 0 and (epoch + 1) % args.save_every == 0:
@@ -176,6 +187,7 @@ def train_one_epoch(
     args: argparse.Namespace,
     device: torch.device,
     diffusion_schedule: DDPMSchedule,
+    ema: ExponentialMovingAverage,
 ) -> dict[str, float]:
     model.train()
     stats = MetricAccumulator()
@@ -205,6 +217,7 @@ def train_one_epoch(
         optimizer.zero_grad(set_to_none=True)
         loss.total.backward()
         optimizer.step()
+        ema.update(model)
         stats.update("loss", loss.total)
         stats.update("wrist_loss", loss.wrist)
         stats.update("mano_loss", loss.mano)
@@ -327,11 +340,15 @@ def make_checkpoint(
     args: argparse.Namespace,
     epoch: int,
     metrics: dict[str, Any],
+    ema: ExponentialMovingAverage,
+    normalization: dict[str, float],
 ) -> dict[str, Any]:
     return {
         "model_state_dict": model.state_dict(),
+        "ema_state_dict": ema.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "args": vars(args),
+        "normalization": normalization,
         "epoch": epoch,
         "metrics": metrics,
         "model_class": "grasp_generator.models.GraspGeneratorModel",
