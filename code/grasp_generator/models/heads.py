@@ -123,6 +123,43 @@ class HandEmbodimentHead(nn.Module):
         )
 
 
+class ManoOnlyHeadModel(nn.Module):
+    """Standalone MANO->hand head used in later-stage training."""
+
+    def __init__(
+        self,
+        *,
+        latent_dim: int = 384,
+        mano_dim: int = 48,
+        hand_dim: int = 22,
+    ) -> None:
+        super().__init__()
+        self.retarget = ManoRetargetHead(mano_dim=mano_dim, hand_dim=hand_dim)
+        self.residual = ResidualRetargetHead(
+            latent_dim=latent_dim,
+            mano_dim=mano_dim,
+            hand_dim=hand_dim,
+        )
+
+    def forward(
+        self,
+        *,
+        latent: torch.Tensor,
+        mano_params: torch.Tensor,
+    ) -> HandEmbodimentHeadOutput:
+        base = self.retarget(mano_params).base_hand_target
+        residual = self.residual(
+            latent=latent,
+            mano_params=mano_params,
+            base_hand_target=base,
+        ).residual
+        return HandEmbodimentHeadOutput(
+            base_hand_target=base,
+            residual=residual,
+            final_hand_target=base + residual,
+        )
+
+
 class _HeadMLP(nn.Module):
     def __init__(self, in_dim: int, out_dim: int) -> None:
         super().__init__()

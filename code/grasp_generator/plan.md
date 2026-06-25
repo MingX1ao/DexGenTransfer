@@ -77,17 +77,9 @@ Current structural direction:
   wrist SE(3) and MANO parameters rather than predicting them from unrelated
   heads. The denoising decoder should follow a Diffusion Policy-like 1D CNN
   U-Net design, with `condition_feature + z` injected as global conditioning.
-- Use a hand-specific embodiment head for each target hand type. Each head has
-  two internal stages: fixed lookup/kinematic MANO-to-hand retargeting for the
-  base hand target, then learned residual prediction for correction and
-  calibration.
-- Condition the residual prediction stage on the shared latent, MANO parameters,
-  and base hand target. Different hand types should use separate head
-  parameters rather than a shared hand-conditioned head.
-- Keep the backbone frozen during later refinement, and use simulation rollout
-  only to train the lightweight residual prediction head or head parameters.
-  This makes rollout necessary for the residual stage without destabilizing the
-  main representation.
+- Keep the MANO backbone separate from embodiment heads. Train the backbone
+  first on MANO supervision, then train embodiment heads in a later stage on
+  the frozen backbone outputs.
 
 Expected heads:
 
@@ -95,15 +87,8 @@ Expected heads:
   features and the paired grasp target.
 - `GraspDiffusionDecoder`: predicts gripper-frame wrist/palm SE(3) and MANO
   parameters from sampled latent code and partial-cloud condition features.
-- `CriticHead`: predicts confidence or success proxy.
-- `HandEmbodimentHead`: hand-specific output head. It first maps MANO parameters
-  to a target hand with fixed kinematic or lookup correspondence, then predicts
-  an embodiment-specific residual from latent, MANO parameters, and the base
-  hand target.
-- Zero-shot calibration remains a later option for unseen hand types, while
-  rollout/RL refinement is treated as a one-shot adaptation path for a target
-  hand-specific residual head.
-- Later hand-specific joint/pose heads can be added independently.
+- Later hand-specific heads are out of the backbone training path and should be
+  added as separate models or scripts.
 
 ## Module Boundary
 
@@ -136,26 +121,32 @@ Completed:
 4. Added MANO debug and validation utilities, including batch PLY exports and a
    MuJoCo diagnostic evaluator. MuJoCo remains a debug tool rather than the gate
    for the first supervised dataset.
-5. Added the first modular model skeleton: shared PointNet++ encoder for full
-   and partial clouds, CVAE posterior encoder, diffusion-style joint grasp
-   decoder for wrist SE(3) + MANO parameters, critic head, and hand-specific
-   embodiment head with retargeting plus residual prediction.
+5. Added the first modular MANO backbone skeleton: shared PointNet++ encoder
+   for full and partial clouds, CVAE posterior encoder, and diffusion-style
+   joint grasp decoder for wrist SE(3) + MANO parameters.
 6. Added the first supervised training support: paired partial-view/MANO
    dataset loader, grouped CVAE/DDPM training losses, and a train script with
    timestep-conditioned diffusion training and EMA validation/checkpointing.
+7. Upgraded the training entry point for multi-GPU execution with `torchrun`
+   DDP, bf16 AMP on A100, rank-0 checkpoint/log writes, synchronized validation,
+   and data-loader prefetch/worker seeding.
+8. Switched the paired MANO dataset path resolution to a fast-start mode that
+   defers per-sample path validation until item access unless explicitly
+   requested.
 
 Next:
 
-1. Run a small real-data smoke training job and verify dataloader throughput,
-   loss scale, checkpoint writing, and train/validation split behavior.
-2. Tighten the first training target schema if needed after smoke training,
+1. Measure end-to-end throughput on the 8-A100 machine and determine whether
+   the current pure PyTorch PointNet++ encoder is the dominant bottleneck.
+2. Tighten the first training target schema if needed after multi-GPU training,
    especially wrist-frame convention, full/partial point-cloud pairing, MANO
    pose representation, and whether betas should be fixed, predicted, or
    ignored.
-3. Add validation/debug exports for predicted wrist, MANO mesh, and final hand
-   target so early training failures can be inspected visually.
-4. Add stronger validation/debug exports for predicted wrist, MANO mesh, and
-   final hand target once the first real-data smoke run is complete.
+3. Add validation/debug exports for predicted wrist and MANO mesh so early
+   training failures can be inspected visually.
+4. Evaluate whether a CUDA PointNet2 backend is warranted after the throughput
+   measurement, and switch the encoder backend behind a compatibility layer if
+   it is.
 
 ## Open Questions
 
@@ -186,14 +177,14 @@ force-closure is retained as diagnostics, while force-closure-refined pose
 fields are intentionally omitted from the dataset contract.
 
 The model package now contains the first MANO-centered CVAE generator skeleton:
-shared PointNet++ full/partial-cloud encoder, posterior encoder, diffusion-
-style joint decoder for wrist SE(3) plus MANO parameters, critic head, and a
-hand-specific embodiment head that combines fixed retargeting with learned
-residual prediction.
+shared PointNet++ full/partial-cloud encoder, posterior encoder, and
+diffusion-style joint decoder for wrist SE(3) plus MANO parameters. The
+embodiment head is now a separate model and training script.
 
 The training package now contains the first supervised baseline support: paired
 partial-view/MANO dataset loading, grouped CVAE/DDPM losses, and a training
-script with timestep-conditioned diffusion training plus EMA model tracking.
+script with timestep-conditioned diffusion training, bf16 AMP, DDP support,
+and EMA model tracking. The embodiment head is not part of this training path.
 
 Debug utilities cover partial-view PLY export, MANO sample export, and MuJoCo
 diagnostic evaluation. These tools are for audit and failure inspection; they

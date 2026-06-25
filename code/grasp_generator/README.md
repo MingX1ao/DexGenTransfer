@@ -2,8 +2,8 @@
 
 Data-driven Shadow Hand grasp generation utilities.
 
-Current focus: build DexGraspNet-derived partial-view samples with synthetic
-gripper frames for training a first gripper-conditioned grasp generator.
+Current focus: train the MANO backbone on DexGraspNet-derived partial-view
+samples, then train the embodiment head separately.
 
 ## Environment
 
@@ -25,6 +25,44 @@ Update an existing environment after dependency changes:
 conda env update -f code/grasp_generator/env.yml --prune
 ```
 
+## Train Baseline
+
+The training entry point now supports `torchrun` DDP and bf16 AMP on A100.
+It now uses a fast-start dataset path by default, so full runs do not precheck
+every sample path during startup.
+
+```bash
+cd /data/home/wjh/Gripper-Hand-Adapter
+OMP_NUM_THREADS=2 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
+  -m grasp_generator.scripts.train.train_grasp_generator \
+  --partial-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_partial_v1_hsr \
+  --full-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_full \
+  --mano-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano \
+  --output-root outputs/grasp_generator/train_grasp_generator \
+  --batch-size 128 \
+  --num-workers 8 \
+  --epochs 20 \
+  --learning-rate 1e-4 \
+  --weight-decay 1e-4 \
+  --amp-dtype bf16 \
+  --save-every 1 \
+  --seed 0
+```
+
+Rank 0 writes checkpoints and logs. Validation runs under the same DDP setup,
+with metrics reduced across ranks.
+
+`OMP_NUM_THREADS=2` is a conservative starting point for 8-way DDP. Increase it
+only if CPU-side preprocessing becomes the bottleneck.
+
+Add `--validate-sample-paths` only when you want eager per-sample path checks
+while debugging dataset integrity.
+
+For a single-process debug run, drop `torchrun` and keep the same arguments.
+
+The backbone training run does not include the embodiment head. That head is
+trained later through `code/grasp_generator/scripts/train/train_grasp_generator_head.py`.
+
 MANO support comes from `smplx`. The MANO assets themselves are external files
 and should follow this convention:
 
@@ -43,6 +81,14 @@ MuJoCo is included for MANO grasp stability validation. The simulator is not
 used to re-validate the original Shadow Hand DexGraspNet data; its role is to
 evaluate whether the retargeted MANO grasp is non-penetrating, contact-stable,
 and robust under a short physics rollout.
+
+## Training Notes
+
+- `--amp-dtype bf16` is the default recommendation on A100.
+- `--amp-dtype none` keeps full precision for debugging.
+- The current encoder is still the pure PyTorch PointNet++ implementation, so
+  point-cloud encoding remains the main compute bottleneck until a CUDA PointNet2
+  backend is added.
 
 ## Build DexGraspNet Partial-View Dataset
 

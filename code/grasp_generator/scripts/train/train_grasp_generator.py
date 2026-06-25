@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from statistics import mean
@@ -9,12 +11,13 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, random_split
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, DistributedSampler, random_split
 from tqdm import tqdm
 
 from grasp_generator.datasets import DexGraspNetManoPairedDataset
-from grasp_generator.models import GraspGeneratorModel
-from grasp_generator.models import DDPMSchedule
+from grasp_generator.models import DDPMSchedule, GraspGeneratorModel
 from grasp_generator.training import ExponentialMovingAverage, compute_grasp_generator_loss
 
 
@@ -45,30 +48,72 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--wrist-weight", type=float, default=1.0)
     parser.add_argument("--mano-weight", type=float, default=1.0)
-    parser.add_argument("--hand-weight", type=float, default=0.1)
     parser.add_argument("--diffusion-weight", type=float, default=1.0)
     parser.add_argument("--kl-weight", type=float, default=1e-3)
     parser.add_argument("--save-every", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument(
+        "--distributed",
+        action="store_true",
+        help="Enable distributed training. Usually inferred from torchrun.",
+    )
+    parser.add_argument(
+        "--backend",
+        type=str,
+        default="nccl",
+        help="Distributed backend. Use nccl for CUDA training.",
+    )
+    parser.add_argument(
+        "--amp-dtype",
+        type=str,
+        default="bf16",
+        choices=("bf16", "fp16", "none"),
+        help="Mixed precision mode. A100 should use bf16.",
+    )
+    parser.add_argument(
+        "--prefetch-factor",
+        type=int,
+        default=4,
+        help="DataLoader prefetch factor when num_workers > 0.",
+    )
+    parser.add_argument(
+        "--validate-sample-paths",
+        action="store_true",
+        help="Validate every sample path during dataset access. Slower startup.",
+    )
     return parser
 
 
 def main() -> None:
-    run(build_arg_parser().parse_args())
+    try:
+        run(build_arg_parser().parse_args())
+    finally:
+        if dist.is_available() and dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
     _validate_args(args)
-    torch.manual_seed(args.seed)
-    np.random.seed(args.seed)
-    device = resolve_device(args.device)
+    distributed = _distributed_requested(args)
+    rank, local_rank, world_size = _distributed_info(distributed)
+    if distributed:
+        if not dist.is_initialized():
+            dist.init_process_group(backend=args.backend)
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+
+    torch.manual_seed(args.seed + rank)
+    np.random.seed(args.seed + rank)
+    device = resolve_device(args.device, local_rank=local_rank)
+    _configure_torch_runtime(device)
 
     dataset = DexGraspNetManoPairedDataset(
         partial_root=args.partial_root,
         full_root=args.full_root,
         mano_root=args.mano_root,
         max_samples=args.max_samples,
+        validate_sample_paths=bool(args.validate_sample_paths),
     )
     train_dataset, val_dataset = split_dataset(
         dataset,
@@ -76,42 +121,86 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         seed=int(args.seed),
     )
 
+    train_sampler = None
+    val_sampler = None
+    if distributed:
+        train_sampler = DistributedSampler(
+            train_dataset,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=True,
+            drop_last=True,
+        )
+        val_sampler = DistributedSampler(
+            val_dataset,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=False,
+            drop_last=False,
+        )
+
     pin_memory = device.type == "cuda"
+    loader_kwargs = {
+        "num_workers": args.num_workers,
+        "pin_memory": pin_memory,
+        "persistent_workers": args.num_workers > 0,
+        "prefetch_factor": args.prefetch_factor if args.num_workers > 0 else None,
+        "worker_init_fn": _make_worker_init_fn(args.seed, rank),
+    }
     train_loader = DataLoader(
         train_dataset,
         batch_size=args.batch_size,
-        shuffle=True,
-        num_workers=args.num_workers,
-        pin_memory=pin_memory,
-        persistent_workers=args.num_workers > 0,
+        shuffle=train_sampler is None,
+        sampler=train_sampler,
+        drop_last=train_sampler is not None,
+        **loader_kwargs,
     )
     val_loader = DataLoader(
         val_dataset,
         batch_size=args.batch_size,
         shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=pin_memory,
-        persistent_workers=args.num_workers > 0,
+        sampler=val_sampler,
+        **loader_kwargs,
     )
 
     model = GraspGeneratorModel().to(device)
+    if distributed:
+        model = DDP(
+            model,
+            device_ids=[device.index] if device.type == "cuda" else None,
+            output_device=device.index if device.type == "cuda" else None,
+            broadcast_buffers=False,
+            find_unused_parameters=False,
+            gradient_as_bucket_view=True,
+        )
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=float(args.learning_rate),
         weight_decay=float(args.weight_decay),
     )
-    ema = ExponentialMovingAverage(model)
+    ema = ExponentialMovingAverage(_unwrap_model(model))
     diffusion_schedule = DDPMSchedule.create(device=device)
+    amp_dtype, use_amp, use_scaler = _resolve_amp(args.amp_dtype, device)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler) if device.type == "cuda" else None
 
     run_id, run_dir = make_run_dir(args.output_root, args.run_id)
-    run_dir.mkdir(parents=True, exist_ok=False)
-    write_json(
-        run_dir / "args.json",
-        {
-            **vars(args),
-            "normalization": dataset.normalizer.config(),
-        },
-    )
+    if distributed:
+        run_id = _broadcast_object(run_id if rank == 0 else None, src=0)
+    run_dir = args.output_root / run_id
+    if rank == 0:
+        run_dir.mkdir(parents=True, exist_ok=False)
+        write_json(
+            run_dir / "args.json",
+            {
+                **vars(args),
+                "normalization": dataset.normalizer.config(),
+                "distributed": distributed,
+                "rank": rank,
+                "world_size": world_size,
+                "amp_dtype": args.amp_dtype,
+            },
+        )
+    _barrier()
 
     latest_checkpoint_path = run_dir / "latest.pt"
     best_checkpoint_path = run_dir / "best.pt"
@@ -120,7 +209,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     best_epoch = 0
     history: list[dict[str, Any]] = []
 
-    for epoch in tqdm(range(args.epochs), desc="epochs"):
+    for epoch in tqdm(range(args.epochs), desc="epochs", disable=rank != 0):
+        if train_sampler is not None:
+            train_sampler.set_epoch(epoch)
         train_metrics = train_one_epoch(
             model,
             train_loader,
@@ -129,37 +220,47 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             device=device,
             diffusion_schedule=diffusion_schedule,
             ema=ema,
+            amp_dtype=amp_dtype,
+            use_amp=use_amp,
+            scaler=scaler,
+            distributed=distributed,
         )
-        with ema.apply_to(model):
+        _barrier()
+        with ema.apply_to(_unwrap_model(model)):
             val_metrics = evaluate(
                 model,
                 val_loader,
                 args=args,
                 device=device,
                 diffusion_schedule=diffusion_schedule,
+                amp_dtype=amp_dtype,
+                use_amp=use_amp,
+                distributed=distributed,
             )
         row = {"epoch": epoch + 1, **train_metrics, **val_metrics}
         history.append(row)
-        with (run_dir / "metrics.jsonl").open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(row, sort_keys=True) + "\n")
+        if rank == 0:
+            with (run_dir / "metrics.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(row, sort_keys=True) + "\n")
 
-        checkpoint = make_checkpoint(
-            model=model,
-            optimizer=optimizer,
-            args=args,
-            epoch=epoch + 1,
-            metrics=row,
-            ema=ema,
-            normalization=dataset.normalizer.config(),
-        )
-        torch.save(checkpoint, latest_checkpoint_path)
-        if args.save_every > 0 and (epoch + 1) % args.save_every == 0:
-            torch.save(checkpoint, run_dir / f"epoch_{epoch + 1:04d}.pt")
-        metric_value = float(row[best_metric_name])
-        if metric_value < best_metric_value:
-            best_metric_value = metric_value
-            best_epoch = epoch + 1
-            torch.save(checkpoint, best_checkpoint_path)
+            checkpoint = make_checkpoint(
+                model=_unwrap_model(model),
+                optimizer=optimizer,
+                args=args,
+                epoch=epoch + 1,
+                metrics=row,
+                ema=ema,
+                normalization=dataset.normalizer.config(),
+            )
+            torch.save(checkpoint, latest_checkpoint_path)
+            if args.save_every > 0 and (epoch + 1) % args.save_every == 0:
+                torch.save(checkpoint, run_dir / f"epoch_{epoch + 1:04d}.pt")
+            metric_value = float(row[best_metric_name])
+            if metric_value < best_metric_value:
+                best_metric_value = metric_value
+                best_epoch = epoch + 1
+                torch.save(checkpoint, best_checkpoint_path)
+        _barrier()
 
     summary = {
         "run_id": run_id,
@@ -174,13 +275,17 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "history": history,
         "final": history[-1] if history else {},
     }
-    write_json(run_dir / "summary.json", summary)
-    print(f"Wrote run: {run_dir}")
+    if rank == 0:
+        write_json(run_dir / "summary.json", summary)
+        print(f"Wrote run: {run_dir}")
+    _barrier()
+    if distributed:
+        dist.destroy_process_group()
     return summary
 
 
 def train_one_epoch(
-    model: GraspGeneratorModel,
+    model: GraspGeneratorModel | DDP,
     loader: DataLoader,
     optimizer: torch.optim.Optimizer,
     *,
@@ -188,86 +293,101 @@ def train_one_epoch(
     device: torch.device,
     diffusion_schedule: DDPMSchedule,
     ema: ExponentialMovingAverage,
+    amp_dtype: torch.dtype | None,
+    use_amp: bool,
+    scaler: torch.cuda.amp.GradScaler | None,
+    distributed: bool,
 ) -> dict[str, float]:
     model.train()
     stats = MetricAccumulator()
     for batch in tqdm(loader, desc="train", leave=False):
         batch = move_tensor_batch(batch, device)
-        noisy_target, diffusion_noise, timesteps = make_decoder_input(
-            batch,
-            diffusion_schedule,
-        )
-        output = model(
-            batch["partial_points"],
-            batch["full_points"],
-            batch["grasp_target"],
-            timesteps,
-            noisy_grasp_target=noisy_target,
-        )
-        loss = compute_grasp_generator_loss(
-            output,
-            batch,
-            wrist_weight=args.wrist_weight,
-            mano_weight=args.mano_weight,
-            hand_weight=args.hand_weight,
-            diffusion_weight=args.diffusion_weight,
-            kl_weight=args.kl_weight,
-            diffusion_noise=diffusion_noise,
-        )
+        batch_size = int(batch["partial_points"].shape[0])
         optimizer.zero_grad(set_to_none=True)
-        loss.total.backward()
-        optimizer.step()
-        ema.update(model)
-        stats.update("loss", loss.total)
-        stats.update("wrist_loss", loss.wrist)
-        stats.update("mano_loss", loss.mano)
-        stats.update("hand_loss", loss.hand)
-        stats.update("diffusion_loss", loss.diffusion)
-        stats.update("kl_loss", loss.kl)
+        with _autocast_context(device=device, dtype=amp_dtype, enabled=use_amp):
+            noisy_target, diffusion_noise, timesteps = make_decoder_input(
+                batch,
+                diffusion_schedule,
+            )
+            output = model(
+                batch["partial_points"],
+                batch["full_points"],
+                batch["grasp_target"],
+                timesteps,
+                noisy_grasp_target=noisy_target,
+            )
+            loss = compute_grasp_generator_loss(
+                output,
+                batch,
+                wrist_weight=args.wrist_weight,
+                mano_weight=args.mano_weight,
+                diffusion_weight=args.diffusion_weight,
+                kl_weight=args.kl_weight,
+                diffusion_noise=diffusion_noise,
+            )
+        if scaler is not None and scaler.is_enabled():
+            scaler.scale(loss.total).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.total.backward()
+            optimizer.step()
+        ema.update(_unwrap_model(model))
+        stats.update("loss", loss.total, weight=batch_size)
+        stats.update("wrist_loss", loss.wrist, weight=batch_size)
+        stats.update("mano_loss", loss.mano, weight=batch_size)
+        stats.update("diffusion_loss", loss.diffusion, weight=batch_size)
+        stats.update("kl_loss", loss.kl, weight=batch_size)
+    stats.reduce(device=device, distributed=distributed)
     return stats.metrics(prefix="train")
 
 
 @torch.no_grad()
 def evaluate(
-    model: GraspGeneratorModel,
+    model: GraspGeneratorModel | DDP,
     loader: DataLoader,
     *,
     args: argparse.Namespace,
     device: torch.device,
     diffusion_schedule: DDPMSchedule,
+    amp_dtype: torch.dtype | None,
+    use_amp: bool,
+    distributed: bool,
 ) -> dict[str, float]:
     model.eval()
     stats = MetricAccumulator()
-    for batch in tqdm(loader, desc="val", leave=False):
-        batch = move_tensor_batch(batch, device)
-        noisy_target, diffusion_noise, timesteps = make_decoder_input(
-            batch,
-            diffusion_schedule,
-        )
-        output = model(
-            batch["partial_points"],
-            batch["full_points"],
-            batch["grasp_target"],
-            timesteps,
-            noisy_grasp_target=noisy_target,
-            sample_latent=False,
-        )
-        loss = compute_grasp_generator_loss(
-            output,
-            batch,
-            wrist_weight=args.wrist_weight,
-            mano_weight=args.mano_weight,
-            hand_weight=args.hand_weight,
-            diffusion_weight=args.diffusion_weight,
-            kl_weight=args.kl_weight,
-            diffusion_noise=diffusion_noise,
-        )
-        stats.update("loss", loss.total)
-        stats.update("wrist_loss", loss.wrist)
-        stats.update("mano_loss", loss.mano)
-        stats.update("hand_loss", loss.hand)
-        stats.update("diffusion_loss", loss.diffusion)
-        stats.update("kl_loss", loss.kl)
+    with torch.inference_mode():
+        for batch in tqdm(loader, desc="val", leave=False):
+            batch = move_tensor_batch(batch, device)
+            batch_size = int(batch["partial_points"].shape[0])
+            with _autocast_context(device=device, dtype=amp_dtype, enabled=use_amp):
+                noisy_target, diffusion_noise, timesteps = make_decoder_input(
+                    batch,
+                    diffusion_schedule,
+                )
+                output = model(
+                    batch["partial_points"],
+                    batch["full_points"],
+                    batch["grasp_target"],
+                    timesteps,
+                    noisy_grasp_target=noisy_target,
+                    sample_latent=False,
+                )
+                loss = compute_grasp_generator_loss(
+                    output,
+                    batch,
+                    wrist_weight=args.wrist_weight,
+                    mano_weight=args.mano_weight,
+                    diffusion_weight=args.diffusion_weight,
+                    kl_weight=args.kl_weight,
+                    diffusion_noise=diffusion_noise,
+                )
+            stats.update("loss", loss.total, weight=batch_size)
+            stats.update("wrist_loss", loss.wrist, weight=batch_size)
+            stats.update("mano_loss", loss.mano, weight=batch_size)
+            stats.update("diffusion_loss", loss.diffusion, weight=batch_size)
+            stats.update("kl_loss", loss.kl, weight=batch_size)
+    stats.reduce(device=device, distributed=distributed)
     return stats.metrics(prefix="val")
 
 
@@ -285,16 +405,26 @@ class MetricAccumulator:
     def __init__(self) -> None:
         self.values: dict[str, list[float]] = {}
 
-    def update(self, name: str, value: torch.Tensor | float) -> None:
+    def update(self, name: str, value: torch.Tensor | float, *, weight: int | float = 1.0) -> None:
         if isinstance(value, torch.Tensor):
             scalar = float(value.detach().cpu())
         else:
             scalar = float(value)
-        self.values.setdefault(name, []).append(scalar)
+        bucket = self.values.setdefault(name, [0.0, 0.0])
+        bucket[0] += scalar * float(weight)
+        bucket[1] += float(weight)
+
+    def reduce(self, *, device: torch.device, distributed: bool) -> None:
+        if not distributed or not dist.is_available() or not dist.is_initialized():
+            return
+        for name, bucket in self.values.items():
+            tensor = torch.tensor(bucket, dtype=torch.float64, device=device)
+            dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+            self.values[name] = [float(tensor[0].item()), float(tensor[1].item())]
 
     def metrics(self, *, prefix: str) -> dict[str, float]:
         return {
-            f"{prefix}_{name}": mean_or_zero(values)
+            f"{prefix}_{name}": (values[0] / values[1] if values[1] > 0.0 else 0.0)
             for name, values in self.values.items()
         }
 
@@ -361,9 +491,13 @@ def make_run_dir(output_root: Path, run_id: str | None) -> tuple[str, Path]:
     return run_id, output_root / run_id
 
 
-def resolve_device(spec: str) -> torch.device:
+def resolve_device(spec: str, *, local_rank: int = 0) -> torch.device:
     if spec == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            return torch.device(f"cuda:{local_rank}")
+        return torch.device("cpu")
+    if spec == "cuda" and torch.cuda.is_available():
+        return torch.device(f"cuda:{local_rank}")
     return torch.device(spec)
 
 
@@ -405,6 +539,81 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--kl-weight must be non-negative")
     if args.save_every < 0:
         raise ValueError("--save-every must be non-negative")
+    if args.prefetch_factor <= 0:
+        raise ValueError("--prefetch-factor must be positive")
+
+
+def _distributed_requested(args: argparse.Namespace) -> bool:
+    return bool(args.distributed or int(os.environ.get("WORLD_SIZE", "1")) > 1)
+
+
+def _distributed_info(distributed: bool) -> tuple[int, int, int]:
+    if not distributed:
+        return 0, 0, 1
+    return (
+        int(os.environ.get("RANK", "0")),
+        int(os.environ.get("LOCAL_RANK", "0")),
+        int(os.environ.get("WORLD_SIZE", "1")),
+    )
+
+
+def _configure_torch_runtime(device: torch.device) -> None:
+    if device.type != "cuda":
+        return
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+    torch.set_float32_matmul_precision("high")
+
+
+def _resolve_amp(
+    amp_dtype_spec: str,
+    device: torch.device,
+) -> tuple[torch.dtype | None, bool, bool]:
+    if device.type != "cuda" or amp_dtype_spec == "none":
+        return None, False, False
+    if amp_dtype_spec == "bf16":
+        return torch.bfloat16, True, False
+    if amp_dtype_spec == "fp16":
+        return torch.float16, True, True
+    raise ValueError(f"unsupported amp dtype: {amp_dtype_spec}")
+
+
+def _autocast_context(
+    *,
+    device: torch.device,
+    dtype: torch.dtype | None,
+    enabled: bool,
+) -> contextlib.AbstractContextManager[Any]:
+    if not enabled or dtype is None or device.type != "cuda":
+        return contextlib.nullcontext()
+    return torch.autocast(device_type="cuda", dtype=dtype)
+
+
+def _make_worker_init_fn(base_seed: int, rank: int):
+    def _init(worker_id: int) -> None:
+        worker_seed = base_seed + rank * 1_000_003 + worker_id
+        np.random.seed(worker_seed)
+        torch.manual_seed(worker_seed)
+
+    return _init
+
+
+def _barrier() -> None:
+    if dist.is_available() and dist.is_initialized():
+        dist.barrier()
+
+
+def _broadcast_object(value: Any, *, src: int = 0) -> Any:
+    if not dist.is_available() or not dist.is_initialized():
+        return value
+    payload = [value]
+    dist.broadcast_object_list(payload, src=src)
+    return payload[0]
+
+
+def _unwrap_model(model: GraspGeneratorModel | DDP) -> GraspGeneratorModel:
+    return model.module if isinstance(model, DDP) else model
 
 
 if __name__ == "__main__":

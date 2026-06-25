@@ -13,7 +13,6 @@ class GraspGeneratorLoss:
     total: torch.Tensor
     wrist: torch.Tensor
     mano: torch.Tensor
-    hand: torch.Tensor
     diffusion: torch.Tensor
     kl: torch.Tensor
 
@@ -24,14 +23,12 @@ def compute_grasp_generator_loss(
     *,
     wrist_weight: float = 1.0,
     mano_weight: float = 1.0,
-    hand_weight: float = 0.1,
     diffusion_weight: float = 0.0,
     kl_weight: float = 1e-3,
     diffusion_noise: torch.Tensor | None = None,
 ) -> GraspGeneratorLoss:
     wrist = F.mse_loss(output.wrist_se3, batch["wrist_se3"])
     mano = F.mse_loss(output.mano_params, batch["mano_params"])
-    hand = F.mse_loss(output.final_hand_target, batch["hand_target"])
     if diffusion_noise is None:
         diffusion = output.noise_prediction.sum() * 0.0
     else:
@@ -40,7 +37,6 @@ def compute_grasp_generator_loss(
     total = (
         float(wrist_weight) * wrist
         + float(mano_weight) * mano
-        + float(hand_weight) * hand
         + float(diffusion_weight) * diffusion
         + float(kl_weight) * kl
     )
@@ -48,7 +44,6 @@ def compute_grasp_generator_loss(
         total=total,
         wrist=wrist,
         mano=mano,
-        hand=hand,
         diffusion=diffusion,
         kl=kl,
     )

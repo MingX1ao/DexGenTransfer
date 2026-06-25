@@ -80,11 +80,13 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
         mano_root: str | Path,
         max_samples: int | None = None,
         normalizer: GraspDataNormalizer | None = None,
+        validate_sample_paths: bool = False,
     ) -> None:
         self.partial_root = Path(partial_root)
         self.full_root = Path(full_root)
         self.mano_root = Path(mano_root)
         self.normalizer = normalizer if normalizer is not None else GraspDataNormalizer()
+        self.validate_sample_paths = bool(validate_sample_paths)
         self._validate_roots()
         rows = _read_jsonl(self.mano_root / "manifest.jsonl")
         if max_samples is not None:
@@ -100,6 +102,8 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
 
     def __getitem__(self, index: int) -> dict[str, Any]:
         spec = self.samples[index]
+        if self.validate_sample_paths:
+            self._validate_sample_spec(spec)
         with np.load(spec.source_sample_path, allow_pickle=False) as source_sample:
             partial_points = np.asarray(
                 source_sample["partial_points_gripper"],
@@ -185,14 +189,8 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
         object_code = str(row["source_object_code"])
         grasp_index = int(row["source_grasp_index"])
         mano_sample_path = self.mano_root / str(row["sample_path"])
-        if not mano_sample_path.is_file():
-            raise FileNotFoundError(f"missing MANO sample: {mano_sample_path}")
         source_sample_path = self._resolve_source_sample_path(row, object_code, grasp_index)
-        full_sample_path = (
-            self.full_root / "samples" / object_code / f"grasp_{grasp_index:06d}.npz"
-        )
-        if not full_sample_path.is_file():
-            raise FileNotFoundError(f"missing full object sample: {full_sample_path}")
+        full_sample_path = self.full_root / "samples" / object_code / f"grasp_{grasp_index:06d}.npz"
         return PairedManoSampleSpec(
             mano_sample_path=mano_sample_path,
             source_sample_path=source_sample_path,
@@ -209,15 +207,17 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
         grasp_index: int,
     ) -> Path:
         source_sample_path = Path(str(row["source_sample_path"]))
-        if source_sample_path.is_file():
+        if source_sample_path.is_absolute():
             return source_sample_path
-        fallback = self.partial_root / "samples" / object_code / f"grasp_{grasp_index:06d}.npz"
-        if fallback.is_file():
-            return fallback
-        raise FileNotFoundError(
-            "source sample path does not exist and fallback was missing: "
-            f"{source_sample_path} ; {fallback}"
-        )
+        return self.partial_root / "samples" / object_code / f"grasp_{grasp_index:06d}.npz"
+
+    def _validate_sample_spec(self, spec: PairedManoSampleSpec) -> None:
+        if not spec.mano_sample_path.is_file():
+            raise FileNotFoundError(f"missing MANO sample: {spec.mano_sample_path}")
+        if not spec.source_sample_path.is_file():
+            raise FileNotFoundError(f"missing source sample: {spec.source_sample_path}")
+        if not spec.full_sample_path.is_file():
+            raise FileNotFoundError(f"missing full object sample: {spec.full_sample_path}")
 
 
 def _transform_to_translation_rot6d(transform: np.ndarray) -> np.ndarray:

@@ -8,12 +8,6 @@ from .encoder import (
     GraspEncoderOutput,
     PointNetPlusPlusPointEncoder,
 )
-from .heads import (
-    CriticHead,
-    HandEmbodimentHead,
-    HandEmbodimentHeadOutput,
-    ManoRetargetHead,
-    ResidualRetargetHead,
-)
+from .head_model import GraspGeneratorHeadModel, ManoHeadModelOutput
 from .latent import PosteriorEncoder, PosteriorOutput
 from .model import GraspGeneratorModel, GraspGeneratorOutput

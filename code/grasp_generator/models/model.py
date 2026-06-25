@@ -8,10 +8,6 @@ from torch import nn
 from .decoder import GraspDiffusionDecoder
 from .diffusion import DDPMSchedule
 from .encoder import GraspEncoder
-from .heads import (
-    CriticHead,
-    HandEmbodimentHead,
-)
 from .latent import PosteriorEncoder, standard_normal_sample
 
 
@@ -26,10 +22,6 @@ class GraspGeneratorOutput:
     mano_params: torch.Tensor
     wrist_se3: torch.Tensor
     noise_prediction: torch.Tensor
-    critic_score: torch.Tensor
-    base_hand_target: torch.Tensor
-    residual: torch.Tensor
-    final_hand_target: torch.Tensor
 
 
 class GraspGeneratorModel(nn.Module):
@@ -41,7 +33,6 @@ class GraspGeneratorModel(nn.Module):
         latent_dim: int = 128,
         wrist_dim: int = 9,
         mano_param_dim: int = 48,
-        hand_dim: int = 22,
         freeze_backbone: bool = False,
     ) -> None:
         super().__init__()
@@ -60,12 +51,6 @@ class GraspGeneratorModel(nn.Module):
             latent_dim=latent_dim,
             wrist_dim=wrist_dim,
             mano_param_dim=mano_param_dim,
-        )
-        self.critic_head = CriticHead(latent_dim=feature_dim)
-        self.hand_head = HandEmbodimentHead(
-            latent_dim=feature_dim,
-            mano_dim=mano_param_dim,
-            hand_dim=hand_dim,
         )
         self.latent_dim = latent_dim
         if freeze_backbone:
@@ -98,11 +83,6 @@ class GraspGeneratorModel(nn.Module):
             timesteps,
             noisy_grasp_target=noisy_grasp_target,
         )
-        critic = self.critic_head(partial_encoded.latent_input)
-        hand = self.hand_head(
-            latent=partial_encoded.latent_input,
-            mano_params=decoded.mano_params,
-        )
         return GraspGeneratorOutput(
             latent=posterior.latent,
             condition_feature=partial_encoded.latent_input,
@@ -113,10 +93,6 @@ class GraspGeneratorModel(nn.Module):
             mano_params=decoded.mano_params,
             wrist_se3=decoded.wrist_se3,
             noise_prediction=decoded.noise_prediction,
-            critic_score=critic.score,
-            base_hand_target=hand.base_hand_target,
-            residual=hand.residual,
-            final_hand_target=hand.final_hand_target,
         )
 
     @torch.no_grad()
@@ -172,11 +148,6 @@ class GraspGeneratorModel(nn.Module):
             ),
             noisy_grasp_target=grasp,
         )
-        critic = self.critic_head(partial_encoded.latent_input)
-        hand = self.hand_head(
-            latent=partial_encoded.latent_input,
-            mano_params=decoded.mano_params,
-        )
         empty = torch.empty(
             0,
             dtype=partial_points.dtype,
@@ -192,8 +163,4 @@ class GraspGeneratorModel(nn.Module):
             mano_params=decoded.mano_params,
             wrist_se3=decoded.wrist_se3,
             noise_prediction=decoded.noise_prediction,
-            critic_score=critic.score,
-            base_hand_target=hand.base_hand_target,
-            residual=hand.residual,
-            final_hand_target=hand.final_hand_target,
         )
