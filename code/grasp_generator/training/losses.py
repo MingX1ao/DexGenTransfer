@@ -27,13 +27,18 @@ def compute_grasp_generator_loss(
     kl_weight: float = 1e-3,
     diffusion_noise: torch.Tensor | None = None,
 ) -> GraspGeneratorLoss:
-    wrist = F.mse_loss(output.wrist_se3, batch["wrist_se3"])
-    mano = F.mse_loss(output.mano_params, batch["mano_params"])
+    wrist = batch["wrist_se3"].sum() * 0.0
+    mano = batch["mano_params"].sum() * 0.0
     if diffusion_noise is None:
         diffusion = output.noise_prediction.sum() * 0.0
     else:
         diffusion = F.mse_loss(output.noise_prediction, diffusion_noise)
-    kl = _standard_normal_kl(output.posterior_mu, output.posterior_logvar)
+    kl = _gaussian_kl(
+        output.posterior_mu,
+        output.posterior_logvar,
+        output.prior_mu,
+        output.prior_logvar,
+    )
     total = (
         float(wrist_weight) * wrist
         + float(mano_weight) * mano
@@ -49,7 +54,15 @@ def compute_grasp_generator_loss(
     )
 
 
-def _standard_normal_kl(mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
-    if mu.shape != logvar.shape:
-        raise ValueError("mu and logvar must have matching shape")
-    return -0.5 * torch.mean(1.0 + logvar - mu.square() - logvar.exp())
+def _gaussian_kl(
+    q_mu: torch.Tensor,
+    q_logvar: torch.Tensor,
+    p_mu: torch.Tensor,
+    p_logvar: torch.Tensor,
+) -> torch.Tensor:
+    if q_mu.shape != q_logvar.shape or q_mu.shape != p_mu.shape or q_mu.shape != p_logvar.shape:
+        raise ValueError("all Gaussian parameters must have matching shape")
+    q_var = q_logvar.exp()
+    p_var = p_logvar.exp()
+    kl_per_dim = p_logvar - q_logvar + (q_var + (q_mu - p_mu).square()) / p_var - 1.0
+    return 0.5 * torch.mean(kl_per_dim)

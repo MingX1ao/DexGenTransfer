@@ -13,6 +13,41 @@ class PosteriorOutput:
     latent: torch.Tensor
 
 
+class PriorEncoder(nn.Module):
+    def __init__(
+        self,
+        *,
+        feature_dim: int = 384,
+        latent_dim: int = 128,
+        hidden_dims: tuple[int, ...] = (512, 256),
+    ) -> None:
+        super().__init__()
+        if feature_dim <= 0:
+            raise ValueError("feature_dim must be positive")
+        if latent_dim <= 0:
+            raise ValueError("latent_dim must be positive")
+        if not hidden_dims:
+            raise ValueError("hidden_dims must not be empty")
+        self.feature_dim = feature_dim
+        self.latent_dim = latent_dim
+        self.net = _MLP(feature_dim, hidden_dims)
+        self.mu_head = nn.Linear(hidden_dims[-1], latent_dim)
+        self.logvar_head = nn.Linear(hidden_dims[-1], latent_dim)
+
+    def forward(
+        self,
+        *,
+        partial_feature: torch.Tensor,
+        sample_latent: bool = True,
+    ) -> PosteriorOutput:
+        _validate_2d("partial_feature", partial_feature, self.feature_dim)
+        hidden = self.net(partial_feature)
+        mu = self.mu_head(hidden)
+        logvar = self.logvar_head(hidden)
+        latent = reparameterize(mu, logvar) if sample_latent else mu
+        return PosteriorOutput(mu=mu, logvar=logvar, latent=latent)
+
+
 class PosteriorEncoder(nn.Module):
     def __init__(
         self,

@@ -9,9 +9,6 @@ from torch import nn
 
 @dataclass(frozen=True)
 class GraspDiffusionDecoderOutput:
-    grasp_target: torch.Tensor
-    wrist_se3: torch.Tensor
-    mano_params: torch.Tensor
     noise_prediction: torch.Tensor
     hidden: torch.Tensor
 
@@ -107,7 +104,7 @@ class GraspDiffusionDecoder(nn.Module):
             cond_dim=global_cond_dim,
             kernel_size=kernel_size,
         )
-        self.output_proj = nn.Conv1d(hidden_dim, 2, kernel_size=1)
+        self.output_proj = nn.Conv1d(hidden_dim, 1, kernel_size=1)
 
     def forward(
         self,
@@ -160,16 +157,7 @@ class GraspDiffusionDecoder(nn.Module):
         hidden = self.up_block_0(torch.cat([hidden, skip_0], dim=1), global_cond)
         output = self.output_proj(hidden)
         noise_prediction = output[:, 0, :]
-        grasp_target = output[:, 1, :]
-        wrist_se3, mano_params = torch.split(
-            grasp_target,
-            [self.wrist_dim, self.mano_param_dim],
-            dim=-1,
-        )
         return GraspDiffusionDecoderOutput(
-            grasp_target=grasp_target,
-            wrist_se3=wrist_se3,
-            mano_params=mano_params,
             noise_prediction=noise_prediction,
             hidden=hidden,
         )

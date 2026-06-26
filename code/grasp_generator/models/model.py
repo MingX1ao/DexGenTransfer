@@ -8,7 +8,7 @@ from torch import nn
 from .decoder import GraspDiffusionDecoder
 from .diffusion import DDPMSchedule
 from .encoder import GraspEncoder
-from .latent import PosteriorEncoder, standard_normal_sample
+from .latent import PosteriorEncoder, PriorEncoder
 
 
 @dataclass(frozen=True)
@@ -18,6 +18,8 @@ class GraspGeneratorOutput:
     full_feature: torch.Tensor
     posterior_mu: torch.Tensor
     posterior_logvar: torch.Tensor
+    prior_mu: torch.Tensor
+    prior_logvar: torch.Tensor
     grasp_target: torch.Tensor
     mano_params: torch.Tensor
     wrist_se3: torch.Tensor
@@ -46,6 +48,10 @@ class GraspGeneratorModel(nn.Module):
             grasp_target_dim=grasp_target_dim,
             latent_dim=latent_dim,
         )
+        self.prior_encoder = PriorEncoder(
+            feature_dim=feature_dim,
+            latent_dim=latent_dim,
+        )
         self.decoder = GraspDiffusionDecoder(
             condition_dim=feature_dim,
             latent_dim=latent_dim,
@@ -72,6 +78,10 @@ class GraspGeneratorModel(nn.Module):
     ) -> GraspGeneratorOutput:
         partial_encoded = self.encoder(partial_points)
         full_encoded = self.encoder(full_points)
+        prior = self.prior_encoder(
+            partial_feature=partial_encoded.latent_input,
+            sample_latent=sample_latent,
+        )
         posterior = self.posterior_encoder(
             full_feature=full_encoded.latent_input,
             grasp_target=grasp_target,
@@ -83,15 +93,22 @@ class GraspGeneratorModel(nn.Module):
             timesteps,
             noisy_grasp_target=noisy_grasp_target,
         )
+        wrist_se3, mano_params = torch.split(
+            grasp_target,
+            [self.decoder.wrist_dim, self.decoder.mano_param_dim],
+            dim=-1,
+        )
         return GraspGeneratorOutput(
             latent=posterior.latent,
             condition_feature=partial_encoded.latent_input,
             full_feature=full_encoded.latent_input,
             posterior_mu=posterior.mu,
             posterior_logvar=posterior.logvar,
-            grasp_target=decoded.grasp_target,
-            mano_params=decoded.mano_params,
-            wrist_se3=decoded.wrist_se3,
+            prior_mu=prior.mu,
+            prior_logvar=prior.logvar,
+            grasp_target=grasp_target,
+            mano_params=mano_params,
+            wrist_se3=wrist_se3,
             noise_prediction=decoded.noise_prediction,
         )
 
@@ -101,16 +118,16 @@ class GraspGeneratorModel(nn.Module):
         partial_points: torch.Tensor,
         *,
         diffusion_schedule: DDPMSchedule | None = None,
+        sample_latent: bool = True,
     ) -> GraspGeneratorOutput:
         partial_encoded = self.encoder(partial_points)
         if diffusion_schedule is None:
             diffusion_schedule = DDPMSchedule.create(device=partial_points.device)
-        latent = standard_normal_sample(
-            batch_size=partial_points.shape[0],
-            latent_dim=self.latent_dim,
-            dtype=partial_points.dtype,
-            device=partial_points.device,
+        prior = self.prior_encoder(
+            partial_feature=partial_encoded.latent_input,
+            sample_latent=sample_latent,
         )
+        latent = prior.latent
         grasp = torch.randn(
             partial_points.shape[0],
             self.decoder.grasp_target_dim,
@@ -138,7 +155,7 @@ class GraspGeneratorModel(nn.Module):
             )
         if decoded is None:
             raise RuntimeError("diffusion schedule has no denoising steps")
-        decoded = self.decoder(
+        final_decoded = self.decoder(
             partial_encoded.latent_input,
             latent,
             torch.zeros(
@@ -147,6 +164,11 @@ class GraspGeneratorModel(nn.Module):
                 device=partial_points.device,
             ),
             noisy_grasp_target=grasp,
+        )
+        wrist_se3, mano_params = torch.split(
+            grasp,
+            [self.decoder.wrist_dim, self.decoder.mano_param_dim],
+            dim=-1,
         )
         empty = torch.empty(
             0,
@@ -159,8 +181,10 @@ class GraspGeneratorModel(nn.Module):
             full_feature=empty,
             posterior_mu=empty,
             posterior_logvar=empty,
-            grasp_target=decoded.grasp_target,
-            mano_params=decoded.mano_params,
-            wrist_se3=decoded.wrist_se3,
-            noise_prediction=decoded.noise_prediction,
+            prior_mu=prior.mu,
+            prior_logvar=prior.logvar,
+            grasp_target=grasp,
+            mano_params=mano_params,
+            wrist_se3=wrist_se3,
+            noise_prediction=final_decoded.noise_prediction,
         )

@@ -151,7 +151,11 @@ def _export_one_sample(
 
     with np.load(str(sample["source_sample_path"]), allow_pickle=False) as source_sample:
         object_t_gripper = np.asarray(source_sample["object_T_gripper"], dtype=np.float32)
-    object_points = sample["full_points_raw"].detach().cpu().numpy().astype(np.float32)
+        partial_points_object = np.asarray(source_sample["partial_points_object"], dtype=np.float32)
+    gripper_t_object = _invert_transform(object_t_gripper)
+    partial_points_gripper = sample["partial_points_raw"].detach().cpu().numpy().astype(np.float32)
+    full_points_gripper = sample["full_points_raw"].detach().cpu().numpy().astype(np.float32)
+    full_points_object = _transform_points(object_t_gripper, full_points_gripper)
 
     gt_object_t_mano = object_t_gripper @ _transform_from_translation_rot6d(gt_wrist_raw)
     pred_object_t_mano = object_t_gripper @ _transform_from_translation_rot6d(pred_wrist_raw)
@@ -172,19 +176,41 @@ def _export_one_sample(
         betas=mano_betas,
         transl=pred_translation,
     )
+    gt_vertices_gripper = _transform_points(gripper_t_object, gt_vertices)
+    pred_vertices_gripper = _transform_points(gripper_t_object, pred_vertices)
 
-    object_path = output_dir / "object_full_points_world.ply"
-    gt_path = output_dir / "mano_gt_world.ply"
-    pred_path = output_dir / "mano_pred_world.ply"
-    write_point_cloud_ply(object_path, object_points, rgb=OBJECT_COLOR)
+    partial_gripper_path = output_dir / "object_partial_points_gripper.ply"
+    full_gripper_path = output_dir / "object_full_points_gripper.ply"
+    partial_object_path = output_dir / "object_partial_points_object.ply"
+    full_object_path = output_dir / "object_full_points_object.ply"
+    gt_gripper_path = output_dir / "mano_gt_gripper.ply"
+    pred_gripper_path = output_dir / "mano_pred_gripper.ply"
+    gt_object_path = output_dir / "mano_gt_object.ply"
+    pred_object_path = output_dir / "mano_pred_object.ply"
+    write_point_cloud_ply(partial_gripper_path, partial_points_gripper, rgb=OBJECT_COLOR)
+    write_point_cloud_ply(full_gripper_path, full_points_gripper, rgb=OBJECT_COLOR)
+    write_point_cloud_ply(partial_object_path, partial_points_object, rgb=OBJECT_COLOR)
+    write_point_cloud_ply(full_object_path, full_points_object, rgb=OBJECT_COLOR)
     write_colored_mesh_ply(
-        gt_path,
+        gt_gripper_path,
+        gt_vertices_gripper,
+        mano_model.faces,
+        _solid_colors(gt_vertices_gripper.shape[0], GT_MANO_COLOR),
+    )
+    write_colored_mesh_ply(
+        pred_gripper_path,
+        pred_vertices_gripper,
+        mano_model.faces,
+        _solid_colors(pred_vertices_gripper.shape[0], PRED_MANO_COLOR),
+    )
+    write_colored_mesh_ply(
+        gt_object_path,
         gt_vertices,
         mano_model.faces,
         _solid_colors(gt_vertices.shape[0], GT_MANO_COLOR),
     )
     write_colored_mesh_ply(
-        pred_path,
+        pred_object_path,
         pred_vertices,
         mano_model.faces,
         _solid_colors(pred_vertices.shape[0], PRED_MANO_COLOR),
@@ -197,15 +223,30 @@ def _export_one_sample(
         "source_sample_path": str(sample["source_sample_path"]),
         "full_sample_path": str(sample["full_sample_path"]),
         "mano_sample_path": str(sample["mano_sample_path"]),
-        "object_full_points_world_ply": object_path.as_posix(),
-        "mano_gt_world_ply": gt_path.as_posix(),
-        "mano_pred_world_ply": pred_path.as_posix(),
+        "frame_contract": (
+            "Training uses partial_points/full_points in the gripper frame. "
+            "MANO samples are stored in the object frame; wrist_se3 is the "
+            "gripper_T_mano_root target."
+        ),
+        "object_partial_points_gripper_ply": partial_gripper_path.as_posix(),
+        "object_full_points_gripper_ply": full_gripper_path.as_posix(),
+        "mano_gt_gripper_ply": gt_gripper_path.as_posix(),
+        "mano_pred_gripper_ply": pred_gripper_path.as_posix(),
+        "object_partial_points_object_ply": partial_object_path.as_posix(),
+        "object_full_points_object_ply": full_object_path.as_posix(),
+        "mano_gt_object_ply": gt_object_path.as_posix(),
+        "mano_pred_object_ply": pred_object_path.as_posix(),
         "gt_wrist_se3_gripper_raw": gt_wrist_raw.tolist(),
         "pred_wrist_se3_gripper_raw": pred_wrist_raw.tolist(),
         "gt_mano_global_orient_object": gt_global_orient.tolist(),
         "pred_mano_global_orient_object": pred_global_orient.tolist(),
         "gt_mano_translation_object": gt_translation.tolist(),
         "pred_mano_translation_object": pred_translation.tolist(),
+        "gt_mano_translation_gripper": gt_wrist_raw[:3].tolist(),
+        "pred_mano_translation_gripper": pred_wrist_raw[:3].tolist(),
+        "pred_wrist_translation_error_m": float(
+            np.linalg.norm(pred_wrist_raw[:3] - gt_wrist_raw[:3])
+        ),
     }
     _write_json(output_dir / "metadata.json", metadata)
     return metadata
@@ -249,6 +290,22 @@ def _mano_pose_from_object_transform(transform: np.ndarray) -> tuple[np.ndarray,
     global_orient = Rotation.from_matrix(transform[:3, :3]).as_rotvec().astype(np.float32)
     translation = transform[:3, 3].astype(np.float32)
     return global_orient, translation
+
+
+def _invert_transform(transform: np.ndarray) -> np.ndarray:
+    transform = np.asarray(transform, dtype=np.float32).reshape(4, 4)
+    inverse = np.eye(4, dtype=np.float32)
+    inverse[:3, :3] = transform[:3, :3].T
+    inverse[:3, 3] = -inverse[:3, :3] @ transform[:3, 3]
+    return inverse
+
+
+def _transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
+    transform = np.asarray(transform, dtype=np.float32).reshape(4, 4)
+    points = np.asarray(points, dtype=np.float32)
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError(f"points must have shape (N, 3), got {points.shape}")
+    return (points @ transform[:3, :3].T + transform[:3, 3]).astype(np.float32)
 
 
 def _mano_vertices(

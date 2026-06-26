@@ -88,6 +88,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Validate every sample path during dataset access. Slower startup.",
     )
+    parser.add_argument(
+        "--val-prior-sample-steps",
+        type=int,
+        default=20,
+        help="DDPM steps for validation prior-sampling metrics. Set 0 to disable.",
+    )
+    parser.add_argument(
+        "--val-prior-sample-batches",
+        type=int,
+        default=4,
+        help="Maximum validation batches used for prior-sampling metrics.",
+    )
     return parser
 
 
@@ -356,6 +368,13 @@ def evaluate(
 ) -> dict[str, float]:
     model.eval()
     stats = MetricAccumulator()
+    prior_schedule = None
+    prior_batches_done = 0
+    if int(args.val_prior_sample_steps) > 0 and int(args.val_prior_sample_batches) > 0:
+        prior_schedule = DDPMSchedule.create(
+            num_steps=int(args.val_prior_sample_steps),
+            device=device,
+        )
     with torch.inference_mode():
         for batch in tqdm(loader, desc="val", leave=False):
             batch = move_tensor_batch(batch, device)
@@ -387,8 +406,35 @@ def evaluate(
             stats.update("mano_loss", loss.mano, weight=batch_size)
             stats.update("diffusion_loss", loss.diffusion, weight=batch_size)
             stats.update("kl_loss", loss.kl, weight=batch_size)
+            if (
+                prior_schedule is not None
+                and prior_batches_done < int(args.val_prior_sample_batches)
+            ):
+                prior_output = _unwrap_model(model).sample(
+                    batch["partial_points"],
+                    diffusion_schedule=prior_schedule,
+                    sample_latent=False,
+                )
+                prior_metrics = compute_prior_sample_metrics(prior_output, batch)
+                for name, value in prior_metrics.items():
+                    stats.update(name, value, weight=batch_size)
+                prior_batches_done += 1
     stats.reduce(device=device, distributed=distributed)
     return stats.metrics(prefix="val")
+
+
+def compute_prior_sample_metrics(
+    output: Any,
+    batch: dict[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    wrist_error = output.wrist_se3 - batch["wrist_se3"]
+    mano_error = output.mano_params - batch["mano_params"]
+    translation_error_m = wrist_error[:, :3] * 0.2
+    return {
+        "prior_wrist_mse": wrist_error.square().mean(),
+        "prior_wrist_translation_rmse_m": translation_error_m.square().sum(dim=-1).sqrt().mean(),
+        "prior_mano_mse": mano_error.square().mean(),
+    }
 
 
 def make_decoder_input(
@@ -569,6 +615,10 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--save-every must be non-negative")
     if args.prefetch_factor <= 0:
         raise ValueError("--prefetch-factor must be positive")
+    if args.val_prior_sample_steps < 0:
+        raise ValueError("--val-prior-sample-steps must be non-negative")
+    if args.val_prior_sample_batches < 0:
+        raise ValueError("--val-prior-sample-batches must be non-negative")
 
 
 def _distributed_requested(args: argparse.Namespace) -> bool:

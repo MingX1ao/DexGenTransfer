@@ -115,7 +115,7 @@ Preferred full training command:
 
 ```bash
 cd /data/home/wjh/Gripper-Hand-Adapter
-OMP_NUM_THREADS=2 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
+OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   -m grasp_generator.scripts.train.train_grasp_generator \
   --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed \
   --output-root outputs/grasp_generator/train_grasp_generator_packed \
@@ -134,7 +134,7 @@ Legacy non-packed training path:
 
 ```bash
 cd /data/home/wjh/Gripper-Hand-Adapter
-OMP_NUM_THREADS=2 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
+OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   -m grasp_generator.scripts.train.train_grasp_generator \
   --partial-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_partial_v1_hsr \
   --full-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_full \
