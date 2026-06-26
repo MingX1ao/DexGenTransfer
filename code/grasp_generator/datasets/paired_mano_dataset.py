@@ -79,6 +79,8 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
         full_root: str | Path,
         mano_root: str | Path,
         max_samples: int | None = None,
+        manifest_start_index: int = 0,
+        manifest_rows: list[dict[str, Any]] | None = None,
         normalizer: GraspDataNormalizer | None = None,
         validate_sample_paths: bool = False,
     ) -> None:
@@ -88,11 +90,22 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
         self.normalizer = normalizer if normalizer is not None else GraspDataNormalizer()
         self.validate_sample_paths = bool(validate_sample_paths)
         self._validate_roots()
-        rows = _read_jsonl(self.mano_root / "manifest.jsonl")
-        if max_samples is not None:
-            if max_samples <= 0:
-                raise ValueError("max_samples must be positive")
-            rows = rows[:max_samples]
+        if manifest_start_index < 0:
+            raise ValueError("manifest_start_index must be non-negative")
+        if max_samples is not None and max_samples <= 0:
+            raise ValueError("max_samples must be positive")
+        if manifest_rows is None:
+            rows = _read_jsonl(
+                self.mano_root / "manifest.jsonl",
+                max_rows=max_samples,
+                skip_rows=manifest_start_index,
+            )
+        else:
+            if manifest_start_index != 0:
+                raise ValueError("manifest_start_index cannot be combined with manifest_rows")
+            rows = list(manifest_rows)
+            if max_samples is not None:
+                rows = rows[:max_samples]
         self.samples = [self._sample_spec_from_row(row) for row in rows]
         if not self.samples:
             raise ValueError(f"dataset has no samples: {self.mano_root}")
@@ -283,12 +296,21 @@ def _read_json(path: Path) -> dict[str, Any]:
     return data
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+def _read_jsonl(
+    path: Path,
+    *,
+    max_rows: int | None = None,
+    skip_rows: int = 0,
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     with path.open("r", encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, start=1):
+            if line_number <= skip_rows:
+                continue
             row = json.loads(line)
             if not isinstance(row, dict):
                 raise ValueError(f"expected JSON object at {path}:{line_number}")
             rows.append(row)
+            if max_rows is not None and len(rows) >= max_rows:
+                break
     return rows
