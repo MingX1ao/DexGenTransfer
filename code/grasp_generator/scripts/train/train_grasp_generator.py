@@ -52,10 +52,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--val-fraction", type=float, default=0.05)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
-    parser.add_argument("--wrist-weight", type=float, default=1.0)
-    parser.add_argument("--mano-weight", type=float, default=1.0)
+    parser.add_argument(
+        "--wrist-weight",
+        type=float,
+        default=5.0,
+        help="Relative weight for wrist SE(3) diffusion noise loss.",
+    )
+    parser.add_argument(
+        "--mano-weight",
+        type=float,
+        default=1.0,
+        help="Relative weight for MANO pose diffusion noise loss.",
+    )
     parser.add_argument("--diffusion-weight", type=float, default=1.0)
-    parser.add_argument("--kl-weight", type=float, default=1e-3)
+    parser.add_argument("--kl-weight", type=float, default=1.0)
+    parser.add_argument(
+        "--latent-alignment-weight",
+        type=float,
+        default=1.0,
+        help="Weight for direct MSE alignment from prior mu to detached posterior mu.",
+    )
     parser.add_argument("--save-every", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", type=str, default="auto")
@@ -91,7 +107,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--val-prior-sample-steps",
         type=int,
-        default=20,
+        default=100,
         help="DDPM steps for validation prior-sampling metrics. Set 0 to disable.",
     )
     parser.add_argument(
@@ -335,6 +351,7 @@ def train_one_epoch(
                 mano_weight=args.mano_weight,
                 diffusion_weight=args.diffusion_weight,
                 kl_weight=args.kl_weight,
+                latent_alignment_weight=args.latent_alignment_weight,
                 diffusion_noise=diffusion_noise,
             )
         if scaler is not None and scaler.is_enabled():
@@ -349,7 +366,15 @@ def train_one_epoch(
         stats.update("wrist_loss", loss.wrist, weight=batch_size)
         stats.update("mano_loss", loss.mano, weight=batch_size)
         stats.update("diffusion_loss", loss.diffusion, weight=batch_size)
+        stats.update("wrist_diffusion_loss", loss.wrist_diffusion, weight=batch_size)
+        stats.update("mano_diffusion_loss", loss.mano_diffusion, weight=batch_size)
+        stats.update("posterior_denoise_loss", loss.diffusion, weight=batch_size)
+        stats.update("posterior_denoise_wrist_loss", loss.wrist_diffusion, weight=batch_size)
+        stats.update("posterior_denoise_mano_loss", loss.mano_diffusion, weight=batch_size)
         stats.update("kl_loss", loss.kl, weight=batch_size)
+        stats.update("latent_alignment_loss", loss.latent_alignment, weight=batch_size)
+        for name, value in compute_latent_alignment_metrics(output).items():
+            stats.update(name, value, weight=batch_size)
     stats.reduce(device=device, distributed=distributed)
     return stats.metrics(prefix="train")
 
@@ -399,13 +424,22 @@ def evaluate(
                     mano_weight=args.mano_weight,
                     diffusion_weight=args.diffusion_weight,
                     kl_weight=args.kl_weight,
+                    latent_alignment_weight=args.latent_alignment_weight,
                     diffusion_noise=diffusion_noise,
                 )
             stats.update("loss", loss.total, weight=batch_size)
             stats.update("wrist_loss", loss.wrist, weight=batch_size)
             stats.update("mano_loss", loss.mano, weight=batch_size)
             stats.update("diffusion_loss", loss.diffusion, weight=batch_size)
+            stats.update("wrist_diffusion_loss", loss.wrist_diffusion, weight=batch_size)
+            stats.update("mano_diffusion_loss", loss.mano_diffusion, weight=batch_size)
+            stats.update("posterior_denoise_loss", loss.diffusion, weight=batch_size)
+            stats.update("posterior_denoise_wrist_loss", loss.wrist_diffusion, weight=batch_size)
+            stats.update("posterior_denoise_mano_loss", loss.mano_diffusion, weight=batch_size)
             stats.update("kl_loss", loss.kl, weight=batch_size)
+            stats.update("latent_alignment_loss", loss.latent_alignment, weight=batch_size)
+            for name, value in compute_latent_alignment_metrics(output).items():
+                stats.update(name, value, weight=batch_size)
             if (
                 prior_schedule is not None
                 and prior_batches_done < int(args.val_prior_sample_batches)
@@ -418,6 +452,20 @@ def evaluate(
                 prior_metrics = compute_prior_sample_metrics(prior_output, batch)
                 for name, value in prior_metrics.items():
                     stats.update(name, value, weight=batch_size)
+                posterior_output = _unwrap_model(model).sample_posterior(
+                    batch["partial_points"],
+                    batch["full_points"],
+                    batch["grasp_target"],
+                    diffusion_schedule=prior_schedule,
+                    sample_latent=False,
+                )
+                posterior_metrics = compute_sample_metrics(
+                    posterior_output,
+                    batch,
+                    prefix="posterior",
+                )
+                for name, value in posterior_metrics.items():
+                    stats.update(name, value, weight=batch_size)
                 prior_batches_done += 1
     stats.reduce(device=device, distributed=distributed)
     return stats.metrics(prefix="val")
@@ -427,13 +475,56 @@ def compute_prior_sample_metrics(
     output: Any,
     batch: dict[str, torch.Tensor],
 ) -> dict[str, torch.Tensor]:
+    return compute_sample_metrics(output, batch, prefix="prior")
+
+
+def compute_latent_alignment_metrics(output: Any) -> dict[str, torch.Tensor]:
+    mu_error = output.prior_mu - output.posterior_mu
+    prior_norm = output.prior_mu.norm(dim=-1)
+    posterior_norm = output.posterior_mu.norm(dim=-1)
+    cosine = torch.nn.functional.cosine_similarity(
+        output.prior_mu,
+        output.posterior_mu,
+        dim=-1,
+        eps=1e-8,
+    )
+    return {
+        "latent_mu_mse": mu_error.square().mean(),
+        "latent_mu_mae": mu_error.abs().mean(),
+        "latent_mu_l2": mu_error.norm(dim=-1).mean(),
+        "latent_mu_cosine": cosine.mean(),
+        "latent_prior_mu_norm": prior_norm.mean(),
+        "latent_posterior_mu_norm": posterior_norm.mean(),
+        "latent_prior_logvar_mean": output.prior_logvar.mean(),
+        "latent_posterior_logvar_mean": output.posterior_logvar.mean(),
+        "latent_logvar_mae": (output.prior_logvar - output.posterior_logvar).abs().mean(),
+    }
+
+
+def compute_sample_metrics(
+    output: Any,
+    batch: dict[str, torch.Tensor],
+    *,
+    prefix: str,
+) -> dict[str, torch.Tensor]:
     wrist_error = output.wrist_se3 - batch["wrist_se3"]
     mano_error = output.mano_params - batch["mano_params"]
     translation_error_m = wrist_error[:, :3] * 0.2
+    mano_rmse = mano_error.square().mean().sqrt()
+    mano_finger_error = mano_error[:, 3:]
+    mano_finger_rmse = mano_finger_error.square().mean().sqrt()
+    mano_global_orient_error = mano_error[:, :3]
+    mano_global_orient_rmse = mano_global_orient_error.square().mean().sqrt()
     return {
-        "prior_wrist_mse": wrist_error.square().mean(),
-        "prior_wrist_translation_rmse_m": translation_error_m.square().sum(dim=-1).sqrt().mean(),
-        "prior_mano_mse": mano_error.square().mean(),
+        f"{prefix}_wrist_mse": wrist_error.square().mean(),
+        f"{prefix}_wrist_translation_rmse_m": translation_error_m.square().sum(dim=-1).sqrt().mean(),
+        f"{prefix}_mano_mse": mano_error.square().mean(),
+        f"{prefix}_mano_rmse_rad": mano_rmse * torch.pi,
+        f"{prefix}_mano_rmse_deg": mano_rmse * 180.0,
+        f"{prefix}_mano_global_orient_rmse_rad": mano_global_orient_rmse * torch.pi,
+        f"{prefix}_mano_global_orient_rmse_deg": mano_global_orient_rmse * 180.0,
+        f"{prefix}_mano_finger_rmse_rad": mano_finger_rmse * torch.pi,
+        f"{prefix}_mano_finger_rmse_deg": mano_finger_rmse * 180.0,
     }
 
 
@@ -611,6 +702,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--weight-decay must be non-negative")
     if args.kl_weight < 0.0:
         raise ValueError("--kl-weight must be non-negative")
+    if args.latent_alignment_weight < 0.0:
+        raise ValueError("--latent-alignment-weight must be non-negative")
     if args.save_every < 0:
         raise ValueError("--save-every must be non-negative")
     if args.prefetch_factor <= 0:

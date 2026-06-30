@@ -125,8 +125,10 @@ OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   --epochs 20 \
   --learning-rate 1e-4 \
   --weight-decay 1e-4 \
+  --kl-weight 1.0 \
+  --latent-alignment-weight 1.0 \
   --amp-dtype bf16 \
-  --save-every 1 \
+  --save-every 5 \
   --seed 0
 ```
 
@@ -145,6 +147,8 @@ OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   --epochs 20 \
   --learning-rate 1e-4 \
   --weight-decay 1e-4 \
+  --kl-weight 1.0 \
+  --latent-alignment-weight 1.0 \
   --amp-dtype bf16 \
   --save-every 1 \
   --seed 0

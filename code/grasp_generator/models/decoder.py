@@ -10,6 +10,8 @@ from torch import nn
 @dataclass(frozen=True)
 class GraspDiffusionDecoderOutput:
     noise_prediction: torch.Tensor
+    wrist_noise_prediction: torch.Tensor
+    mano_noise_prediction: torch.Tensor
     hidden: torch.Tensor
 
 
@@ -104,7 +106,8 @@ class GraspDiffusionDecoder(nn.Module):
             cond_dim=global_cond_dim,
             kernel_size=kernel_size,
         )
-        self.output_proj = nn.Conv1d(hidden_dim, 1, kernel_size=1)
+        self.wrist_output_proj = nn.Linear(hidden_dim * self.grasp_target_dim, wrist_dim)
+        self.mano_output_proj = nn.Linear(hidden_dim * self.grasp_target_dim, mano_param_dim)
 
     def forward(
         self,
@@ -155,10 +158,17 @@ class GraspDiffusionDecoder(nn.Module):
         hidden = self.upsample_0(hidden)
         hidden = _match_sequence_length(hidden, skip_0.shape[-1])
         hidden = self.up_block_0(torch.cat([hidden, skip_0], dim=1), global_cond)
-        output = self.output_proj(hidden)
-        noise_prediction = output[:, 0, :]
+        flat_hidden = hidden.flatten(start_dim=1)
+        wrist_noise_prediction = self.wrist_output_proj(flat_hidden)
+        mano_noise_prediction = self.mano_output_proj(flat_hidden)
+        noise_prediction = torch.cat(
+            [wrist_noise_prediction, mano_noise_prediction],
+            dim=-1,
+        )
         return GraspDiffusionDecoderOutput(
             noise_prediction=noise_prediction,
+            wrist_noise_prediction=wrist_noise_prediction,
+            mano_noise_prediction=mano_noise_prediction,
             hidden=hidden,
         )
 

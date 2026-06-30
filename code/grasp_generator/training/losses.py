@@ -14,7 +14,10 @@ class GraspGeneratorLoss:
     wrist: torch.Tensor
     mano: torch.Tensor
     diffusion: torch.Tensor
+    wrist_diffusion: torch.Tensor
+    mano_diffusion: torch.Tensor
     kl: torch.Tensor
+    latent_alignment: torch.Tensor
 
 
 def compute_grasp_generator_loss(
@@ -25,32 +28,42 @@ def compute_grasp_generator_loss(
     mano_weight: float = 1.0,
     diffusion_weight: float = 0.0,
     kl_weight: float = 1e-3,
+    latent_alignment_weight: float = 0.0,
     diffusion_noise: torch.Tensor | None = None,
 ) -> GraspGeneratorLoss:
-    wrist = batch["wrist_se3"].sum() * 0.0
-    mano = batch["mano_params"].sum() * 0.0
     if diffusion_noise is None:
-        diffusion = output.noise_prediction.sum() * 0.0
+        wrist = output.noise_prediction.sum() * 0.0
+        mano = output.noise_prediction.sum() * 0.0
     else:
-        diffusion = F.mse_loss(output.noise_prediction, diffusion_noise)
+        wrist_noise, mano_noise = torch.split(
+            diffusion_noise,
+            [batch["wrist_se3"].shape[-1], batch["mano_params"].shape[-1]],
+            dim=-1,
+        )
+        wrist = F.mse_loss(output.wrist_noise_prediction, wrist_noise)
+        mano = F.mse_loss(output.mano_noise_prediction, mano_noise)
+    diffusion = float(wrist_weight) * wrist + float(mano_weight) * mano
     kl = _gaussian_kl(
         output.posterior_mu,
         output.posterior_logvar,
         output.prior_mu,
         output.prior_logvar,
     )
+    latent_alignment = F.mse_loss(output.prior_mu, output.posterior_mu.detach())
     total = (
-        float(wrist_weight) * wrist
-        + float(mano_weight) * mano
-        + float(diffusion_weight) * diffusion
+        float(diffusion_weight) * diffusion
         + float(kl_weight) * kl
+        + float(latent_alignment_weight) * latent_alignment
     )
     return GraspGeneratorLoss(
         total=total,
         wrist=wrist,
         mano=mano,
         diffusion=diffusion,
+        wrist_diffusion=wrist,
+        mano_diffusion=mano,
         kl=kl,
+        latent_alignment=latent_alignment,
     )
 
 
