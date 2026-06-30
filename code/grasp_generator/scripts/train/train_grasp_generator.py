@@ -69,8 +69,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--latent-alignment-weight",
         type=float,
-        default=1.0,
+        default=5.0,
         help="Weight for direct MSE alignment from prior mu to detached posterior mu.",
+    )
+    parser.add_argument(
+        "--latent-logvar-alignment-weight",
+        type=float,
+        default=0.1,
+        help="Weight for direct MSE alignment from prior logvar to detached posterior logvar.",
+    )
+    parser.add_argument(
+        "--prior-denoise-weight",
+        type=float,
+        default=0.5,
+        help="Relative weight for denoising with prior latent during training.",
     )
     parser.add_argument("--save-every", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
@@ -232,7 +244,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     latest_checkpoint_path = run_dir / "latest.pt"
     best_checkpoint_path = run_dir / "best.pt"
-    best_metric_name = "val_loss"
+    best_metric_name = "val_prior_selection_score"
     best_metric_value = float("inf")
     best_epoch = 0
     history: list[dict[str, Any]] = []
@@ -352,6 +364,8 @@ def train_one_epoch(
                 diffusion_weight=args.diffusion_weight,
                 kl_weight=args.kl_weight,
                 latent_alignment_weight=args.latent_alignment_weight,
+                latent_logvar_alignment_weight=args.latent_logvar_alignment_weight,
+                prior_denoise_weight=args.prior_denoise_weight,
                 diffusion_noise=diffusion_noise,
             )
         if scaler is not None and scaler.is_enabled():
@@ -368,11 +382,15 @@ def train_one_epoch(
         stats.update("diffusion_loss", loss.diffusion, weight=batch_size)
         stats.update("wrist_diffusion_loss", loss.wrist_diffusion, weight=batch_size)
         stats.update("mano_diffusion_loss", loss.mano_diffusion, weight=batch_size)
-        stats.update("posterior_denoise_loss", loss.diffusion, weight=batch_size)
-        stats.update("posterior_denoise_wrist_loss", loss.wrist_diffusion, weight=batch_size)
-        stats.update("posterior_denoise_mano_loss", loss.mano_diffusion, weight=batch_size)
+        stats.update("posterior_denoise_loss", loss.posterior_diffusion, weight=batch_size)
+        stats.update("posterior_denoise_wrist_loss", loss.posterior_wrist_diffusion, weight=batch_size)
+        stats.update("posterior_denoise_mano_loss", loss.posterior_mano_diffusion, weight=batch_size)
+        stats.update("prior_denoise_loss", loss.prior_diffusion, weight=batch_size)
+        stats.update("prior_denoise_wrist_loss", loss.prior_wrist_diffusion, weight=batch_size)
+        stats.update("prior_denoise_mano_loss", loss.prior_mano_diffusion, weight=batch_size)
         stats.update("kl_loss", loss.kl, weight=batch_size)
         stats.update("latent_alignment_loss", loss.latent_alignment, weight=batch_size)
+        stats.update("latent_logvar_alignment_loss", loss.latent_logvar_alignment, weight=batch_size)
         for name, value in compute_latent_alignment_metrics(output).items():
             stats.update(name, value, weight=batch_size)
     stats.reduce(device=device, distributed=distributed)
@@ -425,6 +443,8 @@ def evaluate(
                     diffusion_weight=args.diffusion_weight,
                     kl_weight=args.kl_weight,
                     latent_alignment_weight=args.latent_alignment_weight,
+                    latent_logvar_alignment_weight=args.latent_logvar_alignment_weight,
+                    prior_denoise_weight=args.prior_denoise_weight,
                     diffusion_noise=diffusion_noise,
                 )
             stats.update("loss", loss.total, weight=batch_size)
@@ -433,11 +453,15 @@ def evaluate(
             stats.update("diffusion_loss", loss.diffusion, weight=batch_size)
             stats.update("wrist_diffusion_loss", loss.wrist_diffusion, weight=batch_size)
             stats.update("mano_diffusion_loss", loss.mano_diffusion, weight=batch_size)
-            stats.update("posterior_denoise_loss", loss.diffusion, weight=batch_size)
-            stats.update("posterior_denoise_wrist_loss", loss.wrist_diffusion, weight=batch_size)
-            stats.update("posterior_denoise_mano_loss", loss.mano_diffusion, weight=batch_size)
+            stats.update("posterior_denoise_loss", loss.posterior_diffusion, weight=batch_size)
+            stats.update("posterior_denoise_wrist_loss", loss.posterior_wrist_diffusion, weight=batch_size)
+            stats.update("posterior_denoise_mano_loss", loss.posterior_mano_diffusion, weight=batch_size)
+            stats.update("prior_denoise_loss", loss.prior_diffusion, weight=batch_size)
+            stats.update("prior_denoise_wrist_loss", loss.prior_wrist_diffusion, weight=batch_size)
+            stats.update("prior_denoise_mano_loss", loss.prior_mano_diffusion, weight=batch_size)
             stats.update("kl_loss", loss.kl, weight=batch_size)
             stats.update("latent_alignment_loss", loss.latent_alignment, weight=batch_size)
+            stats.update("latent_logvar_alignment_loss", loss.latent_logvar_alignment, weight=batch_size)
             for name, value in compute_latent_alignment_metrics(output).items():
                 stats.update(name, value, weight=batch_size)
             if (
@@ -468,7 +492,14 @@ def evaluate(
                     stats.update(name, value, weight=batch_size)
                 prior_batches_done += 1
     stats.reduce(device=device, distributed=distributed)
-    return stats.metrics(prefix="val")
+    metrics = stats.metrics(prefix="val")
+    if "val_prior_mano_mse" in metrics and "val_prior_wrist_mse" in metrics:
+        metrics["val_prior_selection_score"] = (
+            metrics["val_prior_mano_mse"] + metrics["val_prior_wrist_mse"]
+        )
+    else:
+        metrics["val_prior_selection_score"] = metrics.get("val_loss", float("inf"))
+    return metrics
 
 
 def compute_prior_sample_metrics(
@@ -704,6 +735,10 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--kl-weight must be non-negative")
     if args.latent_alignment_weight < 0.0:
         raise ValueError("--latent-alignment-weight must be non-negative")
+    if args.latent_logvar_alignment_weight < 0.0:
+        raise ValueError("--latent-logvar-alignment-weight must be non-negative")
+    if args.prior_denoise_weight < 0.0:
+        raise ValueError("--prior-denoise-weight must be non-negative")
     if args.save_every < 0:
         raise ValueError("--save-every must be non-negative")
     if args.prefetch_factor <= 0:

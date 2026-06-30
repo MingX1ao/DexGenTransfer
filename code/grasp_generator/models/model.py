@@ -26,6 +26,9 @@ class GraspGeneratorOutput:
     noise_prediction: torch.Tensor
     wrist_noise_prediction: torch.Tensor
     mano_noise_prediction: torch.Tensor
+    prior_noise_prediction: torch.Tensor
+    prior_wrist_noise_prediction: torch.Tensor
+    prior_mano_noise_prediction: torch.Tensor
 
 
 class GraspGeneratorModel(nn.Module):
@@ -89,9 +92,15 @@ class GraspGeneratorModel(nn.Module):
             grasp_target=grasp_target,
             sample_latent=sample_latent,
         )
-        decoded = self.decoder(
+        posterior_decoded = self.decoder(
             partial_encoded.latent_input,
             posterior.latent,
+            timesteps,
+            noisy_grasp_target=noisy_grasp_target,
+        )
+        prior_decoded = self.decoder(
+            partial_encoded.latent_input,
+            prior.latent,
             timesteps,
             noisy_grasp_target=noisy_grasp_target,
         )
@@ -111,9 +120,12 @@ class GraspGeneratorModel(nn.Module):
             grasp_target=grasp_target,
             mano_params=mano_params,
             wrist_se3=wrist_se3,
-            noise_prediction=decoded.noise_prediction,
-            wrist_noise_prediction=decoded.wrist_noise_prediction,
-            mano_noise_prediction=decoded.mano_noise_prediction,
+            noise_prediction=posterior_decoded.noise_prediction,
+            wrist_noise_prediction=posterior_decoded.wrist_noise_prediction,
+            mano_noise_prediction=posterior_decoded.mano_noise_prediction,
+            prior_noise_prediction=prior_decoded.noise_prediction,
+            prior_wrist_noise_prediction=prior_decoded.wrist_noise_prediction,
+            prior_mano_noise_prediction=prior_decoded.mano_noise_prediction,
         )
 
     @torch.no_grad()
@@ -161,6 +173,9 @@ class GraspGeneratorModel(nn.Module):
             noise_prediction=final_decoded.noise_prediction,
             wrist_noise_prediction=final_decoded.wrist_noise_prediction,
             mano_noise_prediction=final_decoded.mano_noise_prediction,
+            prior_noise_prediction=final_decoded.noise_prediction,
+            prior_wrist_noise_prediction=final_decoded.wrist_noise_prediction,
+            prior_mano_noise_prediction=final_decoded.mano_noise_prediction,
         )
 
     @torch.no_grad()
@@ -210,6 +225,9 @@ class GraspGeneratorModel(nn.Module):
             noise_prediction=final_decoded.noise_prediction,
             wrist_noise_prediction=final_decoded.wrist_noise_prediction,
             mano_noise_prediction=final_decoded.mano_noise_prediction,
+            prior_noise_prediction=final_decoded.noise_prediction,
+            prior_wrist_noise_prediction=final_decoded.wrist_noise_prediction,
+            prior_mano_noise_prediction=final_decoded.mano_noise_prediction,
         )
 
     def _sample_grasp_from_latent(

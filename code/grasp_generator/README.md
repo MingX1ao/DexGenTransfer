@@ -126,7 +126,11 @@ OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   --learning-rate 1e-4 \
   --weight-decay 1e-4 \
   --kl-weight 1.0 \
-  --latent-alignment-weight 1.0 \
+  --latent-alignment-weight 5.0 \
+  --latent-logvar-alignment-weight 0.1 \
+  --prior-denoise-weight 0.5 \
+  --val-prior-sample-steps 100 \
+  --val-prior-sample-batches 4 \
   --amp-dtype bf16 \
   --save-every 5 \
   --seed 0

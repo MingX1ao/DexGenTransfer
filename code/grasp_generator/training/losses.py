@@ -16,8 +16,15 @@ class GraspGeneratorLoss:
     diffusion: torch.Tensor
     wrist_diffusion: torch.Tensor
     mano_diffusion: torch.Tensor
+    posterior_diffusion: torch.Tensor
+    posterior_wrist_diffusion: torch.Tensor
+    posterior_mano_diffusion: torch.Tensor
+    prior_diffusion: torch.Tensor
+    prior_wrist_diffusion: torch.Tensor
+    prior_mano_diffusion: torch.Tensor
     kl: torch.Tensor
     latent_alignment: torch.Tensor
+    latent_logvar_alignment: torch.Tensor
 
 
 def compute_grasp_generator_loss(
@@ -29,20 +36,28 @@ def compute_grasp_generator_loss(
     diffusion_weight: float = 0.0,
     kl_weight: float = 1e-3,
     latent_alignment_weight: float = 0.0,
+    latent_logvar_alignment_weight: float = 0.0,
+    prior_denoise_weight: float = 0.0,
     diffusion_noise: torch.Tensor | None = None,
 ) -> GraspGeneratorLoss:
     if diffusion_noise is None:
-        wrist = output.noise_prediction.sum() * 0.0
-        mano = output.noise_prediction.sum() * 0.0
+        posterior_wrist = output.noise_prediction.sum() * 0.0
+        posterior_mano = output.noise_prediction.sum() * 0.0
+        prior_wrist = output.prior_noise_prediction.sum() * 0.0
+        prior_mano = output.prior_noise_prediction.sum() * 0.0
     else:
         wrist_noise, mano_noise = torch.split(
             diffusion_noise,
             [batch["wrist_se3"].shape[-1], batch["mano_params"].shape[-1]],
             dim=-1,
         )
-        wrist = F.mse_loss(output.wrist_noise_prediction, wrist_noise)
-        mano = F.mse_loss(output.mano_noise_prediction, mano_noise)
-    diffusion = float(wrist_weight) * wrist + float(mano_weight) * mano
+        posterior_wrist = F.mse_loss(output.wrist_noise_prediction, wrist_noise)
+        posterior_mano = F.mse_loss(output.mano_noise_prediction, mano_noise)
+        prior_wrist = F.mse_loss(output.prior_wrist_noise_prediction, wrist_noise)
+        prior_mano = F.mse_loss(output.prior_mano_noise_prediction, mano_noise)
+    posterior_diffusion = float(wrist_weight) * posterior_wrist + float(mano_weight) * posterior_mano
+    prior_diffusion = float(wrist_weight) * prior_wrist + float(mano_weight) * prior_mano
+    diffusion = posterior_diffusion + float(prior_denoise_weight) * prior_diffusion
     kl = _gaussian_kl(
         output.posterior_mu,
         output.posterior_logvar,
@@ -50,20 +65,29 @@ def compute_grasp_generator_loss(
         output.prior_logvar,
     )
     latent_alignment = F.mse_loss(output.prior_mu, output.posterior_mu.detach())
+    latent_logvar_alignment = F.mse_loss(output.prior_logvar, output.posterior_logvar.detach())
     total = (
         float(diffusion_weight) * diffusion
         + float(kl_weight) * kl
         + float(latent_alignment_weight) * latent_alignment
+        + float(latent_logvar_alignment_weight) * latent_logvar_alignment
     )
     return GraspGeneratorLoss(
         total=total,
-        wrist=wrist,
-        mano=mano,
+        wrist=posterior_wrist,
+        mano=posterior_mano,
         diffusion=diffusion,
-        wrist_diffusion=wrist,
-        mano_diffusion=mano,
+        wrist_diffusion=posterior_wrist,
+        mano_diffusion=posterior_mano,
+        posterior_diffusion=posterior_diffusion,
+        posterior_wrist_diffusion=posterior_wrist,
+        posterior_mano_diffusion=posterior_mano,
+        prior_diffusion=prior_diffusion,
+        prior_wrist_diffusion=prior_wrist,
+        prior_mano_diffusion=prior_mano,
         kl=kl,
         latent_alignment=latent_alignment,
+        latent_logvar_alignment=latent_logvar_alignment,
     )
 
 
