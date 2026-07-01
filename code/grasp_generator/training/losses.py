@@ -11,17 +11,17 @@ from grasp_generator.models import GraspGeneratorOutput
 @dataclass(frozen=True)
 class GraspGeneratorLoss:
     total: torch.Tensor
-    wrist: torch.Tensor
-    mano: torch.Tensor
+    grasp_pose: torch.Tensor
+    hand_pose: torch.Tensor
     diffusion: torch.Tensor
-    wrist_diffusion: torch.Tensor
-    mano_diffusion: torch.Tensor
+    grasp_pose_diffusion: torch.Tensor
+    hand_pose_diffusion: torch.Tensor
     posterior_diffusion: torch.Tensor
-    posterior_wrist_diffusion: torch.Tensor
-    posterior_mano_diffusion: torch.Tensor
+    posterior_grasp_pose_diffusion: torch.Tensor
+    posterior_hand_pose_diffusion: torch.Tensor
     prior_diffusion: torch.Tensor
-    prior_wrist_diffusion: torch.Tensor
-    prior_mano_diffusion: torch.Tensor
+    prior_grasp_pose_diffusion: torch.Tensor
+    prior_hand_pose_diffusion: torch.Tensor
     kl: torch.Tensor
     latent_alignment: torch.Tensor
     latent_logvar_alignment: torch.Tensor
@@ -31,8 +31,8 @@ def compute_grasp_generator_loss(
     output: GraspGeneratorOutput,
     batch: dict[str, torch.Tensor],
     *,
-    wrist_weight: float = 1.0,
-    mano_weight: float = 1.0,
+    grasp_pose_weight: float = 1.0,
+    hand_pose_weight: float = 1.0,
     diffusion_weight: float = 0.0,
     kl_weight: float = 1e-3,
     latent_alignment_weight: float = 0.0,
@@ -41,22 +41,34 @@ def compute_grasp_generator_loss(
     diffusion_noise: torch.Tensor | None = None,
 ) -> GraspGeneratorLoss:
     if diffusion_noise is None:
-        posterior_wrist = output.noise_prediction.sum() * 0.0
-        posterior_mano = output.noise_prediction.sum() * 0.0
-        prior_wrist = output.prior_noise_prediction.sum() * 0.0
-        prior_mano = output.prior_noise_prediction.sum() * 0.0
+        posterior_grasp_pose = output.noise_prediction.sum() * 0.0
+        posterior_hand_pose = output.noise_prediction.sum() * 0.0
+        prior_grasp_pose = output.prior_noise_prediction.sum() * 0.0
+        prior_hand_pose = output.prior_noise_prediction.sum() * 0.0
     else:
-        wrist_noise, mano_noise = torch.split(
+        grasp_pose_noise, hand_pose_noise = torch.split(
             diffusion_noise,
-            [batch["wrist_translation"].shape[-1], batch["mano_params"].shape[-1]],
+            [batch["grasp_pose"].shape[-1], batch["hand_pose"].shape[-1]],
             dim=-1,
         )
-        posterior_wrist = F.mse_loss(output.wrist_noise_prediction, wrist_noise)
-        posterior_mano = F.mse_loss(output.mano_noise_prediction, mano_noise)
-        prior_wrist = F.mse_loss(output.prior_wrist_noise_prediction, wrist_noise)
-        prior_mano = F.mse_loss(output.prior_mano_noise_prediction, mano_noise)
-    posterior_diffusion = float(wrist_weight) * posterior_wrist + float(mano_weight) * posterior_mano
-    prior_diffusion = float(wrist_weight) * prior_wrist + float(mano_weight) * prior_mano
+        posterior_grasp_pose = F.mse_loss(
+            output.grasp_pose_noise_prediction,
+            grasp_pose_noise,
+        )
+        posterior_hand_pose = F.mse_loss(output.hand_pose_noise_prediction, hand_pose_noise)
+        prior_grasp_pose = F.mse_loss(
+            output.prior_grasp_pose_noise_prediction,
+            grasp_pose_noise,
+        )
+        prior_hand_pose = F.mse_loss(output.prior_hand_pose_noise_prediction, hand_pose_noise)
+    posterior_diffusion = (
+        float(grasp_pose_weight) * posterior_grasp_pose
+        + float(hand_pose_weight) * posterior_hand_pose
+    )
+    prior_diffusion = (
+        float(grasp_pose_weight) * prior_grasp_pose
+        + float(hand_pose_weight) * prior_hand_pose
+    )
     diffusion = posterior_diffusion + float(prior_denoise_weight) * prior_diffusion
     kl = _gaussian_kl(
         output.posterior_mu,
@@ -74,17 +86,17 @@ def compute_grasp_generator_loss(
     )
     return GraspGeneratorLoss(
         total=total,
-        wrist=posterior_wrist,
-        mano=posterior_mano,
+        grasp_pose=posterior_grasp_pose,
+        hand_pose=posterior_hand_pose,
         diffusion=diffusion,
-        wrist_diffusion=posterior_wrist,
-        mano_diffusion=posterior_mano,
+        grasp_pose_diffusion=posterior_grasp_pose,
+        hand_pose_diffusion=posterior_hand_pose,
         posterior_diffusion=posterior_diffusion,
-        posterior_wrist_diffusion=posterior_wrist,
-        posterior_mano_diffusion=posterior_mano,
+        posterior_grasp_pose_diffusion=posterior_grasp_pose,
+        posterior_hand_pose_diffusion=posterior_hand_pose,
         prior_diffusion=prior_diffusion,
-        prior_wrist_diffusion=prior_wrist,
-        prior_mano_diffusion=prior_mano,
+        prior_grasp_pose_diffusion=prior_grasp_pose,
+        prior_hand_pose_diffusion=prior_hand_pose,
         kl=kl,
         latent_alignment=latent_alignment,
         latent_logvar_alignment=latent_logvar_alignment,

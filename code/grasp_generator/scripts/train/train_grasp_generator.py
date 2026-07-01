@@ -53,16 +53,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument(
-        "--wrist-weight",
+        "--grasp-pose-weight",
         type=float,
         default=5.0,
-        help="Relative weight for MANO wrist-joint translation diffusion noise loss.",
+        help="Relative weight for wrist translation + MANO global orient diffusion noise loss.",
     )
     parser.add_argument(
-        "--mano-weight",
+        "--hand-pose-weight",
         type=float,
         default=1.0,
-        help="Relative weight for MANO pose diffusion noise loss.",
+        help="Relative weight for 45D MANO hand pose diffusion noise loss.",
     )
     parser.add_argument("--diffusion-weight", type=float, default=1.0)
     parser.add_argument("--kl-weight", type=float, default=1.0)
@@ -371,8 +371,8 @@ def train_one_epoch(
             loss = compute_grasp_generator_loss(
                 output,
                 batch,
-                wrist_weight=args.wrist_weight,
-                mano_weight=args.mano_weight,
+                grasp_pose_weight=args.grasp_pose_weight,
+                hand_pose_weight=args.hand_pose_weight,
                 diffusion_weight=args.diffusion_weight,
                 kl_weight=args.kl_weight,
                 latent_alignment_weight=args.latent_alignment_weight,
@@ -389,17 +389,17 @@ def train_one_epoch(
             optimizer.step()
         ema.update(_unwrap_model(model))
         stats.update("loss", loss.total, weight=batch_size)
-        stats.update("wrist_loss", loss.wrist, weight=batch_size)
-        stats.update("mano_loss", loss.mano, weight=batch_size)
+        stats.update("grasp_pose_loss", loss.grasp_pose, weight=batch_size)
+        stats.update("hand_pose_loss", loss.hand_pose, weight=batch_size)
         stats.update("diffusion_loss", loss.diffusion, weight=batch_size)
-        stats.update("wrist_diffusion_loss", loss.wrist_diffusion, weight=batch_size)
-        stats.update("mano_diffusion_loss", loss.mano_diffusion, weight=batch_size)
+        stats.update("grasp_pose_diffusion_loss", loss.grasp_pose_diffusion, weight=batch_size)
+        stats.update("hand_pose_diffusion_loss", loss.hand_pose_diffusion, weight=batch_size)
         stats.update("posterior_denoise_loss", loss.posterior_diffusion, weight=batch_size)
-        stats.update("posterior_denoise_wrist_loss", loss.posterior_wrist_diffusion, weight=batch_size)
-        stats.update("posterior_denoise_mano_loss", loss.posterior_mano_diffusion, weight=batch_size)
+        stats.update("posterior_denoise_grasp_pose_loss", loss.posterior_grasp_pose_diffusion, weight=batch_size)
+        stats.update("posterior_denoise_hand_pose_loss", loss.posterior_hand_pose_diffusion, weight=batch_size)
         stats.update("prior_denoise_loss", loss.prior_diffusion, weight=batch_size)
-        stats.update("prior_denoise_wrist_loss", loss.prior_wrist_diffusion, weight=batch_size)
-        stats.update("prior_denoise_mano_loss", loss.prior_mano_diffusion, weight=batch_size)
+        stats.update("prior_denoise_grasp_pose_loss", loss.prior_grasp_pose_diffusion, weight=batch_size)
+        stats.update("prior_denoise_hand_pose_loss", loss.prior_hand_pose_diffusion, weight=batch_size)
         stats.update("kl_loss", loss.kl, weight=batch_size)
         stats.update("latent_alignment_loss", loss.latent_alignment, weight=batch_size)
         stats.update("latent_logvar_alignment_loss", loss.latent_logvar_alignment, weight=batch_size)
@@ -450,8 +450,8 @@ def evaluate(
                 loss = compute_grasp_generator_loss(
                     output,
                     batch,
-                    wrist_weight=args.wrist_weight,
-                    mano_weight=args.mano_weight,
+                    grasp_pose_weight=args.grasp_pose_weight,
+                    hand_pose_weight=args.hand_pose_weight,
                     diffusion_weight=args.diffusion_weight,
                     kl_weight=args.kl_weight,
                     latent_alignment_weight=args.latent_alignment_weight,
@@ -460,17 +460,17 @@ def evaluate(
                     diffusion_noise=diffusion_noise,
                 )
             stats.update("loss", loss.total, weight=batch_size)
-            stats.update("wrist_loss", loss.wrist, weight=batch_size)
-            stats.update("mano_loss", loss.mano, weight=batch_size)
+            stats.update("grasp_pose_loss", loss.grasp_pose, weight=batch_size)
+            stats.update("hand_pose_loss", loss.hand_pose, weight=batch_size)
             stats.update("diffusion_loss", loss.diffusion, weight=batch_size)
-            stats.update("wrist_diffusion_loss", loss.wrist_diffusion, weight=batch_size)
-            stats.update("mano_diffusion_loss", loss.mano_diffusion, weight=batch_size)
+            stats.update("grasp_pose_diffusion_loss", loss.grasp_pose_diffusion, weight=batch_size)
+            stats.update("hand_pose_diffusion_loss", loss.hand_pose_diffusion, weight=batch_size)
             stats.update("posterior_denoise_loss", loss.posterior_diffusion, weight=batch_size)
-            stats.update("posterior_denoise_wrist_loss", loss.posterior_wrist_diffusion, weight=batch_size)
-            stats.update("posterior_denoise_mano_loss", loss.posterior_mano_diffusion, weight=batch_size)
+            stats.update("posterior_denoise_grasp_pose_loss", loss.posterior_grasp_pose_diffusion, weight=batch_size)
+            stats.update("posterior_denoise_hand_pose_loss", loss.posterior_hand_pose_diffusion, weight=batch_size)
             stats.update("prior_denoise_loss", loss.prior_diffusion, weight=batch_size)
-            stats.update("prior_denoise_wrist_loss", loss.prior_wrist_diffusion, weight=batch_size)
-            stats.update("prior_denoise_mano_loss", loss.prior_mano_diffusion, weight=batch_size)
+            stats.update("prior_denoise_grasp_pose_loss", loss.prior_grasp_pose_diffusion, weight=batch_size)
+            stats.update("prior_denoise_hand_pose_loss", loss.prior_hand_pose_diffusion, weight=batch_size)
             stats.update("kl_loss", loss.kl, weight=batch_size)
             stats.update("latent_alignment_loss", loss.latent_alignment, weight=batch_size)
             stats.update("latent_logvar_alignment_loss", loss.latent_logvar_alignment, weight=batch_size)
@@ -505,9 +505,9 @@ def evaluate(
                 prior_batches_done += 1
     stats.reduce(device=device, distributed=distributed)
     metrics = stats.metrics(prefix="val")
-    if "val_prior_mano_mse" in metrics and "val_prior_wrist_mse" in metrics:
+    if "val_prior_combined_pose_mse" in metrics and "val_prior_wrist_mse" in metrics:
         metrics["val_prior_selection_score"] = (
-            metrics["val_prior_mano_mse"] + metrics["val_prior_wrist_mse"]
+            metrics["val_prior_combined_pose_mse"] + metrics["val_prior_wrist_mse"]
         )
     else:
         metrics["val_prior_selection_score"] = metrics.get("val_loss", float("inf"))
@@ -551,23 +551,25 @@ def compute_sample_metrics(
     prefix: str,
 ) -> dict[str, torch.Tensor]:
     wrist_error = output.wrist_translation - batch["wrist_translation"]
-    mano_error = output.mano_params - batch["mano_params"]
+    orient_error = output.mano_orient - batch["mano_orient"]
+    hand_pose_error = output.hand_pose - batch["hand_pose"]
+    combined_pose_error = torch.cat([orient_error, hand_pose_error], dim=-1)
     translation_error_m = wrist_error * 0.2
-    mano_rmse = mano_error.square().mean().sqrt()
-    mano_finger_error = mano_error[:, 3:]
-    mano_finger_rmse = mano_finger_error.square().mean().sqrt()
-    mano_global_orient_error = mano_error[:, :3]
-    mano_global_orient_rmse = mano_global_orient_error.square().mean().sqrt()
+    combined_pose_rmse = combined_pose_error.square().mean().sqrt()
+    hand_pose_rmse = hand_pose_error.square().mean().sqrt()
+    mano_orient_rmse = orient_error.square().mean().sqrt()
     return {
         f"{prefix}_wrist_mse": wrist_error.square().mean(),
         f"{prefix}_wrist_translation_rmse_m": translation_error_m.square().sum(dim=-1).sqrt().mean(),
-        f"{prefix}_mano_mse": mano_error.square().mean(),
-        f"{prefix}_mano_rmse_rad": mano_rmse * torch.pi,
-        f"{prefix}_mano_rmse_deg": mano_rmse * 180.0,
-        f"{prefix}_mano_global_orient_rmse_rad": mano_global_orient_rmse * torch.pi,
-        f"{prefix}_mano_global_orient_rmse_deg": mano_global_orient_rmse * 180.0,
-        f"{prefix}_mano_finger_rmse_rad": mano_finger_rmse * torch.pi,
-        f"{prefix}_mano_finger_rmse_deg": mano_finger_rmse * 180.0,
+        f"{prefix}_mano_orient_mse": orient_error.square().mean(),
+        f"{prefix}_hand_pose_mse": hand_pose_error.square().mean(),
+        f"{prefix}_combined_pose_mse": combined_pose_error.square().mean(),
+        f"{prefix}_combined_pose_rmse_rad": combined_pose_rmse * torch.pi,
+        f"{prefix}_combined_pose_rmse_deg": combined_pose_rmse * 180.0,
+        f"{prefix}_mano_orient_rmse_rad": mano_orient_rmse * torch.pi,
+        f"{prefix}_mano_orient_rmse_deg": mano_orient_rmse * 180.0,
+        f"{prefix}_hand_pose_rmse_rad": hand_pose_rmse * torch.pi,
+        f"{prefix}_hand_pose_rmse_deg": hand_pose_rmse * 180.0,
     }
 
 
@@ -743,6 +745,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--learning-rate must be positive")
     if args.weight_decay < 0.0:
         raise ValueError("--weight-decay must be non-negative")
+    if args.grasp_pose_weight < 0.0 or args.hand_pose_weight < 0.0:
+        raise ValueError("loss weights must be non-negative")
     if args.kl_weight < 0.0:
         raise ValueError("--kl-weight must be non-negative")
     if args.latent_alignment_weight < 0.0:

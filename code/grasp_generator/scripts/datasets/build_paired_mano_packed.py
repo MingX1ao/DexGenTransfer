@@ -105,9 +105,9 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
     _merge_metadata_parts(results, output_root / "metadata.jsonl")
 
     metadata = {
-        "dataset_format": "grasp_generator_paired_mano_packed_v2",
+        "dataset_format": "grasp_generator_paired_mano_packed_v3",
         "storage": "npy_memmap",
-        "target_schema": "wrist_joint_translation_3d_plus_mano_pose_48d",
+        "target_schema": "grasp_pose_6d_gripper_wrist_translation_plus_mano_orient_and_hand_pose_45d",
         "partial_root": args.partial_root.resolve().as_posix(),
         "full_root": args.full_root.resolve().as_posix(),
         "mano_root": args.mano_root.resolve().as_posix(),

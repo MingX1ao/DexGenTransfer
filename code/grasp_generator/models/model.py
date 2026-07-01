@@ -21,14 +21,16 @@ class GraspGeneratorOutput:
     prior_mu: torch.Tensor
     prior_logvar: torch.Tensor
     grasp_target: torch.Tensor
-    mano_params: torch.Tensor
+    grasp_pose: torch.Tensor
+    hand_pose: torch.Tensor
     wrist_translation: torch.Tensor
+    mano_orient: torch.Tensor
     noise_prediction: torch.Tensor
-    wrist_noise_prediction: torch.Tensor
-    mano_noise_prediction: torch.Tensor
+    grasp_pose_noise_prediction: torch.Tensor
+    hand_pose_noise_prediction: torch.Tensor
     prior_noise_prediction: torch.Tensor
-    prior_wrist_noise_prediction: torch.Tensor
-    prior_mano_noise_prediction: torch.Tensor
+    prior_grasp_pose_noise_prediction: torch.Tensor
+    prior_hand_pose_noise_prediction: torch.Tensor
 
 
 class GraspGeneratorModel(nn.Module):
@@ -38,8 +40,8 @@ class GraspGeneratorModel(nn.Module):
         point_dim: int = 3,
         feature_dim: int = 384,
         latent_dim: int = 128,
-        wrist_dim: int = 3,
-        mano_param_dim: int = 48,
+        grasp_pose_dim: int = 6,
+        hand_pose_dim: int = 45,
         posterior_conditioning: str = "target_film",
         freeze_backbone: bool = False,
     ) -> None:
@@ -52,7 +54,7 @@ class GraspGeneratorModel(nn.Module):
             point_dim=point_dim,
             latent_input_dim=feature_dim,
         )
-        grasp_target_dim = wrist_dim + mano_param_dim
+        grasp_target_dim = grasp_pose_dim + hand_pose_dim
         self.posterior_encoder = PosteriorEncoder(
             feature_dim=feature_dim,
             grasp_target_dim=grasp_target_dim,
@@ -66,8 +68,8 @@ class GraspGeneratorModel(nn.Module):
         self.decoder = GraspDiffusionDecoder(
             condition_dim=feature_dim,
             latent_dim=latent_dim,
-            wrist_dim=wrist_dim,
-            mano_param_dim=mano_param_dim,
+            grasp_pose_dim=grasp_pose_dim,
+            hand_pose_dim=hand_pose_dim,
         )
         self.latent_dim = latent_dim
         self.posterior_conditioning = posterior_conditioning
@@ -111,11 +113,7 @@ class GraspGeneratorModel(nn.Module):
             timesteps,
             noisy_grasp_target=noisy_grasp_target,
         )
-        wrist_translation, mano_params = torch.split(
-            grasp_target,
-            [self.decoder.wrist_dim, self.decoder.mano_param_dim],
-            dim=-1,
-        )
+        target_parts = self._split_grasp_target(grasp_target)
         return GraspGeneratorOutput(
             latent=posterior.latent,
             condition_feature=partial_encoded.latent_input,
@@ -125,14 +123,16 @@ class GraspGeneratorModel(nn.Module):
             prior_mu=prior.mu,
             prior_logvar=prior.logvar,
             grasp_target=grasp_target,
-            mano_params=mano_params,
-            wrist_translation=wrist_translation,
+            grasp_pose=target_parts["grasp_pose"],
+            hand_pose=target_parts["hand_pose"],
+            wrist_translation=target_parts["wrist_translation"],
+            mano_orient=target_parts["mano_orient"],
             noise_prediction=posterior_decoded.noise_prediction,
-            wrist_noise_prediction=posterior_decoded.wrist_noise_prediction,
-            mano_noise_prediction=posterior_decoded.mano_noise_prediction,
+            grasp_pose_noise_prediction=posterior_decoded.grasp_pose_noise_prediction,
+            hand_pose_noise_prediction=posterior_decoded.hand_pose_noise_prediction,
             prior_noise_prediction=prior_decoded.noise_prediction,
-            prior_wrist_noise_prediction=prior_decoded.wrist_noise_prediction,
-            prior_mano_noise_prediction=prior_decoded.mano_noise_prediction,
+            prior_grasp_pose_noise_prediction=prior_decoded.grasp_pose_noise_prediction,
+            prior_hand_pose_noise_prediction=prior_decoded.hand_pose_noise_prediction,
         )
 
     @torch.no_grad()
@@ -156,11 +156,7 @@ class GraspGeneratorModel(nn.Module):
             latent=latent,
             diffusion_schedule=diffusion_schedule,
         )
-        wrist_translation, mano_params = torch.split(
-            grasp,
-            [self.decoder.wrist_dim, self.decoder.mano_param_dim],
-            dim=-1,
-        )
+        target_parts = self._split_grasp_target(grasp)
         empty = torch.empty(
             0,
             dtype=partial_points.dtype,
@@ -175,14 +171,16 @@ class GraspGeneratorModel(nn.Module):
             prior_mu=prior.mu,
             prior_logvar=prior.logvar,
             grasp_target=grasp,
-            mano_params=mano_params,
-            wrist_translation=wrist_translation,
+            grasp_pose=target_parts["grasp_pose"],
+            hand_pose=target_parts["hand_pose"],
+            wrist_translation=target_parts["wrist_translation"],
+            mano_orient=target_parts["mano_orient"],
             noise_prediction=final_decoded.noise_prediction,
-            wrist_noise_prediction=final_decoded.wrist_noise_prediction,
-            mano_noise_prediction=final_decoded.mano_noise_prediction,
+            grasp_pose_noise_prediction=final_decoded.grasp_pose_noise_prediction,
+            hand_pose_noise_prediction=final_decoded.hand_pose_noise_prediction,
             prior_noise_prediction=final_decoded.noise_prediction,
-            prior_wrist_noise_prediction=final_decoded.wrist_noise_prediction,
-            prior_mano_noise_prediction=final_decoded.mano_noise_prediction,
+            prior_grasp_pose_noise_prediction=final_decoded.grasp_pose_noise_prediction,
+            prior_hand_pose_noise_prediction=final_decoded.hand_pose_noise_prediction,
         )
 
     @torch.no_grad()
@@ -213,11 +211,7 @@ class GraspGeneratorModel(nn.Module):
             latent=posterior.latent,
             diffusion_schedule=diffusion_schedule,
         )
-        wrist_translation, mano_params = torch.split(
-            grasp,
-            [self.decoder.wrist_dim, self.decoder.mano_param_dim],
-            dim=-1,
-        )
+        target_parts = self._split_grasp_target(grasp)
         return GraspGeneratorOutput(
             latent=posterior.latent,
             condition_feature=partial_encoded.latent_input,
@@ -227,15 +221,31 @@ class GraspGeneratorModel(nn.Module):
             prior_mu=prior.mu,
             prior_logvar=prior.logvar,
             grasp_target=grasp,
-            mano_params=mano_params,
-            wrist_translation=wrist_translation,
+            grasp_pose=target_parts["grasp_pose"],
+            hand_pose=target_parts["hand_pose"],
+            wrist_translation=target_parts["wrist_translation"],
+            mano_orient=target_parts["mano_orient"],
             noise_prediction=final_decoded.noise_prediction,
-            wrist_noise_prediction=final_decoded.wrist_noise_prediction,
-            mano_noise_prediction=final_decoded.mano_noise_prediction,
+            grasp_pose_noise_prediction=final_decoded.grasp_pose_noise_prediction,
+            hand_pose_noise_prediction=final_decoded.hand_pose_noise_prediction,
             prior_noise_prediction=final_decoded.noise_prediction,
-            prior_wrist_noise_prediction=final_decoded.wrist_noise_prediction,
-            prior_mano_noise_prediction=final_decoded.mano_noise_prediction,
+            prior_grasp_pose_noise_prediction=final_decoded.grasp_pose_noise_prediction,
+            prior_hand_pose_noise_prediction=final_decoded.hand_pose_noise_prediction,
         )
+
+    def _split_grasp_target(self, grasp_target: torch.Tensor) -> dict[str, torch.Tensor]:
+        grasp_pose, hand_pose = torch.split(
+            grasp_target,
+            [self.decoder.grasp_pose_dim, self.decoder.hand_pose_dim],
+            dim=-1,
+        )
+        wrist_translation, mano_orient = torch.split(grasp_pose, [3, 3], dim=-1)
+        return {
+            "grasp_pose": grasp_pose,
+            "hand_pose": hand_pose,
+            "wrist_translation": wrist_translation,
+            "mano_orient": mano_orient,
+        }
 
     def _posterior_grasp_target(self, grasp_target: torch.Tensor) -> torch.Tensor | None:
         if self.posterior_conditioning == "target_film":

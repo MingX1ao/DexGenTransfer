@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 import torch
 from torch.utils.data import Dataset
 
@@ -142,10 +143,15 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
             ).reshape(3)
             mano_pose = np.asarray(mano_sample["mano_pose"], dtype=np.float32).reshape(48)
             mano_betas = np.asarray(mano_sample["mano_betas"], dtype=np.float32).reshape(10)
+        mano_global_orient_gripper = _mano_global_orient_in_gripper_frame(
+            object_t_gripper=object_t_gripper,
+            mano_global_orient_object=mano_global_orient,
+        )
+        mano_hand_pose = mano_pose[3:].astype(np.float32)
 
         mano_wrist_translation_object = self._mano_wrist_translation_object(
             mano_global_orient=mano_global_orient,
-            mano_hand_pose=mano_pose[3:],
+            mano_hand_pose=mano_hand_pose,
             mano_betas=mano_betas,
             mano_root_translation=mano_root_translation,
         )
@@ -156,27 +162,37 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
         full_points = _transform_points(_invert_transform(object_t_gripper), full_points_object)
         partial_points_raw = partial_points
         full_points_raw = full_points
-        mano_pose_raw = mano_pose
+        grasp_pose_raw = np.concatenate(
+            [wrist_translation_raw, mano_global_orient_gripper],
+            axis=0,
+        ).astype(np.float32)
+        hand_pose_raw = mano_hand_pose
         hand_target_raw = hand_target
 
         partial_points = self.normalizer.normalize_points(partial_points_raw)
         full_points = self.normalizer.normalize_points(full_points_raw)
         wrist_translation = self.normalizer.normalize_wrist_translation(wrist_translation_raw)
-        mano_pose = self.normalizer.normalize_mano_pose(mano_pose_raw)
+        mano_orient = self.normalizer.normalize_mano_pose(mano_global_orient_gripper)
+        grasp_pose = np.concatenate([wrist_translation, mano_orient], axis=0).astype(np.float32)
+        hand_pose = self.normalizer.normalize_mano_pose(hand_pose_raw)
         hand_target = self.normalizer.normalize_hand_target(hand_target_raw)
-        grasp_target = np.concatenate([wrist_translation, mano_pose], axis=0).astype(np.float32)
+        grasp_target = np.concatenate([grasp_pose, hand_pose], axis=0).astype(np.float32)
         return {
             "partial_points": _float_tensor(partial_points),
             "full_points": _float_tensor(full_points),
             "wrist_translation": _float_tensor(wrist_translation),
-            "mano_params": _float_tensor(mano_pose),
+            "mano_orient": _float_tensor(mano_orient),
+            "grasp_pose": _float_tensor(grasp_pose),
+            "hand_pose": _float_tensor(hand_pose),
             "mano_betas": _float_tensor(mano_betas),
             "grasp_target": _float_tensor(grasp_target),
             "hand_target": _float_tensor(hand_target),
             "partial_points_raw": _float_tensor(partial_points_raw),
             "full_points_raw": _float_tensor(full_points_raw),
             "wrist_translation_raw": _float_tensor(wrist_translation_raw),
-            "mano_params_raw": _float_tensor(mano_pose_raw),
+            "mano_orient_raw": _float_tensor(mano_global_orient_gripper),
+            "grasp_pose_raw": _float_tensor(grasp_pose_raw),
+            "hand_pose_raw": _float_tensor(hand_pose_raw),
             "hand_target_raw": _float_tensor(hand_target_raw),
             "scale": _float_tensor(scale),
             "object_code": spec.object_code,
@@ -270,6 +286,21 @@ def _invert_transform(transform: np.ndarray) -> np.ndarray:
     inverse[:3, :3] = transform[:3, :3].T
     inverse[:3, 3] = -inverse[:3, :3] @ transform[:3, 3]
     return inverse
+
+
+def _mano_global_orient_in_gripper_frame(
+    *,
+    object_t_gripper: np.ndarray,
+    mano_global_orient_object: np.ndarray,
+) -> np.ndarray:
+    object_t_gripper = np.asarray(object_t_gripper, dtype=np.float32).reshape(4, 4)
+    object_r_gripper = object_t_gripper[:3, :3]
+    gripper_r_object = object_r_gripper.T
+    object_r_mano = Rotation.from_rotvec(
+        np.asarray(mano_global_orient_object, dtype=np.float32).reshape(3)
+    ).as_matrix().astype(np.float32)
+    gripper_r_mano = gripper_r_object @ object_r_mano
+    return Rotation.from_matrix(gripper_r_mano).as_rotvec().astype(np.float32)
 
 
 def _transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:

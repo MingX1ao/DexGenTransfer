@@ -102,7 +102,7 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --mano-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano \
   --mano-asset-root data/HandsAndObejects/mano \
   --mano-side right \
-  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed_v2 \
+  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed_v3 \
   --num-workers 16 \
   --chunk-size 4096 \
   --overwrite
@@ -111,16 +111,16 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
 Use `--num-workers 8` if Ceph is saturated; try `24` only if IO remains healthy.
 `--chunk-size` controls how many consecutive samples each packing job handles.
 
-Convert an existing packed v1 dataset to packed v2 without rereading point
-cloud arrays. This reuses unchanged `.npy` arrays and recomputes only the MANO
-wrist-joint translation target plus the concatenated grasp target:
+Convert an existing packed v1 dataset to packed v3 without rereading point
+cloud arrays. This reuses unchanged `.npy` arrays and recomputes the MANO
+wrist-joint translation, gripper-frame MANO orient, and concatenated targets:
 
 ```bash
 cd /data/home/wjh/Gripper-Hand-Adapter
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.datasets.convert_packed_mano_v1_to_v2 \
   --input-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed \
-  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed_v2 \
+  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed_v3 \
   --mano-asset-root data/HandsAndObejects/mano \
   --mano-side right \
   --batch-size 4096 \
@@ -136,7 +136,7 @@ Preferred full training command:
 cd /data/home/wjh/Gripper-Hand-Adapter
 OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   -m grasp_generator.scripts.train.train_grasp_generator \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed_v2 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed_v3 \
   --output-root outputs/grasp_generator/train_grasp_generator_packed \
   --batch-size 128 \
   --num-workers 8 \
@@ -200,8 +200,9 @@ Export model predictions for validation. Each sample directory contains:
 - `metadata.json`
 
 Use checkpoints trained with the current 51D target schema
-`wrist_translation(3) + mano_pose(48)`. Older 57D `wrist_se3 + mano_pose`
-checkpoints are not compatible with this export script.
+`grasp_pose(6) + hand_pose(45)`, where `grasp_pose` is
+`wrist_translation(3) + mano_orient(3)` in gripper frame. Older 57D
+`wrist_se3 + mano_pose` checkpoints are not compatible with this export script.
 
 ```bash
 cd /data/home/wjh/Gripper-Hand-Adapter

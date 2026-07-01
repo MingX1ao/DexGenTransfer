@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 from numpy.lib.format import open_memmap
+from scipy.spatial.transform import Rotation
 import torch
 from tqdm import tqdm
 
@@ -19,30 +20,31 @@ from grasp_generator.retargeting.mano_model import create_mano_model_quietly
 UNCHANGED_FLOAT_KEYS = (
     "partial_points",
     "full_points",
-    "mano_params",
     "mano_betas",
     "hand_target",
     "scale",
 )
 UNCHANGED_INT_KEYS = ("grasp_index",)
-V2_FLOAT_KEYS = (
+V3_FLOAT_KEYS = (
     "partial_points",
     "full_points",
     "wrist_translation",
-    "mano_params",
+    "mano_orient",
+    "grasp_pose",
+    "hand_pose",
     "mano_betas",
     "grasp_target",
     "hand_target",
     "scale",
 )
-V2_INT_KEYS = ("grasp_index",)
+V3_INT_KEYS = ("grasp_index",)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Convert packed MANO v1 arrays to v2 by reusing large arrays and "
-            "recomputing only MANO wrist-joint translation targets."
+            "Convert packed MANO v1 arrays to v3 by reusing large arrays and "
+            "recomputing wrist-joint translation plus gripper-frame MANO orient targets."
         )
     )
     parser.add_argument("--input-root", type=Path, required=True)
@@ -98,18 +100,38 @@ def convert_dataset(args: argparse.Namespace) -> dict[str, Any]:
         copy_mode=str(args.copy_mode),
     )
     old_wrist = np.load(arrays_in / "wrist_se3.npy", mmap_mode="r")
-    mano_params = np.load(arrays_in / "mano_params.npy", mmap_mode="r")
+    mano_params_in = np.load(arrays_in / "mano_params.npy", mmap_mode="r")
     mano_betas = np.load(arrays_in / "mano_betas.npy", mmap_mode="r")
     if old_wrist.shape != (input_num_samples, 9):
         raise ValueError(f"expected wrist_se3 shape {(input_num_samples, 9)}, got {old_wrist.shape}")
-    if mano_params.shape != (input_num_samples, 48):
-        raise ValueError(f"expected mano_params shape {(input_num_samples, 48)}, got {mano_params.shape}")
+    if mano_params_in.shape != (input_num_samples, 48):
+        raise ValueError(
+            f"expected mano_params shape {(input_num_samples, 48)}, got {mano_params_in.shape}"
+        )
 
     wrist_translation = open_memmap(
         arrays_out / "wrist_translation.npy",
         mode="w+",
         dtype=np.float32,
         shape=(num_samples, 3),
+    )
+    mano_orient = open_memmap(
+        arrays_out / "mano_orient.npy",
+        mode="w+",
+        dtype=np.float32,
+        shape=(num_samples, 3),
+    )
+    grasp_pose = open_memmap(
+        arrays_out / "grasp_pose.npy",
+        mode="w+",
+        dtype=np.float32,
+        shape=(num_samples, 6),
+    )
+    hand_pose = open_memmap(
+        arrays_out / "hand_pose.npy",
+        mode="w+",
+        dtype=np.float32,
+        shape=(num_samples, 45),
     )
     grasp_target = open_memmap(
         arrays_out / "grasp_target.npy",
@@ -134,7 +156,7 @@ def convert_dataset(args: argparse.Namespace) -> dict[str, Any]:
         old_wrist_raw = np.asarray(old_wrist[start:end], dtype=np.float32).copy()
         old_wrist_raw[:, :3] *= np.float32(normalizer.wrist_translation_scale_m)
         mano_pose_raw = normalizer.denormalize_mano_pose(
-            np.asarray(mano_params[start:end], dtype=np.float32)
+            np.asarray(mano_params_in[start:end], dtype=np.float32)
         ).copy()
         betas = np.asarray(mano_betas[start:end], dtype=np.float32).copy()
         offset_object = _mano_wrist_offset_object(
@@ -155,23 +177,33 @@ def convert_dataset(args: argparse.Namespace) -> dict[str, Any]:
         wrist_norm = (wrist_raw / np.float32(normalizer.wrist_translation_scale_m)).astype(
             np.float32
         )
+        mano_orient_raw = Rotation.from_matrix(gripper_r_mano).as_rotvec().astype(np.float32)
+        mano_orient_norm = normalizer.normalize_mano_pose(mano_orient_raw).astype(np.float32)
+        hand_pose_norm = np.asarray(mano_params_in[start:end, 3:], dtype=np.float32)
         wrist_translation[start:end] = wrist_norm
-        grasp_target[start:end, :3] = wrist_norm
-        grasp_target[start:end, 3:] = mano_params[start:end]
+        mano_orient[start:end] = mano_orient_norm
+        grasp_pose[start:end, :3] = wrist_norm
+        grasp_pose[start:end, 3:] = mano_orient_norm
+        hand_pose[start:end] = hand_pose_norm
+        grasp_target[start:end, :6] = grasp_pose[start:end]
+        grasp_target[start:end, 6:] = hand_pose_norm
 
     wrist_translation.flush()
+    mano_orient.flush()
+    grasp_pose.flush()
+    hand_pose.flush()
     grasp_target.flush()
     _reuse_metadata(input_root=input_root, output_root=output_root, copy_mode=str(args.copy_mode))
     output_metadata = {
         **metadata,
-        "dataset_format": "grasp_generator_paired_mano_packed_v2",
-        "target_schema": "wrist_joint_translation_3d_plus_mano_pose_48d",
+        "dataset_format": "grasp_generator_paired_mano_packed_v3",
+        "target_schema": "grasp_pose_6d_gripper_wrist_translation_plus_mano_orient_and_hand_pose_45d",
         "converted_from": input_root.as_posix(),
         "num_samples": num_samples,
         "mano_asset_root": args.mano_asset_root.resolve().as_posix(),
         "mano_side": str(args.mano_side),
-        "float_keys": list(V2_FLOAT_KEYS),
-        "int_keys": list(V2_INT_KEYS),
+        "float_keys": list(V3_FLOAT_KEYS),
+        "int_keys": list(V3_INT_KEYS),
     }
     _write_json(output_root / "dataset.json", output_metadata)
     return output_metadata

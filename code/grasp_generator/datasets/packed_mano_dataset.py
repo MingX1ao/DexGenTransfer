@@ -15,7 +15,9 @@ FLOAT_KEYS = (
     "partial_points",
     "full_points",
     "wrist_translation",
-    "mano_params",
+    "mano_orient",
+    "grasp_pose",
+    "hand_pose",
     "mano_betas",
     "grasp_target",
     "hand_target",
@@ -35,7 +37,7 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
     ) -> None:
         self.dataset_root = Path(dataset_root)
         self.metadata = _read_json(self.dataset_root / "dataset.json")
-        if str(self.metadata["dataset_format"]) != "grasp_generator_paired_mano_packed_v2":
+        if str(self.metadata["dataset_format"]) != "grasp_generator_paired_mano_packed_v3":
             raise ValueError(f"unsupported packed dataset: {self.metadata['dataset_format']}")
         self.normalizer = GraspDataNormalizer(
             **{
@@ -66,7 +68,9 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
             "partial_points": _float_tensor(arrays["partial_points"][index]),
             "full_points": _float_tensor(arrays["full_points"][index]),
             "wrist_translation": _float_tensor(arrays["wrist_translation"][index]),
-            "mano_params": _float_tensor(arrays["mano_params"][index]),
+            "mano_orient": _float_tensor(arrays["mano_orient"][index]),
+            "grasp_pose": _float_tensor(arrays["grasp_pose"][index]),
+            "hand_pose": _float_tensor(arrays["hand_pose"][index]),
             "mano_betas": _float_tensor(arrays["mano_betas"][index]),
             "grasp_target": _float_tensor(arrays["grasp_target"][index]),
             "hand_target": _float_tensor(arrays["hand_target"][index]),
