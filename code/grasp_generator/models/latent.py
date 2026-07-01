@@ -53,9 +53,10 @@ class PosteriorEncoder(nn.Module):
         self,
         *,
         feature_dim: int = 384,
-        grasp_target_dim: int = 57,
+        grasp_target_dim: int = 51,
         latent_dim: int = 128,
         hidden_dims: tuple[int, ...] = (512, 256),
+        conditioning: str = "target_film",
     ) -> None:
         super().__init__()
         if feature_dim <= 0:
@@ -66,10 +67,16 @@ class PosteriorEncoder(nn.Module):
             raise ValueError("latent_dim must be positive")
         if not hidden_dims:
             raise ValueError("hidden_dims must not be empty")
+        if conditioning not in ("target_film", "full_feature_only"):
+            raise ValueError("conditioning must be 'target_film' or 'full_feature_only'")
         self.feature_dim = feature_dim
         self.grasp_target_dim = grasp_target_dim
         self.latent_dim = latent_dim
-        self.film = nn.Linear(grasp_target_dim, feature_dim * 2)
+        self.conditioning = conditioning
+        if self.conditioning == "target_film":
+            self.film = nn.Linear(grasp_target_dim, feature_dim * 2)
+        else:
+            self.film = None
         self.net = _MLP(feature_dim, hidden_dims)
         self.mu_head = nn.Linear(hidden_dims[-1], latent_dim)
         self.logvar_head = nn.Linear(hidden_dims[-1], latent_dim)
@@ -78,13 +85,20 @@ class PosteriorEncoder(nn.Module):
         self,
         *,
         full_feature: torch.Tensor,
-        grasp_target: torch.Tensor,
+        grasp_target: torch.Tensor | None = None,
         sample_latent: bool = True,
     ) -> PosteriorOutput:
         _validate_2d("full_feature", full_feature, self.feature_dim)
-        _validate_2d("grasp_target", grasp_target, self.grasp_target_dim)
-        gamma, beta = torch.chunk(self.film(grasp_target), 2, dim=-1)
-        conditioned_feature = full_feature * (1.0 + gamma) + beta
+        if self.conditioning == "target_film":
+            if grasp_target is None:
+                raise ValueError("grasp_target is required when conditioning='target_film'")
+            _validate_2d("grasp_target", grasp_target, self.grasp_target_dim)
+            if self.film is None:
+                raise RuntimeError("target_film conditioning requires a FiLM layer")
+            gamma, beta = torch.chunk(self.film(grasp_target), 2, dim=-1)
+            conditioned_feature = full_feature * (1.0 + gamma) + beta
+        else:
+            conditioned_feature = full_feature
         hidden = self.net(conditioned_feature)
         mu = self.mu_head(hidden)
         logvar = self.logvar_head(hidden)

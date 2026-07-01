@@ -6,9 +6,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 import torch
 from torch.utils.data import Dataset
+
+from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
 
 
 @dataclass(frozen=True)
@@ -36,17 +37,13 @@ class GraspDataNormalizer:
     def denormalize_points(self, points: np.ndarray) -> np.ndarray:
         return _unscale_array(points, self.point_scale_m)
 
-    def normalize_wrist_se3(self, wrist_se3: np.ndarray) -> np.ndarray:
-        wrist_se3 = np.asarray(wrist_se3, dtype=np.float32).reshape(9)
-        output = wrist_se3.copy()
-        output[:3] = _scale_array(output[:3], self.wrist_translation_scale_m)
-        return output
+    def normalize_wrist_translation(self, wrist_translation: np.ndarray) -> np.ndarray:
+        wrist_translation = np.asarray(wrist_translation, dtype=np.float32).reshape(3)
+        return _scale_array(wrist_translation, self.wrist_translation_scale_m)
 
-    def denormalize_wrist_se3(self, wrist_se3: np.ndarray) -> np.ndarray:
-        wrist_se3 = np.asarray(wrist_se3, dtype=np.float32).reshape(9)
-        output = wrist_se3.copy()
-        output[:3] = _unscale_array(output[:3], self.wrist_translation_scale_m)
-        return output
+    def denormalize_wrist_translation(self, wrist_translation: np.ndarray) -> np.ndarray:
+        wrist_translation = np.asarray(wrist_translation, dtype=np.float32).reshape(3)
+        return _unscale_array(wrist_translation, self.wrist_translation_scale_m)
 
     def normalize_mano_pose(self, mano_pose: np.ndarray) -> np.ndarray:
         return _scale_array(mano_pose, self.mano_pose_scale_rad)
@@ -78,6 +75,8 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
         partial_root: str | Path,
         full_root: str | Path,
         mano_root: str | Path,
+        mano_asset_root: str | Path = "data/HandsAndObejects/mano",
+        mano_side: str = "right",
         max_samples: int | None = None,
         manifest_start_index: int = 0,
         manifest_rows: list[dict[str, Any]] | None = None,
@@ -87,8 +86,11 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
         self.partial_root = Path(partial_root)
         self.full_root = Path(full_root)
         self.mano_root = Path(mano_root)
+        self.mano_asset_root = Path(mano_asset_root)
+        self.mano_side = str(mano_side)
         self.normalizer = normalizer if normalizer is not None else GraspDataNormalizer()
         self.validate_sample_paths = bool(validate_sample_paths)
+        self._mano_model: ManoModel | None = None
         self._validate_roots()
         if manifest_start_index < 0:
             raise ValueError("manifest_start_index must be non-negative")
@@ -141,36 +143,39 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
             mano_pose = np.asarray(mano_sample["mano_pose"], dtype=np.float32).reshape(48)
             mano_betas = np.asarray(mano_sample["mano_betas"], dtype=np.float32).reshape(10)
 
-        gripper_t_mano_root = _mano_root_in_gripper_frame(
-            object_t_gripper=object_t_gripper,
+        mano_wrist_translation_object = self._mano_wrist_translation_object(
             mano_global_orient=mano_global_orient,
+            mano_hand_pose=mano_pose[3:],
+            mano_betas=mano_betas,
             mano_root_translation=mano_root_translation,
         )
-        wrist_se3 = _transform_to_translation_rot6d(gripper_t_mano_root)
+        wrist_translation_raw = _transform_points(
+            _invert_transform(object_t_gripper),
+            mano_wrist_translation_object.reshape(1, 3),
+        ).reshape(3)
         full_points = _transform_points(_invert_transform(object_t_gripper), full_points_object)
         partial_points_raw = partial_points
         full_points_raw = full_points
-        wrist_se3_raw = wrist_se3
         mano_pose_raw = mano_pose
         hand_target_raw = hand_target
 
         partial_points = self.normalizer.normalize_points(partial_points_raw)
         full_points = self.normalizer.normalize_points(full_points_raw)
-        wrist_se3 = self.normalizer.normalize_wrist_se3(wrist_se3_raw)
+        wrist_translation = self.normalizer.normalize_wrist_translation(wrist_translation_raw)
         mano_pose = self.normalizer.normalize_mano_pose(mano_pose_raw)
         hand_target = self.normalizer.normalize_hand_target(hand_target_raw)
-        grasp_target = np.concatenate([wrist_se3, mano_pose], axis=0).astype(np.float32)
+        grasp_target = np.concatenate([wrist_translation, mano_pose], axis=0).astype(np.float32)
         return {
             "partial_points": _float_tensor(partial_points),
             "full_points": _float_tensor(full_points),
-            "wrist_se3": _float_tensor(wrist_se3),
+            "wrist_translation": _float_tensor(wrist_translation),
             "mano_params": _float_tensor(mano_pose),
             "mano_betas": _float_tensor(mano_betas),
             "grasp_target": _float_tensor(grasp_target),
             "hand_target": _float_tensor(hand_target),
             "partial_points_raw": _float_tensor(partial_points_raw),
             "full_points_raw": _float_tensor(full_points_raw),
-            "wrist_se3_raw": _float_tensor(wrist_se3_raw),
+            "wrist_translation_raw": _float_tensor(wrist_translation_raw),
             "mano_params_raw": _float_tensor(mano_pose_raw),
             "hand_target_raw": _float_tensor(hand_target_raw),
             "scale": _float_tensor(scale),
@@ -180,6 +185,32 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
             "full_sample_path": spec.full_sample_path.as_posix(),
             "mano_sample_path": spec.mano_sample_path.as_posix(),
         }
+
+    def _mano_wrist_translation_object(
+        self,
+        *,
+        mano_global_orient: np.ndarray,
+        mano_hand_pose: np.ndarray,
+        mano_betas: np.ndarray,
+        mano_root_translation: np.ndarray,
+    ) -> np.ndarray:
+        output = self._load_mano_model().forward(
+            global_orient=mano_global_orient,
+            hand_pose=mano_hand_pose,
+            betas=mano_betas,
+            transl=mano_root_translation,
+        )
+        return np.asarray(output["joints"][0, 0], dtype=np.float32).reshape(3)
+
+    def _load_mano_model(self) -> ManoModel:
+        if self._mano_model is None:
+            self._mano_model = ManoModel(
+                ManoModelConfig(
+                    mano_root=self.mano_asset_root,
+                    mano_side=self.mano_side,
+                )
+            )
+        return self._mano_model
 
     def _validate_roots(self) -> None:
         if not self.partial_root.is_dir():
@@ -231,29 +262,6 @@ class DexGraspNetManoPairedDataset(Dataset[dict[str, Any]]):
             raise FileNotFoundError(f"missing source sample: {spec.source_sample_path}")
         if not spec.full_sample_path.is_file():
             raise FileNotFoundError(f"missing full object sample: {spec.full_sample_path}")
-
-
-def _transform_to_translation_rot6d(transform: np.ndarray) -> np.ndarray:
-    transform = np.asarray(transform, dtype=np.float32).reshape(4, 4)
-    translation = transform[:3, 3]
-    rot6d = transform[:3, :2].T.reshape(-1)
-    return np.concatenate([translation, rot6d], axis=0).astype(np.float32)
-
-
-def _mano_root_in_gripper_frame(
-    *,
-    object_t_gripper: np.ndarray,
-    mano_global_orient: np.ndarray,
-    mano_root_translation: np.ndarray,
-) -> np.ndarray:
-    object_t_gripper = np.asarray(object_t_gripper, dtype=np.float32).reshape(4, 4)
-    gripper_t_object = _invert_transform(object_t_gripper)
-    object_t_mano = np.eye(4, dtype=np.float32)
-    object_t_mano[:3, :3] = Rotation.from_rotvec(
-        np.asarray(mano_global_orient, dtype=np.float32).reshape(3)
-    ).as_matrix().astype(np.float32)
-    object_t_mano[:3, 3] = np.asarray(mano_root_translation, dtype=np.float32).reshape(3)
-    return (gripper_t_object @ object_t_mano).astype(np.float32)
 
 
 def _invert_transform(transform: np.ndarray) -> np.ndarray:

@@ -48,7 +48,7 @@ def compute_grasp_generator_loss(
     else:
         wrist_noise, mano_noise = torch.split(
             diffusion_noise,
-            [batch["wrist_se3"].shape[-1], batch["mano_params"].shape[-1]],
+            [batch["wrist_translation"].shape[-1], batch["mano_params"].shape[-1]],
             dim=-1,
         )
         posterior_wrist = F.mse_loss(output.wrist_noise_prediction, wrist_noise)

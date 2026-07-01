@@ -23,6 +23,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--partial-root", type=Path, required=True)
     parser.add_argument("--full-root", type=Path, required=True)
     parser.add_argument("--mano-root", type=Path, required=True)
+    parser.add_argument("--mano-asset-root", type=Path, default=Path("data/HandsAndObejects/mano"))
+    parser.add_argument("--mano-side", choices=("right", "left"), default="right")
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--num-workers", type=int, default=1)
@@ -66,6 +68,8 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
         partial_root=args.partial_root,
         full_root=args.full_root,
         mano_root=args.mano_root,
+        mano_asset_root=args.mano_asset_root,
+        mano_side=args.mano_side,
         manifest_rows=rows[:1],
         validate_sample_paths=False,
     )
@@ -87,6 +91,8 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
             partial_root=args.partial_root.resolve(),
             full_root=args.full_root.resolve(),
             mano_root=args.mano_root.resolve(),
+            mano_asset_root=args.mano_asset_root.resolve(),
+            mano_side=str(args.mano_side),
             output_root=output_root,
         )
         for job_index, start_index in enumerate(range(0, sample_count, int(args.chunk_size)))
@@ -99,11 +105,14 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
     _merge_metadata_parts(results, output_root / "metadata.jsonl")
 
     metadata = {
-        "dataset_format": "grasp_generator_paired_mano_packed_v1",
+        "dataset_format": "grasp_generator_paired_mano_packed_v2",
         "storage": "npy_memmap",
+        "target_schema": "wrist_joint_translation_3d_plus_mano_pose_48d",
         "partial_root": args.partial_root.resolve().as_posix(),
         "full_root": args.full_root.resolve().as_posix(),
         "mano_root": args.mano_root.resolve().as_posix(),
+        "mano_asset_root": args.mano_asset_root.resolve().as_posix(),
+        "mano_side": str(args.mano_side),
         "num_samples": sample_count,
         "num_workers": int(args.num_workers),
         "chunk_size": int(args.chunk_size),
@@ -124,6 +133,8 @@ class PackJob:
     partial_root: Path
     full_root: Path
     mano_root: Path
+    mano_asset_root: Path
+    mano_side: str
     output_root: Path
 
 
@@ -163,6 +174,8 @@ def _pack_job(job: PackJob) -> PackResult:
         partial_root=job.partial_root,
         full_root=job.full_root,
         mano_root=job.mano_root,
+        mano_asset_root=job.mano_asset_root,
+        mano_side=job.mano_side,
         manifest_rows=job.manifest_rows,
         validate_sample_paths=False,
     )

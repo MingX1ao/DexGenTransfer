@@ -56,7 +56,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--wrist-weight",
         type=float,
         default=5.0,
-        help="Relative weight for wrist SE(3) diffusion noise loss.",
+        help="Relative weight for MANO wrist-joint translation diffusion noise loss.",
     )
     parser.add_argument(
         "--mano-weight",
@@ -83,6 +83,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.5,
         help="Relative weight for denoising with prior latent during training.",
+    )
+    parser.add_argument(
+        "--posterior-conditioning",
+        choices=("target_film", "full_feature_only"),
+        default="target_film",
+        help=(
+            "Posterior encoder conditioning. target_film is the original "
+            "full-cloud + GT-grasp FiLM path; full_feature_only removes GT grasp "
+            "conditioning for ablation."
+        ),
     )
     parser.add_argument("--save-every", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
@@ -203,7 +213,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         **loader_kwargs,
     )
 
-    model = GraspGeneratorModel().to(device)
+    model = GraspGeneratorModel(
+        posterior_conditioning=str(args.posterior_conditioning),
+    ).to(device)
     if distributed:
         model = DDP(
             model,
@@ -538,9 +550,9 @@ def compute_sample_metrics(
     *,
     prefix: str,
 ) -> dict[str, torch.Tensor]:
-    wrist_error = output.wrist_se3 - batch["wrist_se3"]
+    wrist_error = output.wrist_translation - batch["wrist_translation"]
     mano_error = output.mano_params - batch["mano_params"]
-    translation_error_m = wrist_error[:, :3] * 0.2
+    translation_error_m = wrist_error * 0.2
     mano_rmse = mano_error.square().mean().sqrt()
     mano_finger_error = mano_error[:, 3:]
     mano_finger_rmse = mano_finger_error.square().mean().sqrt()
@@ -739,6 +751,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--latent-logvar-alignment-weight must be non-negative")
     if args.prior_denoise_weight < 0.0:
         raise ValueError("--prior-denoise-weight must be non-negative")
+    if args.posterior_conditioning not in ("target_film", "full_feature_only"):
+        raise ValueError("--posterior-conditioning must be target_film or full_feature_only")
     if args.save_every < 0:
         raise ValueError("--save-every must be non-negative")
     if args.prefetch_factor <= 0:

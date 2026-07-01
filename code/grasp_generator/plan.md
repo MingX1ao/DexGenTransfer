@@ -74,9 +74,10 @@ Current structural direction:
   to predict the grasp target.
 - Let the main decoder use a diffusion-style generative form so it can model
   multi-modal grasp distributions. The diffusion target couples gripper-frame
-  wrist SE(3) and MANO parameters rather than predicting them from unrelated
-  heads. The denoising decoder should follow a Diffusion Policy-like 1D CNN
-  U-Net design, with `condition_feature + z` injected as global conditioning.
+  MANO wrist-joint translation and MANO parameters rather than predicting them
+  from unrelated heads. The denoising decoder should follow a Diffusion
+  Policy-like 1D CNN U-Net design, with `condition_feature + z` injected as
+  global conditioning.
 - Keep the MANO backbone separate from embodiment heads. Train the backbone
   first on MANO supervision, then train embodiment heads in a later stage on
   the frozen backbone outputs.
@@ -85,8 +86,9 @@ Expected heads:
 
 - `PosteriorEncoder`: predicts the CVAE posterior from shared full-cloud
   features and the paired grasp target.
-- `GraspDiffusionDecoder`: predicts gripper-frame wrist/palm SE(3) and MANO
-  parameters from sampled latent code and partial-cloud condition features.
+- `GraspDiffusionDecoder`: predicts gripper-frame MANO wrist-joint translation
+  and MANO parameters from sampled latent code and partial-cloud condition
+  features.
 - Later hand-specific heads are out of the backbone training path and should be
   added as separate models or scripts.
 
@@ -123,7 +125,7 @@ Completed:
    for the first supervised dataset.
 5. Added the first modular MANO backbone skeleton: shared PointNet++ encoder
    for full and partial clouds, CVAE posterior encoder, and diffusion-style
-   joint grasp decoder for wrist SE(3) + MANO parameters.
+   joint grasp decoder for MANO wrist-joint translation + MANO parameters.
 6. Added the first supervised training support: paired partial-view/MANO
    dataset loader, grouped CVAE/DDPM training losses, and a train script with
    timestep-conditioned diffusion training and EMA validation/checkpointing.
@@ -178,8 +180,8 @@ fields are intentionally omitted from the dataset contract.
 
 The model package now contains the first MANO-centered CVAE generator skeleton:
 shared PointNet++ full/partial-cloud encoder, posterior encoder, and
-diffusion-style joint decoder for wrist SE(3) plus MANO parameters. The
-embodiment head is now a separate model and training script.
+diffusion-style joint decoder for MANO wrist-joint translation plus MANO
+parameters. The embodiment head is now a separate model and training script.
 
 The training package now contains the first supervised baseline support: paired
 partial-view/MANO dataset loading, grouped CVAE/DDPM losses, and a training

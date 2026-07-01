@@ -27,7 +27,7 @@ class GraspDiffusionDecoder(nn.Module):
         *,
         condition_dim: int = 384,
         latent_dim: int = 128,
-        wrist_dim: int = 9,
+        wrist_dim: int = 3,
         mano_param_dim: int = 48,
         hidden_dim: int = 128,
         kernel_size: int = 5,

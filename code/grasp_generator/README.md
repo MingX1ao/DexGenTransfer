@@ -100,7 +100,9 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --partial-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_partial_v1_hsr \
   --full-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_full \
   --mano-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano \
-  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed \
+  --mano-asset-root data/HandsAndObejects/mano \
+  --mano-side right \
+  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed_v2 \
   --num-workers 16 \
   --chunk-size 4096 \
   --overwrite
@@ -108,6 +110,23 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
 
 Use `--num-workers 8` if Ceph is saturated; try `24` only if IO remains healthy.
 `--chunk-size` controls how many consecutive samples each packing job handles.
+
+Convert an existing packed v1 dataset to packed v2 without rereading point
+cloud arrays. This reuses unchanged `.npy` arrays and recomputes only the MANO
+wrist-joint translation target plus the concatenated grasp target:
+
+```bash
+cd /data/home/wjh/Gripper-Hand-Adapter
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.datasets.convert_packed_mano_v1_to_v2 \
+  --input-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed \
+  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed_v2 \
+  --mano-asset-root data/HandsAndObejects/mano \
+  --mano-side right \
+  --batch-size 4096 \
+  --copy-mode hardlink \
+  --overwrite
+```
 
 ## Train
 
@@ -117,7 +136,7 @@ Preferred full training command:
 cd /data/home/wjh/Gripper-Hand-Adapter
 OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   -m grasp_generator.scripts.train.train_grasp_generator \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed_v2 \
   --output-root outputs/grasp_generator/train_grasp_generator_packed \
   --batch-size 128 \
   --num-workers 8 \
@@ -161,14 +180,28 @@ OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
 Use `--amp-dtype none` for full-precision debugging. Rank 0 writes checkpoints,
 metrics, and summaries.
 
+For the posterior-leakage ablation, remove GT grasp conditioning from the
+posterior encoder while keeping the rest of the training path unchanged:
+
+```bash
+--posterior-conditioning full_feature_only
+```
+
 ## Visual Checks
 
 Export model predictions for validation. Each sample directory contains:
 
-- `object_full_points_world.ply`
-- `mano_gt_world.ply`
-- `mano_pred_world.ply`
+- `object_partial_points_gripper.ply`
+- `object_full_points_gripper.ply`
+- `mano_gt_gripper.ply`
+- `mano_prior_gripper.ply`
+- `mano_posterior_gripper.ply`
+- object-frame companion PLYs
 - `metadata.json`
+
+Use checkpoints trained with the current 51D target schema
+`wrist_translation(3) + mano_pose(48)`. Older 57D `wrist_se3 + mano_pose`
+checkpoints are not compatible with this export script.
 
 ```bash
 cd /data/home/wjh/Gripper-Hand-Adapter
@@ -237,8 +270,8 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
 
 ## Notes
 
-- The backbone predicts gripper-frame wrist SE(3) and MANO pose. Shadow Hand
-  embodiment-head training is separate.
+- The backbone predicts gripper-frame MANO wrist-joint translation and MANO
+  pose. Shadow Hand embodiment-head training is separate.
 - Current point-cloud encoder is pure PyTorch PointNet++, so CUDA is strongly
   recommended for prediction export and training.
 - Do not use `--export-ply` for full dataset builds unless running a small

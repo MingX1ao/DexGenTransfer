@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from scipy.spatial.transform import Rotation
 from tqdm import tqdm
 
 from grasp_generator.datasets import DexGraspNetManoPairedDataset
@@ -44,6 +43,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="ema",
         help="Use EMA checkpoint weights when available, or raw model weights.",
     )
+    parser.add_argument(
+        "--posterior-conditioning",
+        choices=("auto", "target_film", "full_feature_only"),
+        default="auto",
+        help="Model posterior conditioning. auto reads it from the checkpoint args.",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
@@ -74,8 +79,14 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         mano_root=args.mano_root,
         validate_sample_paths=False,
     )
-    model = GraspGeneratorModel().to(device)
-    checkpoint = torch.load(args.checkpoint, map_location=device)
+    checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    posterior_conditioning = _resolve_posterior_conditioning(
+        checkpoint,
+        requested=str(args.posterior_conditioning),
+    )
+    model = GraspGeneratorModel(
+        posterior_conditioning=posterior_conditioning,
+    ).to(device)
     _load_checkpoint(model, checkpoint, weights=args.weights)
     model.eval()
     diffusion_schedule = DDPMSchedule.create(num_steps=int(args.diffusion_steps), device=device)
@@ -120,6 +131,7 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         "max_samples": int(args.max_samples),
         "diffusion_steps": int(args.diffusion_steps),
         "weights": args.weights,
+        "posterior_conditioning": posterior_conditioning,
         "seed": int(args.seed),
         "records": records,
     }
@@ -160,7 +172,7 @@ def _export_one_sample(
     )
 
     gt_mano_pose_raw = sample["mano_params_raw"].detach().cpu().numpy().astype(np.float32)
-    gt_wrist_raw = sample["wrist_se3_raw"].detach().cpu().numpy().astype(np.float32)
+    gt_wrist_raw = sample["wrist_translation_raw"].detach().cpu().numpy().astype(np.float32)
     mano_betas = sample["mano_betas"].detach().cpu().numpy().astype(np.float32)
 
     with np.load(str(sample["source_sample_path"]), allow_pickle=False) as source_sample:
@@ -171,15 +183,32 @@ def _export_one_sample(
     full_points_gripper = sample["full_points_raw"].detach().cpu().numpy().astype(np.float32)
     full_points_object = _transform_points(object_t_gripper, full_points_gripper)
 
-    gt_object_t_mano = object_t_gripper @ _transform_from_translation_rot6d(gt_wrist_raw)
-    prior_object_t_mano = object_t_gripper @ _transform_from_translation_rot6d(prior_wrist_raw)
-    posterior_object_t_mano = object_t_gripper @ _transform_from_translation_rot6d(
-        posterior_wrist_raw
+    gt_global_orient = gt_mano_pose_raw[:3]
+    prior_global_orient = prior_mano_pose_raw[:3]
+    posterior_global_orient = posterior_mano_pose_raw[:3]
+    gt_translation = _mano_translation_for_wrist_gripper(
+        mano_model=mano_model,
+        object_t_gripper=object_t_gripper,
+        wrist_translation_gripper=gt_wrist_raw,
+        global_orient=gt_global_orient,
+        hand_pose=gt_mano_pose_raw[3:],
+        betas=mano_betas,
     )
-    gt_global_orient, gt_translation = _mano_pose_from_object_transform(gt_object_t_mano)
-    prior_global_orient, prior_translation = _mano_pose_from_object_transform(prior_object_t_mano)
-    posterior_global_orient, posterior_translation = _mano_pose_from_object_transform(
-        posterior_object_t_mano
+    prior_translation = _mano_translation_for_wrist_gripper(
+        mano_model=mano_model,
+        object_t_gripper=object_t_gripper,
+        wrist_translation_gripper=prior_wrist_raw,
+        global_orient=prior_global_orient,
+        hand_pose=prior_mano_pose_raw[3:],
+        betas=mano_betas,
+    )
+    posterior_translation = _mano_translation_for_wrist_gripper(
+        mano_model=mano_model,
+        object_t_gripper=object_t_gripper,
+        wrist_translation_gripper=posterior_wrist_raw,
+        global_orient=posterior_global_orient,
+        hand_pose=posterior_mano_pose_raw[3:],
+        betas=mano_betas,
     )
 
     gt_vertices = _mano_vertices(
@@ -267,8 +296,8 @@ def _export_one_sample(
         "mano_sample_path": str(sample["mano_sample_path"]),
         "frame_contract": (
             "Training uses partial_points/full_points in the gripper frame. "
-            "MANO samples are stored in the object frame; wrist_se3 is the "
-            "gripper_T_mano_root target."
+            "MANO samples are stored in the object frame; wrist_translation is "
+            "the MANO joints[0] target in the gripper frame."
         ),
         "object_partial_points_gripper_ply": partial_gripper_path.as_posix(),
         "object_full_points_gripper_ply": full_gripper_path.as_posix(),
@@ -280,9 +309,9 @@ def _export_one_sample(
         "mano_gt_object_ply": gt_object_path.as_posix(),
         "mano_prior_object_ply": prior_object_path.as_posix(),
         "mano_posterior_object_ply": posterior_object_path.as_posix(),
-        "gt_wrist_se3_gripper_raw": gt_wrist_raw.tolist(),
-        "prior_wrist_se3_gripper_raw": prior_wrist_raw.tolist(),
-        "posterior_wrist_se3_gripper_raw": posterior_wrist_raw.tolist(),
+        "gt_wrist_translation_gripper_raw": gt_wrist_raw.tolist(),
+        "prior_wrist_translation_gripper_raw": prior_wrist_raw.tolist(),
+        "posterior_wrist_translation_gripper_raw": posterior_wrist_raw.tolist(),
         "gt_mano_global_orient_object": gt_global_orient.tolist(),
         "prior_mano_global_orient_object": prior_global_orient.tolist(),
         "posterior_mano_global_orient_object": posterior_global_orient.tolist(),
@@ -323,15 +352,30 @@ def _load_checkpoint(
     model.load_state_dict(checkpoint["model_state_dict"])
 
 
+def _resolve_posterior_conditioning(
+    checkpoint: dict[str, Any],
+    *,
+    requested: str,
+) -> str:
+    if requested != "auto":
+        return requested
+    checkpoint_args = checkpoint.get("args", {})
+    if isinstance(checkpoint_args, dict):
+        value = checkpoint_args.get("posterior_conditioning", "target_film")
+        if value in ("target_film", "full_feature_only"):
+            return str(value)
+    return "target_film"
+
+
 def _denormalized_prediction(
     prediction: Any,
     *,
     normalizer: Any,
 ) -> tuple[np.ndarray, np.ndarray]:
-    wrist = prediction.wrist_se3[0].detach().cpu().numpy().astype(np.float32)
+    wrist = prediction.wrist_translation[0].detach().cpu().numpy().astype(np.float32)
     mano_pose = prediction.mano_params[0].detach().cpu().numpy().astype(np.float32)
     return (
-        normalizer.denormalize_wrist_se3(wrist),
+        normalizer.denormalize_wrist_translation(wrist),
         normalizer.denormalize_mano_pose(mano_pose),
     )
 
@@ -343,9 +387,9 @@ def _prediction_metrics(
     gt_wrist_raw: np.ndarray,
     gt_mano_pose_raw: np.ndarray,
 ) -> dict[str, float]:
-    wrist_raw = np.asarray(wrist_raw, dtype=np.float32).reshape(9)
+    wrist_raw = np.asarray(wrist_raw, dtype=np.float32).reshape(3)
     mano_pose_raw = np.asarray(mano_pose_raw, dtype=np.float32).reshape(48)
-    gt_wrist_raw = np.asarray(gt_wrist_raw, dtype=np.float32).reshape(9)
+    gt_wrist_raw = np.asarray(gt_wrist_raw, dtype=np.float32).reshape(3)
     gt_mano_pose_raw = np.asarray(gt_mano_pose_raw, dtype=np.float32).reshape(48)
     mano_error = mano_pose_raw - gt_mano_pose_raw
     finger_error = mano_error[3:]
@@ -368,30 +412,28 @@ def _prediction_metrics(
     }
 
 
-def _transform_from_translation_rot6d(values: np.ndarray) -> np.ndarray:
-    values = np.asarray(values, dtype=np.float32).reshape(9)
-    transform = np.eye(4, dtype=np.float32)
-    transform[:3, 3] = values[:3]
-    transform[:3, :3] = _rotation_from_rot6d(values[3:])
-    return transform
-
-
-def _rotation_from_rot6d(rot6d: np.ndarray) -> np.ndarray:
-    rot6d = np.asarray(rot6d, dtype=np.float32).reshape(6)
-    a1 = rot6d[:3]
-    a2 = rot6d[3:]
-    b1 = a1 / max(float(np.linalg.norm(a1)), 1e-8)
-    b2 = a2 - np.dot(b1, a2) * b1
-    b2 = b2 / max(float(np.linalg.norm(b2)), 1e-8)
-    b3 = np.cross(b1, b2)
-    return np.stack([b1, b2, b3], axis=1).astype(np.float32)
-
-
-def _mano_pose_from_object_transform(transform: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    transform = np.asarray(transform, dtype=np.float32).reshape(4, 4)
-    global_orient = Rotation.from_matrix(transform[:3, :3]).as_rotvec().astype(np.float32)
-    translation = transform[:3, 3].astype(np.float32)
-    return global_orient, translation
+def _mano_translation_for_wrist_gripper(
+    *,
+    mano_model: ManoModel,
+    object_t_gripper: np.ndarray,
+    wrist_translation_gripper: np.ndarray,
+    global_orient: np.ndarray,
+    hand_pose: np.ndarray,
+    betas: np.ndarray,
+) -> np.ndarray:
+    wrist_translation_object = _transform_points(
+        object_t_gripper,
+        np.asarray(wrist_translation_gripper, dtype=np.float32).reshape(1, 3),
+    ).reshape(3)
+    zero_translation = np.zeros(3, dtype=np.float32)
+    zero_output = mano_model.forward(
+        global_orient=global_orient,
+        hand_pose=hand_pose,
+        betas=betas,
+        transl=zero_translation,
+    )
+    wrist_at_zero = np.asarray(zero_output["joints"][0, 0], dtype=np.float32).reshape(3)
+    return (wrist_translation_object - wrist_at_zero).astype(np.float32)
 
 
 def _invert_transform(transform: np.ndarray) -> np.ndarray:
