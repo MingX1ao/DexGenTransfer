@@ -49,18 +49,3 @@ log/checkpoint_detection.pth
 ```
 
 The checkpoint path must point to a file, not a directory.
-
-## Ignorable Warnings
-
-These warnings do not block the demo:
-
-```text
-MinkowskiEngine: OMP_NUM_THREADS not set
-Failed to import geometry msgs in rigid_transformations.py
-Failed to import ros dependencies in rigid_transforms.py
-autolab_core not installed as catkin package
-```
-
-Set `OMP_NUM_THREADS=12` before running to avoid the MinkowskiEngine thread
-warning. The Autolab warnings only indicate that ROS-specific helpers are not
-available.

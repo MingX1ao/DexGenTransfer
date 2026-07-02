@@ -120,9 +120,8 @@ Completed:
 3. Completed the MANO retargeted dataset generation sweep and representative
    visual audit. The accepted MANO dataset is the first canonical supervision
    source for the MANO-centered generator.
-4. Added MANO debug and validation utilities, including batch PLY exports and a
-   MuJoCo diagnostic evaluator. MuJoCo remains a debug tool rather than the gate
-   for the first supervised dataset.
+4. Added MANO debug and validation utilities, including batch PLY exports for
+   dataset inspection.
 5. Added the first modular MANO backbone skeleton: shared PointNet++ encoder
    for full and partial clouds, CVAE posterior encoder, and diffusion-style
    joint grasp decoder for MANO wrist-joint translation + MANO parameters.
@@ -188,6 +187,6 @@ partial-view/MANO dataset loading, grouped CVAE/DDPM losses, and a training
 script with timestep-conditioned diffusion training, bf16 AMP, DDP support,
 and EMA model tracking. The embodiment head is not part of this training path.
 
-Debug utilities cover partial-view PLY export, MANO sample export, and MuJoCo
-diagnostic evaluation. These tools are for audit and failure inspection; they
-are not the gate for the first supervised model dataset.
+Debug utilities cover partial-view PLY export and MANO sample export. These
+tools are for audit and failure inspection; they are not the gate for the first
+supervised model dataset.
