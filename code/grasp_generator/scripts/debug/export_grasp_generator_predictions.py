@@ -11,9 +11,15 @@ from scipy.spatial.transform import Rotation
 import torch
 from tqdm import tqdm
 
-from grasp_generator.datasets import DexGraspNetManoPairedDataset
+from grasp_generator.datasets import PackedDexGraspNetManoDataset
 from grasp_generator.datasets.ply import write_colored_mesh_ply, write_point_cloud_ply
 from grasp_generator.models import DDPMSchedule, GraspGeneratorModel
+from grasp_generator.retargeting import (
+    RobotHandDebugExporter,
+    RobotHandPrediction,
+    create_robot_hand_debug_exporter,
+    supported_robot_hand_debug_types,
+)
 from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
 
 
@@ -21,6 +27,7 @@ OBJECT_COLOR = (180, 180, 180)
 GT_MANO_COLOR = (80, 170, 255)
 PRED_MANO_COLOR = (255, 130, 80)
 POSTERIOR_MANO_COLOR = (120, 220, 120)
+PRED_SHARPA_COLOR = (230, 90, 45)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -28,9 +35,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Export grasp-generator prediction PLYs for validation."
     )
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--partial-root", type=Path, required=True)
-    parser.add_argument("--full-root", type=Path, required=True)
-    parser.add_argument("--mano-root", type=Path, required=True)
+    parser.add_argument("--packed-root", type=Path, required=True)
     parser.add_argument("--mano-asset-root", type=Path, default=Path("data/HandsAndObejects/mano"))
     parser.add_argument("--mano-side", choices=("right", "left"), default="right")
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -38,6 +43,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-samples", type=int, default=16)
     parser.add_argument("--diffusion-steps", type=int, default=100)
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument(
+        "--hand-type",
+        choices=("", *supported_robot_hand_debug_types()),
+        default="",
+        help="Optional robot hand retargeting export.",
+    )
     parser.add_argument(
         "--weights",
         choices=("ema", "model"),
@@ -74,11 +85,9 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
     output_dir.mkdir(parents=True)
 
     device = _resolve_device(args.device)
-    dataset = DexGraspNetManoPairedDataset(
-        partial_root=args.partial_root,
-        full_root=args.full_root,
-        mano_root=args.mano_root,
-        validate_sample_paths=False,
+    dataset = PackedDexGraspNetManoDataset(
+        args.packed_root,
+        include_debug_fields=True,
     )
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
     posterior_conditioning = _resolve_posterior_conditioning(
@@ -96,6 +105,12 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
             mano_root=args.mano_asset_root.resolve(),
             mano_side=args.mano_side,
         )
+    )
+    hand_exporter = create_robot_hand_debug_exporter(
+        hand_type=str(args.hand_type),
+        mano_root=args.mano_asset_root.resolve(),
+        mano_side=args.mano_side,
+        device=args.device,
     )
 
     selected = _select_indices(
@@ -117,20 +132,20 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
                 normalizer=dataset.normalizer,
                 output_dir=output_dir / _sample_dir_name(index, sample),
                 device=device,
+                hand_exporter=hand_exporter,
             )
         )
 
     summary = {
         "checkpoint": args.checkpoint.resolve().as_posix(),
-        "partial_root": args.partial_root.resolve().as_posix(),
-        "full_root": args.full_root.resolve().as_posix(),
-        "mano_root": args.mano_root.resolve().as_posix(),
+        "packed_root": args.packed_root.resolve().as_posix(),
         "mano_asset_root": args.mano_asset_root.resolve().as_posix(),
         "mano_side": args.mano_side,
         "output_dir": output_dir.as_posix(),
         "start_index": int(args.start_index),
         "max_samples": int(args.max_samples),
         "diffusion_steps": int(args.diffusion_steps),
+        "hand_type": str(args.hand_type),
         "weights": args.weights,
         "posterior_conditioning": posterior_conditioning,
         "seed": int(args.seed),
@@ -150,6 +165,7 @@ def _export_one_sample(
     normalizer: Any,
     output_dir: Path,
     device: torch.device,
+    hand_exporter: RobotHandDebugExporter | None = None,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True)
     partial_points = sample["partial_points"].unsqueeze(0).to(device)
@@ -297,6 +313,21 @@ def _export_one_sample(
         mano_model.faces,
         _solid_colors(posterior_vertices.shape[0], POSTERIOR_MANO_COLOR),
     )
+    hand_metadata: dict[str, Any] = {}
+    if hand_exporter is not None:
+        hand_metadata = hand_exporter.export_predictions(
+            output_dir=output_dir,
+            gripper_t_object=gripper_t_object,
+            predictions={
+                "prior": RobotHandPrediction(
+                    global_orient=prior_global_orient,
+                    hand_pose=prior_hand_pose_raw,
+                    betas=mano_betas,
+                    transl=prior_translation,
+                    color=PRED_SHARPA_COLOR,
+                ),
+            },
+        )
 
     metadata = {
         "sample_index": int(sample_index),
@@ -320,6 +351,7 @@ def _export_one_sample(
         "mano_gt_object_ply": gt_object_path.as_posix(),
         "mano_prior_object_ply": prior_object_path.as_posix(),
         "mano_posterior_object_ply": posterior_object_path.as_posix(),
+        **hand_metadata,
         "gt_wrist_translation_gripper_raw": gt_wrist_raw.tolist(),
         "prior_wrist_translation_gripper_raw": prior_wrist_raw.tolist(),
         "posterior_wrist_translation_gripper_raw": posterior_wrist_raw.tolist(),
@@ -531,12 +563,8 @@ def _resolve_device(spec: str) -> torch.device:
 def _validate_args(args: argparse.Namespace) -> None:
     if not args.checkpoint.is_file():
         raise FileNotFoundError(f"--checkpoint does not exist: {args.checkpoint}")
-    if not args.partial_root.is_dir():
-        raise FileNotFoundError(f"--partial-root does not exist: {args.partial_root}")
-    if not args.full_root.is_dir():
-        raise FileNotFoundError(f"--full-root does not exist: {args.full_root}")
-    if not args.mano_root.is_dir():
-        raise FileNotFoundError(f"--mano-root does not exist: {args.mano_root}")
+    if not args.packed_root.is_dir():
+        raise FileNotFoundError(f"--packed-root does not exist: {args.packed_root}")
     if not args.mano_asset_root.is_dir():
         raise FileNotFoundError(f"--mano-asset-root does not exist: {args.mano_asset_root}")
     if args.start_index < 0:

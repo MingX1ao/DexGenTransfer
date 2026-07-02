@@ -16,7 +16,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, DistributedSampler, random_split
 from tqdm import tqdm
 
-from grasp_generator.datasets import DexGraspNetManoPairedDataset, PackedDexGraspNetManoDataset
+from grasp_generator.datasets import PackedDexGraspNetManoDataset
 from grasp_generator.models import DDPMSchedule, GraspGeneratorModel
 from grasp_generator.training import ExponentialMovingAverage, compute_grasp_generator_loss
 
@@ -25,14 +25,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Train the first MANO-centered grasp generator baseline."
     )
-    parser.add_argument("--partial-root", type=Path, default=None)
-    parser.add_argument("--full-root", type=Path, default=None)
-    parser.add_argument("--mano-root", type=Path, default=None)
     parser.add_argument(
         "--packed-root",
         type=Path,
-        default=None,
-        help="Optional packed paired MANO training dataset root.",
+        required=True,
+        help="Packed paired MANO training dataset root.",
     )
     parser.add_argument(
         "--output-root",
@@ -120,11 +117,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=4,
         help="DataLoader prefetch factor when num_workers > 0.",
-    )
-    parser.add_argument(
-        "--validate-sample-paths",
-        action="store_true",
-        help="Validate every sample path during dataset access. Slower startup.",
     )
     parser.add_argument(
         "--val-prior-sample-steps",
@@ -585,22 +577,10 @@ def make_decoder_input(
 
 def build_training_dataset(
     args: argparse.Namespace,
-) -> DexGraspNetManoPairedDataset | PackedDexGraspNetManoDataset:
-    if args.packed_root is not None:
-        return PackedDexGraspNetManoDataset(
-            args.packed_root,
-            max_samples=args.max_samples,
-        )
-    if args.partial_root is None or args.full_root is None or args.mano_root is None:
-        raise ValueError(
-            "--partial-root, --full-root, and --mano-root are required unless --packed-root is set"
-        )
-    return DexGraspNetManoPairedDataset(
-        partial_root=args.partial_root,
-        full_root=args.full_root,
-        mano_root=args.mano_root,
+) -> PackedDexGraspNetManoDataset:
+    return PackedDexGraspNetManoDataset(
+        args.packed_root,
         max_samples=args.max_samples,
-        validate_sample_paths=bool(args.validate_sample_paths),
     )
 
 
@@ -633,7 +613,7 @@ class MetricAccumulator:
 
 
 def split_dataset(
-    dataset: DexGraspNetManoPairedDataset,
+    dataset: PackedDexGraspNetManoDataset,
     *,
     val_fraction: float,
     seed: int,
@@ -728,13 +708,8 @@ def _json_safe(value: Any) -> Any:
 
 
 def _validate_args(args: argparse.Namespace) -> None:
-    if args.packed_root is not None:
-        if args.partial_root is not None or args.full_root is not None or args.mano_root is not None:
-            raise ValueError("--packed-root cannot be combined with source dataset roots")
-    elif args.partial_root is None or args.full_root is None or args.mano_root is None:
-        raise ValueError(
-            "--partial-root, --full-root, and --mano-root are required unless --packed-root is set"
-        )
+    if not args.packed_root.is_dir():
+        raise FileNotFoundError(f"--packed-root does not exist: {args.packed_root}")
     if args.epochs <= 0:
         raise ValueError("--epochs must be positive")
     if args.batch_size <= 0:

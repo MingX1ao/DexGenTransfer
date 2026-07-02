@@ -75,9 +75,8 @@ posterior encoder while keeping the rest of the training path unchanged:
 --posterior-conditioning full_feature_only
 ```
 
-Legacy non-packed training is still supported by
-`grasp_generator.scripts.train.train_grasp_generator`, but packed arrays are the
-preferred path.
+`grasp_generator.scripts.train.train_grasp_generator` is packed-only. Build or
+convert the paired MANO dataset first if `--packed-root` is not available.
 
 ## Visual Checks
 
@@ -88,6 +87,7 @@ Export model predictions for validation. Each sample directory contains:
 - `mano_gt_gripper.ply`
 - `mano_prior_gripper.ply`
 - `mano_posterior_gripper.ply`
+- optional `sharpa_prior_gripper.ply` when `--hand-type sharpa` is set
 - object-frame companion PLYs
 - `metadata.json`
 
@@ -101,9 +101,7 @@ cd /data/home/wjh/Gripper-Hand-Adapter
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.export_grasp_generator_predictions \
   --checkpoint outputs/grasp_generator/train_grasp_generator_packed/<run_id>/best.pt \
-  --partial-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_partial_v1_hsr \
-  --full-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_full \
-  --mano-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed_v3 \
   --mano-asset-root data/HandsAndObejects/mano \
   --output-dir outputs/grasp_generator/prediction_debug_export \
   --start-index 0 \
@@ -113,23 +111,10 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --overwrite
 ```
 
-Quick check:
+To also export the prior MANO prediction retargeted to Sharpa Wave, add:
 
 ```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.debug.export_grasp_generator_predictions \
-  --checkpoint outputs/grasp_generator/train_grasp_generator_packed/<run_id>/best.pt \
-  --partial-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_partial_v1_hsr \
-  --full-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_full \
-  --mano-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano \
-  --mano-asset-root data/HandsAndObejects/mano \
-  --output-dir outputs/grasp_generator/prediction_debug_quick \
-  --start-index 0 \
-  --max-samples 2 \
-  --diffusion-steps 10 \
-  --device cuda:0 \
-  --overwrite
+--hand-type sharpa
 ```
 
 ## Robot Hand Retargeting
