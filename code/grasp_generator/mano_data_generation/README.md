@@ -48,9 +48,6 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --overwrite
 ```
 
-Legacy wrapper still exists at
-`grasp_generator.scripts.retargeting.build_shadow_to_mano`.
-
 ## Build Full Clouds Aligned With MANO Rows
 
 ```bash

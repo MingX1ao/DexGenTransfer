@@ -24,6 +24,12 @@ FLOAT_KEYS = (
     "scale",
 )
 INT_KEYS = ("grasp_index",)
+SPLIT_NAMES = ("train", "val")
+CONTACT_FLOAT_KEYS = (
+    "contact_target",
+    "contact_distance_m",
+    "contact_binary",
+)
 
 
 class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
@@ -36,10 +42,16 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
         max_samples: int | None = None,
         include_metadata: bool = False,
         include_debug_fields: bool = False,
+        include_contact_fields: bool = False,
+        split: str | None = None,
     ) -> None:
         self.dataset_root = Path(dataset_root)
         self.metadata = _read_json(self.dataset_root / "dataset.json")
-        if str(self.metadata["dataset_format"]) != "grasp_generator_paired_mano_packed_v3":
+        supported_formats = {
+            "grasp_generator_paired_mano_packed_v3",
+            "grasp_generator_paired_mano_contact_packed_v1",
+        }
+        if str(self.metadata["dataset_format"]) not in supported_formats:
             raise ValueError(f"unsupported packed dataset: {self.metadata['dataset_format']}")
         self.normalizer = GraspDataNormalizer(
             **{
@@ -47,16 +59,25 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
                 for key, value in dict(self.metadata["normalization"]).items()
             }
         )
-        total = int(self.metadata["num_samples"])
-        if total <= 0:
+        self.split = _normalize_split(split)
+        total_rows = int(self.metadata["num_samples"])
+        if total_rows <= 0:
             raise ValueError(f"dataset has no samples: {self.dataset_root}")
+        self._indices = self._resolve_indices(total_rows)
+        total = len(self._indices)
         if max_samples is not None:
             if max_samples <= 0:
                 raise ValueError("max_samples must be positive")
-            total = min(total, int(max_samples))
+            self._indices = self._indices[: int(max_samples)]
+            total = len(self._indices)
+        if total <= 0:
+            raise ValueError(
+                f"dataset split has no samples: root={self.dataset_root}, split={self.split}"
+            )
         self._length = total
         self.include_metadata = bool(include_metadata or include_debug_fields)
         self.include_debug_fields = bool(include_debug_fields)
+        self.include_contact_fields = bool(include_contact_fields)
         self._arrays: dict[str, np.ndarray] | None = None
         self._rows: list[dict[str, Any]] | None = None
 
@@ -68,22 +89,32 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
             index += self._length
         if index < 0 or index >= self._length:
             raise IndexError(index)
+        row_index = int(self._indices[index])
         arrays = self._load_arrays()
         sample = {
-            "partial_points": _float_tensor(arrays["partial_points"][index]),
-            "full_points": _float_tensor(arrays["full_points"][index]),
-            "wrist_translation": _float_tensor(arrays["wrist_translation"][index]),
-            "mano_orient": _float_tensor(arrays["mano_orient"][index]),
-            "grasp_pose": _float_tensor(arrays["grasp_pose"][index]),
-            "hand_pose": _float_tensor(arrays["hand_pose"][index]),
-            "mano_betas": _float_tensor(arrays["mano_betas"][index]),
-            "grasp_target": _float_tensor(arrays["grasp_target"][index]),
-            "hand_target": _float_tensor(arrays["hand_target"][index]),
-            "scale": _float_tensor(arrays["scale"][index]),
-            "grasp_index": int(arrays["grasp_index"][index]),
+            "dataset_index": row_index,
+            "partial_points": _float_tensor(arrays["partial_points"][row_index]),
+            "full_points": _float_tensor(arrays["full_points"][row_index]),
+            "wrist_translation": _float_tensor(arrays["wrist_translation"][row_index]),
+            "mano_orient": _float_tensor(arrays["mano_orient"][row_index]),
+            "grasp_pose": _float_tensor(arrays["grasp_pose"][row_index]),
+            "hand_pose": _float_tensor(arrays["hand_pose"][row_index]),
+            "mano_betas": _float_tensor(arrays["mano_betas"][row_index]),
+            "grasp_target": _float_tensor(arrays["grasp_target"][row_index]),
+            "hand_target": _float_tensor(arrays["hand_target"][row_index]),
+            "scale": _float_tensor(arrays["scale"][row_index]),
+            "grasp_index": int(arrays["grasp_index"][row_index]),
         }
+        if "split_id" in arrays:
+            split_id = int(arrays["split_id"][row_index])
+            sample["split"] = SPLIT_NAMES[split_id]
+            sample["split_id"] = split_id
+        if self.include_contact_fields:
+            for key in CONTACT_FLOAT_KEYS:
+                if key in arrays:
+                    sample[key] = _float_tensor(arrays[key][row_index])
         if self.include_metadata:
-            row = self._load_metadata_rows()[index]
+            row = self._load_metadata_rows()[row_index]
             sample.update(
                 {
                     "object_code": str(row["object_code"]),
@@ -95,18 +126,18 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
             )
         if self.include_debug_fields:
             wrist_translation_raw = self.normalizer.denormalize_wrist_translation(
-                arrays["wrist_translation"][index]
+                arrays["wrist_translation"][row_index]
             )
             mano_orient_raw = self.normalizer.denormalize_mano_pose(
-                arrays["mano_orient"][index]
+                arrays["mano_orient"][row_index]
             )
             sample.update(
                 {
                     "partial_points_raw": _float_tensor(
-                        self.normalizer.denormalize_points(arrays["partial_points"][index])
+                        self.normalizer.denormalize_points(arrays["partial_points"][row_index])
                     ),
                     "full_points_raw": _float_tensor(
-                        self.normalizer.denormalize_points(arrays["full_points"][index])
+                        self.normalizer.denormalize_points(arrays["full_points"][row_index])
                     ),
                     "wrist_translation_raw": _float_tensor(wrist_translation_raw),
                     "mano_orient_raw": _float_tensor(mano_orient_raw),
@@ -114,14 +145,18 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
                         np.concatenate([wrist_translation_raw, mano_orient_raw], axis=0)
                     ),
                     "hand_pose_raw": _float_tensor(
-                        self.normalizer.denormalize_mano_pose(arrays["hand_pose"][index])
+                        self.normalizer.denormalize_mano_pose(arrays["hand_pose"][row_index])
                     ),
                     "hand_target_raw": _float_tensor(
-                        self.normalizer.denormalize_hand_target(arrays["hand_target"][index])
+                        self.normalizer.denormalize_hand_target(arrays["hand_target"][row_index])
                     ),
                 }
             )
         return sample
+
+    @property
+    def row_indices(self) -> np.ndarray:
+        return np.array(self._indices, dtype=np.int64, copy=True)
 
     def _load_arrays(self) -> dict[str, np.ndarray]:
         if self._arrays is not None:
@@ -133,8 +168,32 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
             if not path.is_file():
                 raise FileNotFoundError(f"missing packed array: {path}")
             arrays[key] = np.load(path, mmap_mode="r")
+        split_path = arrays_root / "split_id.npy"
+        if split_path.is_file():
+            arrays["split_id"] = np.load(split_path, mmap_mode="r")
+        if self.include_contact_fields:
+            for key in CONTACT_FLOAT_KEYS:
+                path = arrays_root / f"{key}.npy"
+                if path.is_file():
+                    arrays[key] = np.load(path, mmap_mode="r")
+                elif key == "contact_target":
+                    raise FileNotFoundError(f"missing contact packed array: {path}")
         self._arrays = arrays
         return arrays
+
+    def _resolve_indices(self, total_rows: int) -> list[int]:
+        if self.split is None:
+            return list(range(total_rows))
+        split_path = self.dataset_root / "arrays" / "split_id.npy"
+        if not split_path.is_file():
+            raise FileNotFoundError(
+                f"split filtering requires packed split array: {split_path}"
+            )
+        split_id = SPLIT_NAMES.index(self.split)
+        split_values = np.load(split_path, mmap_mode="r")
+        if split_values.shape[0] < total_rows:
+            raise ValueError(f"split_id has fewer rows than dataset metadata: {split_path}")
+        return np.flatnonzero(np.asarray(split_values[:total_rows]) == split_id).astype(np.int64).tolist()
 
     def _load_metadata_rows(self) -> list[dict[str, Any]]:
         if self._rows is not None:
@@ -149,14 +208,25 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
                 if not isinstance(row, dict):
                     raise ValueError(f"expected JSON object at {path}:{line_number}")
                 rows.append(row)
-                if len(rows) >= self._length:
+                if len(rows) >= int(self.metadata["num_samples"]):
                     break
-        if len(rows) < self._length:
+        if len(rows) < int(self.metadata["num_samples"]):
             raise ValueError(
-                f"packed metadata has {len(rows)} rows, expected at least {self._length}: {path}"
+                f"packed metadata has {len(rows)} rows, expected {self.metadata['num_samples']}: {path}"
             )
         self._rows = rows
         return rows
+
+
+def _normalize_split(split: str | None) -> str | None:
+    if split is None:
+        return None
+    value = str(split).strip().lower()
+    if value in ("", "all", "none"):
+        return None
+    if value not in SPLIT_NAMES:
+        raise ValueError(f"split must be one of {SPLIT_NAMES} or None, got {split!r}")
+    return value
 
 
 def _float_tensor(array: np.ndarray) -> torch.Tensor:
