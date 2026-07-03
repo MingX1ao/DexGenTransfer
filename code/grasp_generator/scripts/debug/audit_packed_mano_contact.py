@@ -10,11 +10,15 @@ import numpy as np
 from tqdm import tqdm
 
 from grasp_generator.datasets import PackedDexGraspNetManoDataset
+from grasp_generator.datasets.shadow_hand_mesh import ShadowHandMeshBuilder
 from grasp_generator.datasets.ply import write_colored_mesh_ply, write_colored_point_cloud_ply
 from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
 
 
 MANO_COLOR = (80, 170, 255)
+SHADOW_COLOR = (255, 180, 70)
+PARTIAL_COLOR = (80, 170, 255)
+FULL_COLOR = (180, 180, 180)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -27,6 +31,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--split", choices=("all", "train", "val"), default="val")
     parser.add_argument("--mano-asset-root", type=Path, default=Path("data/HandsAndObejects/mano"))
     parser.add_argument("--mano-side", choices=("right", "left"), default="right")
+    parser.add_argument("--dexgraspnet-root", type=Path, default=Path("data/githubRepo/DexGraspNet"))
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
     return parser
@@ -61,6 +66,7 @@ def audit_contact_dataset(args: argparse.Namespace) -> dict[str, Any]:
     accumulator = ContactStats()
     rows = []
     mano_model = None
+    shadow_builder = None
     if output_dir is not None and int(args.export_samples) > 0:
         mano_model = ManoModel(
             ManoModelConfig(
@@ -68,6 +74,7 @@ def audit_contact_dataset(args: argparse.Namespace) -> dict[str, Any]:
                 mano_side=str(args.mano_side),
             )
         )
+        shadow_builder = ShadowHandMeshBuilder(args.dexgraspnet_root.resolve())
     iterator = tqdm(indices, desc="audit contact", unit="sample", disable=bool(args.no_progress))
     for ordinal, index in enumerate(iterator):
         sample = dataset[index]
@@ -80,6 +87,7 @@ def audit_contact_dataset(args: argparse.Namespace) -> dict[str, Any]:
                 sample,
                 index=index,
                 mano_model=mano_model,
+                shadow_builder=shadow_builder,
             )
 
     summary = {
@@ -167,20 +175,85 @@ def _export_sample(
     *,
     index: int,
     mano_model: ManoModel | None,
+    shadow_builder: ShadowHandMeshBuilder | None,
 ) -> None:
     output_dir.mkdir(parents=True)
-    points = sample["partial_points_raw"].detach().cpu().numpy().astype(np.float32)
+    partial_gripper = sample["partial_points_raw"].detach().cpu().numpy().astype(np.float32)
+    full_gripper = sample["full_points_raw"].detach().cpu().numpy().astype(np.float32)
+    partial_object = sample["partial_points_object"].detach().cpu().numpy().astype(np.float32)
+    full_object = sample["full_points_object"].detach().cpu().numpy().astype(np.float32)
     target = sample["contact_target"].detach().cpu().numpy().astype(np.float32)
     distance = sample["contact_distance_m"].detach().cpu().numpy().astype(np.float32)
-    mano_path = None
-    if mano_model is not None:
-        mano_path = output_dir / "mano_gt_gripper.ply"
-        _export_gt_mano_mesh(mano_path, sample, mano_model=mano_model)
+    object_t_gripper = sample["object_T_gripper"].detach().cpu().numpy().astype(np.float32)
+    gripper_t_object = _invert_transform(object_t_gripper)
+    paths: dict[str, Path] = {}
+
+    paths["partial_gripper"] = output_dir / "object_partial_points_gripper.ply"
+    paths["full_gripper"] = output_dir / "object_full_points_gripper.ply"
+    paths["partial_object"] = output_dir / "object_partial_points_object.ply"
+    paths["full_object"] = output_dir / "object_full_points_object.ply"
+    paths["contact_gripper"] = output_dir / "contact_target_gripper.ply"
+    paths["contact_object"] = output_dir / "contact_target_object.ply"
+
     write_colored_point_cloud_ply(
-        output_dir / "contact_target_gripper.ply",
-        points,
-        _heatmap_colors(target),
+        paths["partial_gripper"],
+        partial_gripper,
+        _solid_colors(partial_gripper.shape[0], PARTIAL_COLOR),
     )
+    write_colored_point_cloud_ply(
+        paths["full_gripper"],
+        full_gripper,
+        _solid_colors(full_gripper.shape[0], FULL_COLOR),
+    )
+    write_colored_point_cloud_ply(
+        paths["partial_object"],
+        partial_object,
+        _solid_colors(partial_object.shape[0], PARTIAL_COLOR),
+    )
+    write_colored_point_cloud_ply(
+        paths["full_object"],
+        full_object,
+        _solid_colors(full_object.shape[0], FULL_COLOR),
+    )
+    write_colored_point_cloud_ply(paths["contact_gripper"], partial_gripper, _heatmap_colors(target))
+    write_colored_point_cloud_ply(paths["contact_object"], partial_object, _heatmap_colors(target))
+
+    if mano_model is not None:
+        mano_vertices_object, mano_faces = _gt_mano_mesh(sample, mano_model=mano_model)
+        mano_vertices_gripper = _transform_points(gripper_t_object, mano_vertices_object)
+        paths["mano_object"] = output_dir / "mano_gt_object.ply"
+        paths["mano_gripper"] = output_dir / "mano_gt_gripper.ply"
+        write_colored_mesh_ply(
+            paths["mano_object"],
+            mano_vertices_object,
+            mano_faces,
+            _solid_colors(mano_vertices_object.shape[0], MANO_COLOR),
+        )
+        write_colored_mesh_ply(
+            paths["mano_gripper"],
+            mano_vertices_gripper,
+            mano_faces,
+            _solid_colors(mano_vertices_gripper.shape[0], MANO_COLOR),
+        )
+
+    if shadow_builder is not None:
+        shadow_vertices_object, shadow_faces = _shadow_mesh(sample, shadow_builder=shadow_builder)
+        shadow_vertices_gripper = _transform_points(gripper_t_object, shadow_vertices_object)
+        paths["shadow_object"] = output_dir / "shadow_hand_object.ply"
+        paths["shadow_gripper"] = output_dir / "shadow_hand_gripper.ply"
+        write_colored_mesh_ply(
+            paths["shadow_object"],
+            shadow_vertices_object,
+            shadow_faces,
+            _solid_colors(shadow_vertices_object.shape[0], SHADOW_COLOR),
+        )
+        write_colored_mesh_ply(
+            paths["shadow_gripper"],
+            shadow_vertices_gripper,
+            shadow_faces,
+            _solid_colors(shadow_vertices_gripper.shape[0], SHADOW_COLOR),
+        )
+
     _write_json(
         output_dir / "metadata.json",
         {
@@ -191,13 +264,13 @@ def _export_sample(
             "target_mean": float(np.mean(target)) if target.size else 0.0,
             "distance_min_m": float(np.min(distance)) if distance.size else 0.0,
             "distance_mean_m": float(np.mean(distance)) if distance.size else 0.0,
-            "mano_gt_gripper_ply": mano_path.as_posix() if mano_path is not None else None,
+            "camera_offset_m": float(sample["camera_offset_m"].detach().cpu().numpy()),
+            "ply_files": {key: path.as_posix() for key, path in sorted(paths.items())},
         },
     )
 
 
-def _export_gt_mano_mesh(path: Path, sample: dict[str, Any], *, mano_model: ManoModel) -> None:
-    object_t_gripper = sample["object_T_gripper"].detach().cpu().numpy().astype(np.float32)
+def _gt_mano_mesh(sample: dict[str, Any], *, mano_model: ManoModel) -> tuple[np.ndarray, np.ndarray]:
     global_orient = sample["mano_global_orient_object"].detach().cpu().numpy().astype(np.float32)
     transl = sample["mano_root_translation_object"].detach().cpu().numpy().astype(np.float32)
     pose = sample["mano_pose_object"].detach().cpu().numpy().astype(np.float32)
@@ -209,13 +282,21 @@ def _export_gt_mano_mesh(path: Path, sample: dict[str, Any], *, mano_model: Mano
         transl=transl,
     )
     vertices_object = output["vertices"][0].astype(np.float32)
-    vertices_gripper = _transform_points(_invert_transform(object_t_gripper), vertices_object)
-    write_colored_mesh_ply(
-        path,
-        vertices_gripper,
-        mano_model.faces,
-        _solid_colors(vertices_gripper.shape[0], MANO_COLOR),
-    )
+    return vertices_object, mano_model.faces
+
+
+def _shadow_mesh(
+    sample: dict[str, Any],
+    *,
+    shadow_builder: ShadowHandMeshBuilder,
+) -> tuple[np.ndarray, np.ndarray]:
+    object_t_wrist = sample["object_T_wrist"].detach().cpu().numpy().astype(np.float32)
+    wrist_translation = object_t_wrist[:3, 3]
+    wrist_rot6d = object_t_wrist[:3, :3][:, :2].T.reshape(-1).astype(np.float32)
+    hand_target = sample["hand_target_raw"].detach().cpu().numpy().astype(np.float32)
+    hand_pose = np.concatenate([wrist_translation, wrist_rot6d, hand_target], axis=0)
+    mesh = shadow_builder.mesh_from_hand_pose(hand_pose)
+    return mesh.vertices.astype(np.float32), mesh.faces.astype(np.int64)
 
 
 def _heatmap_colors(values: np.ndarray) -> np.ndarray:

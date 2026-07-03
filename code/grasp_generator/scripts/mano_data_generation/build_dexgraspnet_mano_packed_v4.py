@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 import json
@@ -8,6 +9,7 @@ import multiprocessing as mp
 import os
 import queue
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -79,7 +81,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Build packed v4 directly from DexGraspNet raw grasps and meshes."
     )
     parser.add_argument("--dexgraspnet-root", type=Path, default=Path("data/githubRepo/DexGraspNet"))
-    parser.add_argument("--output-root", type=Path, required=True)
+    parser.add_argument("--output-root", type=Path, default=None)
     parser.add_argument("--mano-asset-root", type=Path, default=Path("data/HandsAndObejects/mano"))
     parser.add_argument("--mano-side", choices=("right", "left"), default="right")
     parser.add_argument("--num-points", type=int, default=2048)
@@ -103,22 +105,81 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gpu-ids", type=str, default=None)
     parser.add_argument("--chunk-size", type=int, default=256)
     parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--landmark-fit-steps", type=int, default=200)
+    parser.add_argument("--landmark-fit-steps", type=int, default=100)
     parser.add_argument("--force-closure-steps", type=int, default=0)
     parser.add_argument("--skip-force-closure", action="store_true")
     parser.add_argument("--distance-chunk-size", type=int, default=8192)
+    parser.add_argument(
+        "--smoke-test",
+        action="store_true",
+        help="Run a tiny self-check build with conservative defaults before full dataset generation.",
+    )
+    parser.add_argument("--smoke-objects", type=int, default=2)
+    parser.add_argument("--smoke-grasps-per-object", type=int, default=2)
+    parser.add_argument("--smoke-num-points", type=int, default=2048)
+    parser.add_argument("--smoke-landmark-fit-steps", type=int, default=100)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
     return parser
 
 
 def main() -> None:
-    build_dataset(build_arg_parser().parse_args())
+    args = build_arg_parser().parse_args()
+    if args.smoke_test:
+        build_smoke_dataset(args)
+    else:
+        build_dataset(args)
+
+
+def build_smoke_dataset(args: argparse.Namespace) -> dict[str, Any]:
+    smoke_args = argparse.Namespace(**vars(args))
+    smoke_args.output_root = (
+        Path("/tmp/grasp_generator_v4_smoke")
+        if args.output_root is None
+        else Path(args.output_root)
+    )
+    smoke_args.max_objects = int(args.smoke_objects)
+    smoke_args.max_grasps_per_object = int(args.smoke_grasps_per_object)
+    smoke_args.max_samples = None
+    smoke_args.num_points = int(args.smoke_num_points)
+    smoke_args.full_num_points = int(args.smoke_num_points)
+    smoke_args.visibility_probe_points = max(128, int(args.smoke_num_points) * 2)
+    smoke_args.surface_sample_count = max(128, int(args.smoke_num_points) * 2)
+    smoke_args.num_workers = 1
+    smoke_args.gpu_ids = None
+    smoke_args.chunk_size = max(1, int(args.smoke_grasps_per_object))
+    smoke_args.batch_size = 1
+    smoke_args.landmark_fit_steps = int(args.smoke_landmark_fit_steps)
+    smoke_args.force_closure_steps = 0
+    smoke_args.skip_force_closure = True
+    smoke_args.distance_chunk_size = max(128, int(args.smoke_num_points))
+    smoke_args.overwrite = True
+    with contextlib.redirect_stdout(_BlankLineFilter(sys.stdout)):
+        metadata = build_dataset(smoke_args)
+        summary = _validate_smoke_output(smoke_args.output_root)
+    metadata["smoke_validation"] = summary
+    print(f"Saved smoke dataset to: {Path(smoke_args.output_root).resolve().as_posix()}")
+    return metadata
+
+
+class _BlankLineFilter:
+    def __init__(self, wrapped: Any) -> None:
+        self._wrapped = wrapped
+
+    def write(self, text: str) -> int:
+        if text.strip() == "":
+            return len(text)
+        return self._wrapped.write(text)
+
+    def flush(self) -> None:
+        self._wrapped.flush()
 
 
 def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
     roots = DexGraspNetRoots(repo_root=args.dexgraspnet_root.resolve())
     _validate_args(args, roots)
+    if args.output_root is None:
+        raise ValueError("--output-root is required unless --smoke-test is set")
     output_root = args.output_root.resolve()
     if output_root.exists():
         if not args.overwrite:
@@ -401,7 +462,10 @@ def _run_jobs(
 ) -> list[BuildResult]:
     if num_workers == 1:
         _bind_gpu(gpu_ids[0] if gpu_ids else None)
-        progress = tqdm(total=sum(len(job.specs) for job in jobs), desc="samples", unit="sample", disable=no_progress)
+        progress = _progress_bar(
+            total=sum(len(job.specs) for job in jobs),
+            no_progress=no_progress,
+        )
         results = []
         try:
             for job in jobs:
@@ -412,7 +476,10 @@ def _run_jobs(
             progress.close()
         return results
 
-    progress = tqdm(total=sum(len(job.specs) for job in jobs), desc="samples", unit="sample", disable=no_progress)
+    progress = _progress_bar(
+        total=sum(len(job.specs) for job in jobs),
+        no_progress=no_progress,
+    )
     results: list[BuildResult] = []
     spawn_context = mp.get_context("spawn")
     try:
@@ -449,6 +516,13 @@ def _bind_gpu(gpu_id: int | None) -> None:
 
 
 def _build_job(job: BuildJob) -> BuildResult:
+    with contextlib.redirect_stdout(_WorkerOutputFilter()), contextlib.redirect_stderr(
+        _WorkerOutputFilter()
+    ):
+        return _build_job_impl(job)
+
+
+def _build_job_impl(job: BuildJob) -> BuildResult:
     arrays = _open_arrays(job.output_root / "arrays")
     normalizer = GraspDataNormalizer()
     retargeter = ShadowHandToManoRetargeter(
@@ -508,6 +582,26 @@ def _build_job(job: BuildJob) -> BuildResult:
         num_samples=len(job.specs),
         metadata_part_path=metadata_part_path,
     )
+
+
+def _progress_bar(*, total: int, no_progress: bool) -> tqdm:
+    return tqdm(
+        total=total,
+        desc="samples",
+        unit="sample",
+        disable=bool(no_progress) or not sys.stderr.isatty(),
+        dynamic_ncols=True,
+        mininterval=1.0,
+        leave=True,
+    )
+
+
+class _WorkerOutputFilter:
+    def write(self, text: str) -> int:
+        return len(text)
+
+    def flush(self) -> None:
+        pass
 
 
 def _open_arrays(arrays_root: Path) -> dict[str, np.memmap]:
@@ -905,6 +999,14 @@ def _validate_args(args: argparse.Namespace, roots: DexGraspNetRoots) -> None:
         raise FileNotFoundError(f"DexGraspNet mesh root does not exist: {roots.mesh_root}")
     if not args.mano_asset_root.is_dir():
         raise FileNotFoundError(f"MANO asset root does not exist: {args.mano_asset_root}")
+    if args.smoke_objects <= 0:
+        raise ValueError("--smoke-objects must be positive")
+    if args.smoke_grasps_per_object <= 0:
+        raise ValueError("--smoke-grasps-per-object must be positive")
+    if args.smoke_num_points <= 0:
+        raise ValueError("--smoke-num-points must be positive")
+    if args.smoke_landmark_fit_steps <= 0:
+        raise ValueError("--smoke-landmark-fit-steps must be positive")
     if args.num_points <= 0 or args.full_num_points <= 0:
         raise ValueError("point counts must be positive")
     if args.camera_offset_min_m < 0.0 or args.camera_offset_max_m <= args.camera_offset_min_m:
@@ -932,6 +1034,50 @@ def _validate_args(args: argparse.Namespace, roots: DexGraspNetRoots) -> None:
     if args.distance_chunk_size <= 0:
         raise ValueError("--distance-chunk-size must be positive")
     _parse_gpu_ids(args.gpu_ids)
+
+
+def _validate_smoke_output(output_root: Path) -> dict[str, Any]:
+    from grasp_generator.datasets import PackedDexGraspNetManoDataset
+
+    dataset = PackedDexGraspNetManoDataset(
+        output_root,
+        include_debug_fields=True,
+        include_contact_fields=True,
+        include_metadata=True,
+        split="all",
+    )
+    sample = dataset[0]
+    required = (
+        "partial_points",
+        "full_points",
+        "grasp_target",
+        "contact_target",
+        "partial_points_object",
+        "full_points_object",
+        "object_T_gripper",
+        "mano_global_orient_object",
+        "mano_pose_object",
+        "camera_offset_m",
+    )
+    for key in required:
+        if key not in sample:
+            raise RuntimeError(f"smoke validation missing sample key: {key}")
+    for key in required:
+        value = sample[key]
+        if hasattr(value, "detach"):
+            array = value.detach().cpu().numpy()
+            if not np.all(np.isfinite(array)):
+                raise RuntimeError(f"smoke validation found non-finite values in {key}")
+    return {
+        "dataset_len": len(dataset),
+        "partial_points_shape": list(sample["partial_points"].shape),
+        "full_points_shape": list(sample["full_points"].shape),
+        "grasp_target_shape": list(sample["grasp_target"].shape),
+        "contact_target_shape": list(sample["contact_target"].shape),
+        "camera_offset_m": float(sample["camera_offset_m"].detach().cpu().numpy()),
+        "object_code": str(sample["object_code"]),
+        "grasp_index": int(sample["grasp_index"]),
+    }
 
 
 if __name__ == "__main__":

@@ -43,20 +43,34 @@ per-sample offset distribution, retargets Shadow Hand poses to MANO, computes
 contact labels, and writes all training plus debug visualization arrays into
 one memmap dataset.
 
+Before the full build, run the built-in smoke test. It writes a tiny v4 dataset
+and validates that the packed loader can read training, debug, and contact
+arrays:
+
+```bash
+cd /data/home/wjh/Gripper-Hand-Adapter
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.mano_data_generation.build_dexgraspnet_mano_packed_v4 \
+  --smoke-test \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --mano-asset-root data/HandsAndObejects/mano \
+  --output-root outputs/grasp_generator/grasp_generator_v4_smoke
+```
+
 ```bash
 cd /data/home/wjh/Gripper-Hand-Adapter
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.mano_data_generation.build_dexgraspnet_mano_packed_v4 \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
-  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_contact_packed_v4 \
+  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_packed_v4 \
   --mano-asset-root data/HandsAndObejects/mano \
   --mano-side right \
   --num-points 2048 \
   --full-num-points 2048 \
   --visibility-probe-points 4096 \
   --wrist-axis x \
-  --camera-offset-min-m 0.04 \
-  --camera-offset-max-m 0.14 \
+  --camera-offset-min-m 0.06 \
+  --camera-offset-max-m 0.12 \
   --view-jitter-deg 7.5 \
   --surface-sample-count 4096 \
   --contact-sigma-m 0.01 \
@@ -69,7 +83,7 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --gpu-ids 0,1,2,3,4,5,6,7 \
   --chunk-size 256 \
   --batch-size 32 \
-  --landmark-fit-steps 200 \
+  --landmark-fit-steps 100 \
   --skip-force-closure \
   --overwrite
 ```
