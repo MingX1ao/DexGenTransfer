@@ -15,6 +15,7 @@ import torch
 class ManoModelConfig:
     mano_root: Path
     mano_side: str = "right"
+    device: str = "cpu"
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class ManoModel:
     def __init__(self, config: ManoModelConfig) -> None:
         self.config = config
         self._validate_config()
+        self._device = torch.device(config.device)
         self._mano = self._create_mano_model()
 
     def forward(
@@ -45,13 +47,21 @@ class ManoModel:
         transl: np.ndarray,
     ) -> dict[str, np.ndarray]:
         global_orient_t = torch.as_tensor(
-            np.asarray(global_orient, dtype=np.float32).reshape(1, 3)
+            np.asarray(global_orient, dtype=np.float32).reshape(1, 3),
+            device=self._device,
         )
         hand_pose_t = torch.as_tensor(
-            np.asarray(hand_pose, dtype=np.float32).reshape(1, 45)
+            np.asarray(hand_pose, dtype=np.float32).reshape(1, 45),
+            device=self._device,
         )
-        betas_t = torch.as_tensor(np.asarray(betas, dtype=np.float32).reshape(1, 10))
-        transl_t = torch.as_tensor(np.asarray(transl, dtype=np.float32).reshape(1, 3))
+        betas_t = torch.as_tensor(
+            np.asarray(betas, dtype=np.float32).reshape(1, 10),
+            device=self._device,
+        )
+        transl_t = torch.as_tensor(
+            np.asarray(transl, dtype=np.float32).reshape(1, 3),
+            device=self._device,
+        )
         output = self._mano(
             global_orient=global_orient_t,
             hand_pose=hand_pose_t,
@@ -72,17 +82,20 @@ class ManoModel:
         return np.asarray(self._mano.faces, dtype=np.int64)
 
     def _create_mano_model(self) -> Any:
-        return create_mano_model_quietly(
+        model = create_mano_model_quietly(
             model_path=(self.config.mano_root / "models").as_posix(),
             is_rhand=self.config.mano_side == "right",
             use_pca=False,
             flat_hand_mean=False,
             batch_size=1,
         )
+        return model.to(self._device)
 
     def _validate_config(self) -> None:
         if self.config.mano_side not in ("right", "left"):
             raise ValueError("mano_side must be 'right' or 'left'")
+        if self.config.device != "cpu" and not self.config.device.startswith("cuda"):
+            raise ValueError("device must be 'cpu' or start with 'cuda'")
         mano_root = Path(self.config.mano_root).resolve()
         if not mano_root.is_dir():
             raise FileNotFoundError(f"MANO root does not exist: {mano_root}")

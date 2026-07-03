@@ -3,14 +3,11 @@
 Data-driven MANO-centered dexterous grasp generator for DexGraspNet-derived
 partial-view samples. The current mainline is:
 
-1. Train/use the MANO backbone from packed MANO supervision arrays.
-2. Export MANO predictions for visual validation.
-3. Retarget generated MANO grasps to robot hands through embodiment-specific
+1. Build `packed_v4` directly from raw DexGraspNet grasps and meshes.
+2. Train/use the MANO backbone from the packed arrays.
+3. Export MANO predictions for visual validation.
+4. Retarget generated MANO grasps to robot hands through embodiment-specific
    libraries such as the Sharpa Wave retargeter.
-
-Historical scripts used to build the MANO supervision dataset are now grouped
-under [mano_data_generation](./mano_data_generation/README.md). They are kept
-for reproducibility, but they are not the active embodiment-head path.
 
 ## Environment
 
@@ -38,6 +35,51 @@ data/HandsAndObejects/mano/models/MANO_RIGHT.pkl
 data/HandsAndObejects/mano/models/MANO_LEFT.pkl
 ```
 
+## Build Packed V4
+
+`packed_v4` is the only supported data-generation path. It reads raw
+DexGraspNet grasp files and meshes, samples a wrist-camera/gripper frame with a
+per-sample offset distribution, retargets Shadow Hand poses to MANO, computes
+contact labels, and writes all training plus debug visualization arrays into
+one memmap dataset.
+
+```bash
+cd /data/home/wjh/Gripper-Hand-Adapter
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.mano_data_generation.build_dexgraspnet_mano_packed_v4 \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_contact_packed_v4 \
+  --mano-asset-root data/HandsAndObejects/mano \
+  --mano-side right \
+  --num-points 2048 \
+  --full-num-points 2048 \
+  --visibility-probe-points 4096 \
+  --wrist-axis x \
+  --camera-offset-min-m 0.04 \
+  --camera-offset-max-m 0.14 \
+  --view-jitter-deg 7.5 \
+  --surface-sample-count 4096 \
+  --contact-sigma-m 0.01 \
+  --contact-d-max-m 0.03 \
+  --contact-binary-threshold-m 0.005 \
+  --val-object-ratio 0.05 \
+  --split-seed 0 \
+  --seed 0 \
+  --num-workers 8 \
+  --gpu-ids 0,1,2,3,4,5,6,7 \
+  --chunk-size 256 \
+  --batch-size 32 \
+  --landmark-fit-steps 200 \
+  --skip-force-closure \
+  --overwrite
+```
+
+The generated dataset format is
+`grasp_generator_paired_mano_contact_packed_v4`. Training inputs and targets
+remain in the sampled gripper frame. Debug arrays include object-frame partial
+and full clouds, `object_T_gripper`, `gripper_T_wrist`, view sampling
+parameters, MANO object-frame parameters, and contact labels.
+
 ## Train MANO Backbone
 
 Preferred full training command:
@@ -46,7 +88,7 @@ Preferred full training command:
 cd /data/home/wjh/Gripper-Hand-Adapter
 OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   -m grasp_generator.scripts.train.train_grasp_generator \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed_v3 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_contact_packed_v4 \
   --output-root outputs/grasp_generator/train_grasp_generator_packed \
   --batch-size 128 \
   --num-workers 8 \
@@ -75,8 +117,7 @@ posterior encoder while keeping the rest of the training path unchanged:
 --posterior-conditioning full_feature_only
 ```
 
-`grasp_generator.scripts.train.train_grasp_generator` is packed-only. Build or
-convert the paired MANO dataset first if `--packed-root` is not available.
+`grasp_generator.scripts.train.train_grasp_generator` is packed-v4 only.
 
 ## Contact Map Head
 
@@ -85,47 +126,7 @@ the backbone frozen. The contact head conditions on the partial-cloud backbone
 feature and prior latent mean (`prior_mu`), then predicts a soft contact heatmap
 on the input partial object points.
 
-Run a small smoke test that builds a tiny contact pack and exports contact
-heatmap PLYs:
-
-```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.debug.smoke_build_packed_mano_contact \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed_v3 \
-  --output-dir outputs/grasp_generator/contact_pack_smoke \
-  --sample-count 4 \
-  --val-object-ratio 0.5 \
-  --export-samples 4 \
-  --export-split val \
-  --overwrite
-```
-
-Each exported sample contains `contact_target_gripper.ply` and
-`mano_gt_gripper.ply` under
-`outputs/grasp_generator/contact_pack_smoke/ply_audit/sample_*`.
-
-Build a contact-augmented packed dataset from the MANO packed v3 dataset:
-
-```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.mano_data_generation.build_packed_mano_contact \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed_v3 \
-  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_contact_packed_v1 \
-  --mano-asset-root data/HandsAndObejects/mano \
-  --mano-side right \
-  --surface-sample-count 4096 \
-  --sigma-m 0.01 \
-  --d-max-m 0.03 \
-  --binary-threshold-m 0.005 \
-  --val-object-ratio 0.05 \
-  --split-seed 0 \
-  --copy-mode hardlink \
-  --overwrite
-```
-
-The added arrays are:
+Contact arrays are built directly into packed v4:
 
 - `contact_target.npy`: soft label
   `exp(-(distance_m**2 / sigma_m**2))`, zeroed beyond `d_max_m`.
@@ -142,7 +143,7 @@ Audit the generated contact labels and optionally export colored PLYs:
 cd /data/home/wjh/Gripper-Hand-Adapter
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.audit_packed_mano_contact \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_contact_packed_v1 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_contact_packed_v4 \
   --output-dir outputs/grasp_generator/contact_target_audit \
   --split val \
   --start-index 0 \
@@ -157,7 +158,7 @@ Train the contact head from the current MANO backbone initialization:
 cd /data/home/wjh/Gripper-Hand-Adapter
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.train.train_contact_head \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_contact_packed_v1 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_contact_packed_v4 \
   --backbone-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260701_151722/best.pt \
   --output-root outputs/grasp_generator/train_contact_head \
   --epochs 20 \
@@ -197,7 +198,7 @@ cd /data/home/wjh/Gripper-Hand-Adapter
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.export_grasp_generator_predictions \
   --checkpoint outputs/grasp_generator/train_grasp_generator_packed/<run_id>/best.pt \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_paired_packed_v3 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_contact_packed_v4 \
   --mano-asset-root data/HandsAndObejects/mano \
   --output-dir outputs/grasp_generator/prediction_debug_export \
   --start-index 0 \

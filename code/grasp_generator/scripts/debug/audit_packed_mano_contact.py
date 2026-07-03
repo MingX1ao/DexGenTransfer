@@ -197,13 +197,11 @@ def _export_sample(
 
 
 def _export_gt_mano_mesh(path: Path, sample: dict[str, Any], *, mano_model: ManoModel) -> None:
-    with np.load(str(sample["source_sample_path"]), allow_pickle=False) as source_sample:
-        object_t_gripper = np.asarray(source_sample["object_T_gripper"], dtype=np.float32)
-    with np.load(str(sample["mano_sample_path"]), allow_pickle=True) as mano_sample:
-        global_orient = np.asarray(mano_sample["mano_global_orient"], dtype=np.float32).reshape(3)
-        transl = np.asarray(mano_sample["mano_root_translation"], dtype=np.float32).reshape(3)
-        pose = np.asarray(mano_sample["mano_pose"], dtype=np.float32).reshape(48)
-        betas = np.asarray(mano_sample["mano_betas"], dtype=np.float32).reshape(10)
+    object_t_gripper = sample["object_T_gripper"].detach().cpu().numpy().astype(np.float32)
+    global_orient = sample["mano_global_orient_object"].detach().cpu().numpy().astype(np.float32)
+    transl = sample["mano_root_translation_object"].detach().cpu().numpy().astype(np.float32)
+    pose = sample["mano_pose_object"].detach().cpu().numpy().astype(np.float32)
+    betas = sample["mano_betas"].detach().cpu().numpy().astype(np.float32)
     output = mano_model.forward(
         global_orient=global_orient,
         hand_pose=pose[3:],

@@ -204,13 +204,12 @@ def _export_one_sample(
     gt_wrist_raw = sample["wrist_translation_raw"].detach().cpu().numpy().astype(np.float32)
     mano_betas = sample["mano_betas"].detach().cpu().numpy().astype(np.float32)
 
-    with np.load(str(sample["source_sample_path"]), allow_pickle=False) as source_sample:
-        object_t_gripper = np.asarray(source_sample["object_T_gripper"], dtype=np.float32)
-        partial_points_object = np.asarray(source_sample["partial_points_object"], dtype=np.float32)
+    object_t_gripper = sample["object_T_gripper"].detach().cpu().numpy().astype(np.float32)
+    partial_points_object = sample["partial_points_object"].detach().cpu().numpy().astype(np.float32)
     gripper_t_object = _invert_transform(object_t_gripper)
     partial_points_gripper = sample["partial_points_raw"].detach().cpu().numpy().astype(np.float32)
     full_points_gripper = sample["full_points_raw"].detach().cpu().numpy().astype(np.float32)
-    full_points_object = _transform_points(object_t_gripper, full_points_gripper)
+    full_points_object = sample["full_points_object"].detach().cpu().numpy().astype(np.float32)
 
     gt_global_orient = _mano_orient_gripper_to_object(
         object_t_gripper,
@@ -344,13 +343,10 @@ def _export_one_sample(
         "sample_index": int(sample_index),
         "object_code": str(sample["object_code"]),
         "grasp_index": int(sample["grasp_index"]),
-        "source_sample_path": str(sample["source_sample_path"]),
-        "full_sample_path": str(sample["full_sample_path"]),
-        "mano_sample_path": str(sample["mano_sample_path"]),
         "frame_contract": (
             "Training uses partial_points/full_points in the gripper frame. "
-            "MANO samples are stored in the object frame; wrist_translation is "
-            "the MANO joints[0] target in the gripper frame."
+            "v4 stores object-frame debug arrays and sampled object_T_gripper "
+            "inside the packed arrays."
         ),
         "object_partial_points_gripper_ply": partial_gripper_path.as_posix(),
         "object_full_points_gripper_ply": full_gripper_path.as_posix(),
@@ -375,6 +371,8 @@ def _export_one_sample(
         "gt_mano_translation_gripper": gt_wrist_raw[:3].tolist(),
         "prior_mano_translation_gripper": prior_wrist_raw[:3].tolist(),
         "posterior_mano_translation_gripper": posterior_wrist_raw[:3].tolist(),
+        "camera_offset_m": float(sample["camera_offset_m"].detach().cpu().numpy()),
+        "view_jitter_rotvec": sample["view_jitter_rotvec"].detach().cpu().numpy().astype(float).tolist(),
         "prior_metrics": _prediction_metrics(
             wrist_raw=prior_wrist_raw,
             mano_orient_raw=prior_orient_raw,

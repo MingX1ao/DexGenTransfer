@@ -8,8 +8,6 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .paired_mano_dataset import GraspDataNormalizer
-
 
 FLOAT_KEYS = (
     "partial_points",
@@ -30,6 +28,70 @@ CONTACT_FLOAT_KEYS = (
     "contact_distance_m",
     "contact_binary",
 )
+DEBUG_FLOAT_KEYS = (
+    "partial_points_object",
+    "full_points_object",
+    "object_T_gripper",
+    "gripper_T_wrist",
+    "object_T_wrist",
+    "view_origin_object",
+    "approach_direction_object",
+    "camera_offset_m",
+    "view_jitter_rotvec",
+    "mano_global_orient_object",
+    "mano_root_translation_object",
+    "mano_wrist_translation_object",
+    "mano_pose_object",
+)
+
+
+class GraspDataNormalizer:
+    """Fixed unit normalization for gripper-frame grasp generator arrays."""
+
+    def __init__(
+        self,
+        *,
+        point_scale_m: float = 0.2,
+        wrist_translation_scale_m: float = 0.2,
+        mano_pose_scale_rad: float = float(np.pi),
+        hand_joint_scale_rad: float = float(np.pi),
+    ) -> None:
+        self.point_scale_m = float(point_scale_m)
+        self.wrist_translation_scale_m = float(wrist_translation_scale_m)
+        self.mano_pose_scale_rad = float(mano_pose_scale_rad)
+        self.hand_joint_scale_rad = float(hand_joint_scale_rad)
+
+    def normalize_points(self, points: np.ndarray) -> np.ndarray:
+        return _scale_array(points, self.point_scale_m)
+
+    def denormalize_points(self, points: np.ndarray) -> np.ndarray:
+        return _unscale_array(points, self.point_scale_m)
+
+    def normalize_wrist_translation(self, wrist_translation: np.ndarray) -> np.ndarray:
+        return _scale_array(np.asarray(wrist_translation, dtype=np.float32).reshape(3), self.wrist_translation_scale_m)
+
+    def denormalize_wrist_translation(self, wrist_translation: np.ndarray) -> np.ndarray:
+        return _unscale_array(np.asarray(wrist_translation, dtype=np.float32).reshape(3), self.wrist_translation_scale_m)
+
+    def normalize_mano_pose(self, mano_pose: np.ndarray) -> np.ndarray:
+        return _scale_array(mano_pose, self.mano_pose_scale_rad)
+
+    def denormalize_mano_pose(self, mano_pose: np.ndarray) -> np.ndarray:
+        return _unscale_array(mano_pose, self.mano_pose_scale_rad)
+
+    def normalize_hand_target(self, hand_target: np.ndarray) -> np.ndarray:
+        return _scale_array(hand_target, self.hand_joint_scale_rad)
+
+    def denormalize_hand_target(self, hand_target: np.ndarray) -> np.ndarray:
+        return _unscale_array(hand_target, self.hand_joint_scale_rad)
+
+    def config(self) -> dict[str, float]:
+        return {
+            "point_scale_m": float(self.point_scale_m),
+            "wrist_translation_scale_m": float(self.wrist_translation_scale_m),
+            "mano_pose_scale_rad": float(self.mano_pose_scale_rad),
+            "hand_joint_scale_rad": float(self.hand_joint_scale_rad),
+        }
 
 
 class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
@@ -48,8 +110,8 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
         self.dataset_root = Path(dataset_root)
         self.metadata = _read_json(self.dataset_root / "dataset.json")
         supported_formats = {
-            "grasp_generator_paired_mano_packed_v3",
-            "grasp_generator_paired_mano_contact_packed_v1",
+            "grasp_generator_paired_mano_packed_v4",
+            "grasp_generator_paired_mano_contact_packed_v4",
         }
         if str(self.metadata["dataset_format"]) not in supported_formats:
             raise ValueError(f"unsupported packed dataset: {self.metadata['dataset_format']}")
@@ -119,9 +181,7 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
                 {
                     "object_code": str(row["object_code"]),
                     "grasp_index": int(row["grasp_index"]),
-                    "source_sample_path": str(row["source_sample_path"]),
-                    "full_sample_path": str(row["full_sample_path"]),
-                    "mano_sample_path": str(row["mano_sample_path"]),
+                    "metadata": row,
                 }
             )
         if self.include_debug_fields:
@@ -152,6 +212,9 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
                     ),
                 }
             )
+            for key in DEBUG_FLOAT_KEYS:
+                if key in arrays:
+                    sample[key] = _float_tensor(arrays[key][row_index])
         return sample
 
     @property
@@ -178,6 +241,11 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
                     arrays[key] = np.load(path, mmap_mode="r")
                 elif key == "contact_target":
                     raise FileNotFoundError(f"missing contact packed array: {path}")
+        if self.include_debug_fields:
+            for key in DEBUG_FLOAT_KEYS:
+                path = arrays_root / f"{key}.npy"
+                if path.is_file():
+                    arrays[key] = np.load(path, mmap_mode="r")
         self._arrays = arrays
         return arrays
 
@@ -231,6 +299,18 @@ def _normalize_split(split: str | None) -> str | None:
 
 def _float_tensor(array: np.ndarray) -> torch.Tensor:
     return torch.as_tensor(np.array(array, dtype=np.float32, copy=True), dtype=torch.float32)
+
+
+def _scale_array(array: np.ndarray, scale: float) -> np.ndarray:
+    if not np.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"normalization scale must be positive, got {scale}")
+    return (np.asarray(array, dtype=np.float32) / np.float32(scale)).astype(np.float32)
+
+
+def _unscale_array(array: np.ndarray, scale: float) -> np.ndarray:
+    if not np.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"normalization scale must be positive, got {scale}")
+    return (np.asarray(array, dtype=np.float32) * np.float32(scale)).astype(np.float32)
 
 
 def _read_json(path: Path) -> dict[str, Any]:
