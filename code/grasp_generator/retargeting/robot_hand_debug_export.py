@@ -16,6 +16,9 @@ from grasp_generator.retargeting.mano_to_robot import (
 )
 from grasp_generator.retargeting.robot_hand_model import RobotHandSpec
 from grasp_generator.retargeting.sharpa import create_sharpa_wave_right_spec
+from grasp_generator.retargeting.sharpa import (
+    sharpa_wave_right_global_orient_from_gripper_mano,
+)
 
 
 RobotHandSpecFactory = Callable[[], RobotHandSpec]
@@ -35,6 +38,7 @@ class RobotHandPrediction:
     betas: np.ndarray
     transl: np.ndarray
     color: tuple[int, int, int]
+    init_global_orient: np.ndarray | None = None
 
 
 ROBOT_HAND_DEBUG_SPECS: dict[str, RobotHandDebugSpec] = {
@@ -109,6 +113,10 @@ class RobotHandDebugExporter:
                     mano_hand_pose=prediction.hand_pose,
                     mano_betas=prediction.betas,
                     mano_transl=prediction.transl,
+                    init_robot_global_orient=self._init_global_orient(
+                        prediction=prediction,
+                        gripper_t_object=gripper_t_object,
+                    ),
                 )
             vertices_object, faces = self.mesh_exporter.mesh_for_pose(
                 joint_names=result.robot_joint_names,
@@ -141,6 +149,21 @@ class RobotHandDebugExporter:
             metadata[f"{prefix}_{name}_fit_error"] = dict(result.fit_error)
         metadata[f"{prefix}_joint_names"] = list(self.retargeter.robot_joint_names)
         return metadata
+
+    def _init_global_orient(
+        self,
+        *,
+        prediction: RobotHandPrediction,
+        gripper_t_object: np.ndarray,
+    ) -> np.ndarray | None:
+        if prediction.init_global_orient is not None:
+            return prediction.init_global_orient
+        if self.debug_spec.hand_type == "sharpa":
+            return sharpa_wave_right_global_orient_from_gripper_mano(
+                mano_global_orient_object=prediction.global_orient,
+                gripper_t_object=gripper_t_object,
+            )
+        return None
 
 
 class UrdfVisualMeshExporter:

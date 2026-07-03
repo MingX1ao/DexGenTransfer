@@ -22,7 +22,7 @@ class ManoToRobotRetargetConfig:
     mano_root: Path = Path("data/HandsAndObejects/mano")
     mano_side: str = "right"
     device: str = "auto"
-    landmark_fit_steps: int = 300
+    landmark_fit_steps: int = 1
 
 
 @dataclass(frozen=True)
@@ -145,16 +145,34 @@ class ManoToRobotRetargeter:
             betas=mano_betas,
             transl=mano_transl,
         )
+        target_wrist_translation = target_landmarks[:, 0, :]
         init_robot_trans = (
-            mano_transl
+            target_wrist_translation
             if init_robot_trans is None
             else np.asarray(init_robot_trans, dtype=np.float32).reshape(batch_size, 3)
         )
-        init_robot_global_orient = (
-            mano_global_orient
-            if init_robot_global_orient is None
-            else np.asarray(init_robot_global_orient, dtype=np.float32).reshape(batch_size, 3)
-        )
+        if init_robot_global_orient is None:
+            if self._robot_model.spec.mano_to_global_orient_seed is None:
+                init_robot_global_orient = mano_global_orient
+            else:
+                init_robot_global_orient = (
+                    self._robot_model.spec.mano_to_global_orient_seed(mano_global_orient)
+                )
+        else:
+            init_robot_global_orient = np.asarray(
+                init_robot_global_orient,
+                dtype=np.float32,
+            ).reshape(batch_size, 3)
+        if init_robot_joints is None:
+            if self._robot_model.spec.mano_to_joint_seed is None:
+                raise ValueError(
+                    "init_robot_joints is required when robot_spec does not provide "
+                    "mano_to_joint_seed"
+                )
+            init_robot_joints = self._robot_model.spec.mano_to_joint_seed(
+                mano_hand_pose,
+                list(self._robot_model.joint_names),
+            )
         fit = self._fitter.fit_batch(
             target_landmarks=target_landmarks,
             init_trans=init_robot_trans,

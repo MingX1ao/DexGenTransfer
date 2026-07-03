@@ -3,7 +3,7 @@ from __future__ import annotations
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import torch
@@ -17,7 +17,8 @@ class RobotHandSpec:
     name: str
     urdf_path: Path
     landmark_links: dict[str, str]
-    joint_seed: dict[str, float]
+    mano_to_joint_seed: Callable[[np.ndarray, list[str]], np.ndarray] | None = None
+    mano_to_global_orient_seed: Callable[[np.ndarray], np.ndarray] | None = None
 
     def __post_init__(self) -> None:
         missing = sorted(set(MANO_LANDMARK_NAMES).difference(self.landmark_links))
@@ -94,21 +95,6 @@ class RobotHandModel:
             min=self.joint_limits.lower.unsqueeze(0),
             max=self.joint_limits.upper.unsqueeze(0),
         )
-
-    def seed_joints(
-        self,
-        *,
-        device: torch.device | None = None,
-        dtype: torch.dtype | None = None,
-    ) -> torch.Tensor:
-        target_device = device or self._device
-        target_dtype = dtype or self._dtype
-        values = torch.zeros(self.num_joints, dtype=target_dtype, device=target_device)
-        for index, joint_name in enumerate(self.joint_names):
-            values[index] = float(self.spec.joint_seed.get(joint_name, 0.0))
-        lower = self.joint_limits.lower.to(device=target_device, dtype=target_dtype)
-        upper = self.joint_limits.upper.to(device=target_device, dtype=target_dtype)
-        return torch.clamp(values, min=lower, max=upper)
 
     def landmarks(
         self,
@@ -232,17 +218,16 @@ class RobotHandLandmarkFitter:
             device=self.device,
         )
         if init_joints is None:
-            joints0 = self.hand_model.seed_joints(device=self.device).unsqueeze(0).expand(batch_size, -1)
-        else:
-            joints0 = torch.as_tensor(
-                np.asarray(init_joints, dtype=np.float32).reshape(
-                    batch_size,
-                    self.hand_model.num_joints,
-                ),
-                dtype=torch.float32,
-                device=self.device,
-            )
-            joints0 = self.hand_model.clamp_joints(joints0)
+            raise ValueError("init_joints is required; initialize robot joints from MANO pose")
+        joints0 = torch.as_tensor(
+            np.asarray(init_joints, dtype=np.float32).reshape(
+                batch_size,
+                self.hand_model.num_joints,
+            ),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        joints0 = self.hand_model.clamp_joints(joints0)
 
         trans = torch.nn.Parameter(trans0.clone())
         global_orient = torch.nn.Parameter(orient0.clone())
