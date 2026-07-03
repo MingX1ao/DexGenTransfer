@@ -124,6 +124,32 @@ joint generator. MANO predictions are first retargeted to a robot hand as a
 coarse pose, then later refined by contact-map optimization or another residual
 method.
 
+The 45D MANO `hand_pose` vector uses 15 local axis-angle joint blocks in the
+SMPL-X MANO order below. This order is a fixed contract for all future
+MANO-to-hand mappings:
+
+```text
+block  dims   semantic joint
+0      00-02  index MCP
+1      03-05  index PIP
+2      06-08  index DIP
+3      09-11  middle MCP
+4      12-14  middle PIP
+5      15-17  middle DIP
+6      18-20  pinky MCP
+7      21-23  pinky PIP
+8      24-26  pinky DIP
+9      27-29  ring MCP
+10     30-32  ring PIP
+11     33-35  ring DIP
+12     36-38  thumb CMC
+13     39-41  thumb MCP
+14     42-44  thumb IP
+```
+
+In short: `index, middle, pinky, ring, thumb`. Do not assume ring and pinky are
+adjacent in anatomical order inside the MANO vector.
+
 Sharpa Wave right hand assets are organized under:
 
 ```text

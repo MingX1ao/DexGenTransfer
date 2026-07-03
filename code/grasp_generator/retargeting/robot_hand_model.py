@@ -187,8 +187,8 @@ class RobotHandLandmarkFitter:
         config: RobotHandLandmarkFitConfig | None = None,
     ) -> None:
         self.config = RobotHandLandmarkFitConfig() if config is None else config
-        if self.config.steps <= 0:
-            raise ValueError("steps must be positive")
+        if self.config.steps < 0:
+            raise ValueError("steps must be non-negative")
         self.device = _resolve_device(self.config.device)
         self.hand_model = hand_model.to(device=self.device, dtype=torch.float32)
 

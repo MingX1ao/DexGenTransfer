@@ -22,7 +22,7 @@ class ManoToRobotRetargetConfig:
     mano_root: Path = Path("data/HandsAndObejects/mano")
     mano_side: str = "right"
     device: str = "auto"
-    landmark_fit_steps: int = 1
+    landmark_fit_steps: int = 50
 
 
 @dataclass(frozen=True)
@@ -236,5 +236,5 @@ class ManoToRobotRetargeter:
     def _validate_config(self) -> None:
         if self.config.mano_side not in ("right", "left"):
             raise ValueError("mano_side must be 'right' or 'left'")
-        if self.config.landmark_fit_steps <= 0:
-            raise ValueError("landmark_fit_steps must be positive")
+        if self.config.landmark_fit_steps < 0:
+            raise ValueError("landmark_fit_steps must be non-negative")

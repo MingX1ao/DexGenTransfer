@@ -61,6 +61,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Model posterior conditioning. auto reads it from the checkpoint args.",
     )
+    parser.add_argument(
+        "--retarget-landmark-fit-steps",
+        type=int,
+        default=50,
+        help=(
+            "Landmark fitting steps for optional robot-hand retargeting export. "
+            "Use 0 only for seed-mapping diagnostics."
+        ),
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
@@ -111,6 +120,7 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         mano_root=args.mano_asset_root.resolve(),
         mano_side=args.mano_side,
         device=args.device,
+        landmark_fit_steps=int(args.retarget_landmark_fit_steps),
     )
 
     selected = _select_indices(
@@ -148,6 +158,7 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         "hand_type": str(args.hand_type),
         "weights": args.weights,
         "posterior_conditioning": posterior_conditioning,
+        "retarget_landmark_fit_steps": int(args.retarget_landmark_fit_steps),
         "seed": int(args.seed),
         "records": records,
     }
@@ -573,6 +584,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--max-samples must be positive")
     if args.diffusion_steps <= 0:
         raise ValueError("--diffusion-steps must be positive")
+    if args.retarget_landmark_fit_steps < 0:
+        raise ValueError("--retarget-landmark-fit-steps must be non-negative")
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:

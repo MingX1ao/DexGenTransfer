@@ -1,192 +1,233 @@
 # Grasp Generator Development Plan
 
-Status date: 2026-06-23.
+Status date: 2026-07-03.
 
 ## Goal
 
-Build a data-driven grasp generator centered on the gripper policy frame and a
-shared MANO-centered latent grasp representation for dexterous hands.
+Build a data-driven dexterous grasp generator centered on the selected gripper
+candidate frame, with MANO as the shared canonical hand representation.
 
-The generator should replace the current attempt to discover a full dexterous
-grasp through contact-map-only gradient optimization. Force-closure or contact
-refinement can still be used later, but only as a local refinement after the
-model has produced a plausible wrist pose, contact intent, and embodiment
-specific hand output.
+The generator should provide a plausible coarse dexterous grasp from local
+partial object geometry. Hand-specific control should be layered after this
+canonical MANO stage, either as a learned embodiment residual or as local
+optimization driven by contact intent. The core generator should not be coupled
+to Shadow Hand, Sharpa Wave, or any other single robot hand.
 
-The core model should not be tightly coupled to Shadow Hand joint dimensions.
-MANO is the shared canonical representation for dexterous hand output; Shadow
-Hand and later hand types are embodiment heads on top of that representation.
-The embodiment heads should support one-shot calibration-style adaptation to
-unseen hand types with different finger counts and joint counts.
+## Current Mainline
 
-## Intended Input
-
-- Local partial object point cloud in the selected gripper candidate frame.
-- The first training baseline should use only the partial point cloud because
-  it is already expressed in the selected gripper frame and carries the local
-  geometry/view context.
-- Optional future gripper or policy metadata: selected candidate frame,
-  approach axis, closing axis, width, score, rank, and policy metadata.
-- Optional predicted gripper-contact map from the existing contact prior.
-
-## Intended Output
-
-Shared outputs:
-
-- Wrist or palm SE(3) target/residual relative to the selected gripper frame.
-- MANO parameters as the canonical dexterous hand representation.
-- Optional confidence or critic score for candidate selection.
-
-Embodiment-specific outputs:
-
-- Shadow Hand joint preshape for the current DexGraspNet supervision path.
-- Later Allegro, LEAP, or other hand-specific heads without changing the shared
-  encoder/latent/decoder.
-
-## Model Structure
-
-Target architecture:
+The current pipeline is:
 
 ```text
-partial points in the selected gripper frame
-  -> encoder
-  -> hand-agnostic grasp latent
-  -> decoder
-  -> heads
+partial object point cloud in selected gripper frame
+  -> MANO-centered grasp generator
+  -> MANO wrist translation + MANO pose
+  -> MANO-to-robot retargeting
+  -> downstream rollout or local refinement
 ```
 
-Current structural direction:
+The active supervised backbone predicts a 51D target:
 
-- Use an independently implemented PointNet++ MSG encoder for the partial point
-  cloud to extract stable local geometry features.
-- Do not use an explicit gripper-context branch in the first baseline. The
-  partial cloud is already represented in the selected gripper frame, so adding
-  a separate context vector is deferred until there is evidence it improves the
-  model.
-- Keep the shared latent compact and semantic, with the explicit goal of
-  compressing high-dimensional hand/object contact structure into a lower-
-  dimensional grasp representation.
-- Use a CVAE-style training structure with a shared PointNet++ encoder for
-  full and partial object point clouds. During training, the posterior encoder
-  uses full object geometry plus the grasp target to infer `q(z | full_obj,
-  grasp)`. The posterior fuses full-cloud features and grasp targets with
-  FiLM-style conditioning. The decoder uses `z` and the partial-cloud condition
-  to predict the grasp target.
-- Let the main decoder use a diffusion-style generative form so it can model
-  multi-modal grasp distributions. The diffusion target couples gripper-frame
-  MANO wrist-joint translation and MANO parameters rather than predicting them
-  from unrelated heads. The denoising decoder should follow a Diffusion
-  Policy-like 1D CNN U-Net design, with `condition_feature + z` injected as
-  global conditioning.
-- Keep the MANO backbone separate from embodiment heads. Train the backbone
-  first on MANO supervision, then train embodiment heads in a later stage on
-  the frozen backbone outputs.
+```text
+grasp_pose(6) + hand_pose(45)
+```
 
-Expected heads:
+where `grasp_pose = wrist_translation(3) + mano_orient(3)` in the gripper
+frame. The 45D MANO `hand_pose` uses the fixed SMPL-X MANO joint block order
+documented in `README.md`: `index, middle, pinky, ring, thumb`.
 
-- `PosteriorEncoder`: predicts the CVAE posterior from shared full-cloud
-  features and the paired grasp target.
-- `GraspDiffusionDecoder`: predicts gripper-frame MANO wrist-joint translation
-  and MANO parameters from sampled latent code and partial-cloud condition
-  features.
-- Later hand-specific heads are out of the backbone training path and should be
-  added as separate models or scripts.
+The Sharpa Wave retargeting path now runs through semantic landmark fitting.
+Zero-step retargeting is useful only as a seed-mapping diagnostic; normal
+visualization and downstream use should keep landmark fitting enabled.
 
 ## Module Boundary
 
-This folder owns model definitions, target encoding, training losses, inference
-wrappers, and grasp-generator-specific metrics.
+`code/grasp_generator` owns:
 
-The existing `code/contact_adapter` package should continue to own rollout
-collection, derived VGN datasets, simulator integration, and runtime execution.
-The generator can be called from `contact_adapter` once its inference interface
+- MANO-centered model definitions and training losses.
+- Packed MANO dataset loading and target normalization.
+- MANO prediction export and debug visualization.
+- MANO-to-robot retargeting libraries and hand-specific retargeting specs.
+- Future embodiment heads or generator-conditioned refinement modules that are
+  directly tied to the MANO backbone.
+
+`code/contact_adapter` should continue to own simulator integration, policy
+execution, rollout collection, success evaluation, and runtime task plumbing.
+The generator should be called from `contact_adapter` after its inference API
 is stable.
 
-Concrete usage examples and CLI commands belong in `README.md`; this plan
-should track design intent, implementation state, and near-term work.
+`code/offline_baseline` remains the reference implementation for
+gradient-based grasp refinement. Any contact-map refinement path in this module
+should reuse its validated ideas and interfaces where practical, but avoid
+copying unrelated baseline assumptions into the generator.
 
-## Near-Term Tasks
+## Completed Work
 
-Completed:
+1. Built the DexGraspNet partial-view data path. Samples store hidden-surface
+   removed object points in object and gripper frames, gripper/wrist transforms,
+   Shadow Hand joints, and metadata for paired MANO supervision.
+2. Built the historical Shadow Hand to MANO supervision pipeline. Final MANO
+   targets are produced by semantic palm/finger/tip landmark fitting; static
+   force-closure remains diagnostic only.
+3. Packed the paired partial/full/MANO supervision into the current v3 memmap
+   dataset used by the backbone trainer.
+4. Implemented the first MANO-centered backbone: shared PointNet++ full/partial
+   cloud encoder, CVAE prior/posterior encoders, and diffusion-style decoder
+   for gripper-frame MANO wrist translation and pose.
+5. Implemented multi-GPU training support with `torchrun`, DDP, bf16 AMP, EMA
+   validation/checkpointing, synchronized validation metrics, and packed
+   dataset loading.
+6. Ran full packed training sweeps. The latest complete local run is
+   `outputs/grasp_generator/train_grasp_generator_packed/20260701_151722`,
+   with best epoch 99 by `val_prior_selection_score`.
+7. Added prediction debug export for object points, GT MANO, prior MANO,
+   posterior MANO, and optional robot-hand retargeting.
+8. Validated the MANO 45D hand-pose order empirically and documented it in
+   `README.md` as a fixed contract for all hand mappings.
+9. Brought up MANO prior retargeting to the Sharpa Wave right hand. The first
+   failure mode was caused by inspecting zero-step seed retargeting; semantic
+   landmark fitting aligns thumb/index/middle/ring/pinky landmarks correctly.
 
-1. Built and audited the DexGraspNet partial-view data path. The current
-   dataset stores hidden-surface-removed partial points in object and gripper
-   frames, gripper/wrist transforms, Shadow Hand joints, and debug PLY exports.
-   Parallel generation and deterministic manifest merging are implemented.
-2. Built the Shadow Hand -> MANO retargeting path. The final MANO targets are
-   fitted with semantic palm/finger/tip landmarks; mesh-overlap and
-   force-closure-refined pose fields are intentionally excluded from the dataset
-   contract. Static force-closure remains a diagnostic only.
-3. Completed the MANO retargeted dataset generation sweep and representative
-   visual audit. The accepted MANO dataset is the first canonical supervision
-   source for the MANO-centered generator.
-4. Added MANO debug and validation utilities, including batch PLY exports for
-   dataset inspection.
-5. Added the first modular MANO backbone skeleton: shared PointNet++ encoder
-   for full and partial clouds, CVAE posterior encoder, and diffusion-style
-   joint grasp decoder for MANO wrist-joint translation + MANO parameters.
-6. Added the first supervised training support: paired partial-view/MANO
-   dataset loader, grouped CVAE/DDPM training losses, and a train script with
-   timestep-conditioned diffusion training and EMA validation/checkpointing.
-7. Upgraded the training entry point for multi-GPU execution with `torchrun`
-   DDP, bf16 AMP on A100, rank-0 checkpoint/log writes, synchronized validation,
-   and data-loader prefetch/worker seeding.
-8. Switched the paired MANO dataset path resolution to a fast-start mode that
-   defers per-sample path validation until item access unless explicitly
-   requested.
+## Current Implementation Notes
 
-Next:
+The model is still a MANO backbone, not a complete robot-hand controller. The
+prior sample gives a coarse grasp in MANO space. Retargeting converts that
+coarse pose into a robot hand pose, but it does not yet guarantee task success,
+stable contacts, or physically refined closure.
 
-1. Measure end-to-end throughput on the 8-A100 machine and determine whether
-   the current pure PyTorch PointNet++ encoder is the dominant bottleneck.
-2. Tighten the first training target schema if needed after multi-GPU training,
-   especially wrist-frame convention, full/partial point-cloud pairing, MANO
-   pose representation, and whether betas should be fixed, predicted, or
-   ignored.
-3. Add validation/debug exports for predicted wrist and MANO mesh so early
-   training failures can be inspected visually.
-4. Evaluate whether a CUDA PointNet2 backend is warranted after the throughput
-   measurement, and switch the encoder backend behind a compatibility layer if
-   it is.
+The Sharpa path currently uses:
+
+- deterministic MANO hand-pose to Sharpa joint seed mapping;
+- a hand-specific global orientation seed for gripper-frame visualization;
+- semantic landmark fitting over the Sharpa URDF landmarks;
+- PLY export for visual inspection.
+
+The retargeted Sharpa pose should be treated as an initialization for downstream
+control or refinement, not as a final optimized grasp.
+
+## Next Decision
+
+There are two plausible next-stage paths. They answer different questions and
+can share the same MANO prior.
+
+### Option 1: MLP Residual Head + RL Rollout
+
+Train or initialize a hand-specific head that predicts a residual over the
+library-retargeted robot pose, then evaluate and improve it in simulator
+rollouts.
+
+Proposed flow:
+
+```text
+partial points
+  -> MANO prior latent and MANO pose
+  -> deterministic MANO-to-Sharpa retargeting
+  -> MLP residual head
+  -> Sharpa wrist/joint command
+  -> RL rollout and downstream task reward
+```
+
+Main work:
+
+1. Define the Sharpa command target precisely: wrist residual frame, joint
+   residual convention, joint limits, and whether residuals are absolute,
+   additive, or normalized.
+2. Add a small embodiment residual model that consumes MANO pose, prior latent,
+   partial-cloud condition feature, and retargeted Sharpa seed.
+3. Build an inference wrapper that returns both the deterministic seed and the
+   residual-adjusted robot command.
+4. Integrate the wrapper into `contact_adapter` staged rollout code.
+5. Use simulator success signals to decide whether the residual head should be
+   supervised from data first, optimized by RL, or trained with a hybrid loss.
+
+Advantages:
+
+- Directly targets downstream success.
+- Keeps runtime fast after training.
+- Provides a clean embodiment-specific module without changing the MANO
+  backbone.
+
+Risks:
+
+- Requires a stable simulator rollout loop and reward definition.
+- May overfit to one hand or one task if the residual head is trained only from
+  sparse rollout success.
+- The residual target is underconstrained unless contact/task metrics are
+  designed carefully.
+
+### Option 2: Contact Map + Gradient-Based Refinement
+
+Use the MANO prior latent and partial point cloud to generate contact intent,
+then refine the retargeted robot pose with optimization similar to
+`code/offline_baseline`.
+
+Proposed flow:
+
+```text
+partial points
+  -> MANO prior latent and MANO pose
+  -> contact-map generator conditioned on prior latent
+  -> deterministic MANO-to-Sharpa retargeting
+  -> gradient-based wrist/joint refinement
+  -> refined Sharpa command
+```
+
+Main work:
+
+1. Define the contact-map target in the selected gripper frame: point-wise
+   contact probability, contact region labels, or weighted target points.
+2. Condition the contact generator on the MANO prior latent and partial-cloud
+   features so contact intent is consistent with the generated hand pose.
+3. Port the useful refinement terms from `offline_baseline`: object SDF or
+   point-distance contact attraction, penetration avoidance, joint-limit
+   penalties, pose regularization to the retargeted seed, and optional
+   force-closure diagnostics.
+4. Implement Sharpa-specific differentiable hand landmarks or mesh/contact
+   proxies that are cheap enough for iterative optimization.
+5. Export before/after debug PLYs and per-term metrics so optimization failures
+   are inspectable.
+
+Advantages:
+
+- More interpretable than sparse RL: contact targets, penetration, and pose
+  regularization can be inspected directly.
+- Can improve fine alignment without retraining the MANO backbone.
+- Naturally uses the existing dense-contact and offline-baseline work.
+
+Risks:
+
+- Runtime is slower and sensitive to loss weights.
+- Contact-map errors can pull the hand away from a plausible MANO prior.
+- Requires reliable object geometry or SDF access in the same frame as the
+  selected gripper candidate.
+
+## Recommended Near-Term Sequence
+
+1. Keep the MANO backbone frozen and treat its prior output as the canonical
+   coarse initializer.
+2. Add a small diagnostic script that compares MANO landmarks and Sharpa
+   landmarks before and after retarget fitting, reporting per-finger errors.
+   This should prevent future hand-mapping regressions.
+3. Decide the immediate downstream objective:
+   - choose Option 1 if the priority is closed-loop task success in simulation;
+   - choose Option 2 if the priority is interpretable contact-consistent grasp
+     refinement before RL.
+4. If choosing Option 1, define the Sharpa residual target and rollout API
+   first, then add the MLP residual head.
+5. If choosing Option 2, define the contact target and optimization variables
+   first, then build a minimal single-sample optimizer before adding a learned
+   contact generator.
 
 ## Open Questions
 
-- Which dataset provides the cleanest initial MANO-style supervision for the
-  shared canonical representation?
-- Should the first model predict a single deterministic grasp or multiple
-  candidates with a critic?
-- How much of the MANO-to-hand mapping should be fixed kinematically versus
-  learned as a residual, especially for unseen hand types?
-- What minimal calibration input is sufficient to adapt an embodiment head to
-  a new hand type with different finger count and joint count?
-- What wrist frame convention should be canonical between dataset training and
-  `contact_adapter` runtime execution?
-- Which parts of the latent should be shared across hands, and which should stay
-  inside embodiment-specific heads?
-
-## Current Implementation
-
-The current data path starts from the strict DexGraspNet partial-view builder.
-Each sample stores hidden-surface-removed object points in the selected gripper
-frame, object/gripper/wrist transforms, Shadow Hand joints, and metadata needed
-for paired MANO supervision. The full-surface builder remains a diagnostic path.
-
-The first offline retargeting stage converts Shadow Hand supervision into MANO
-targets. Shadow Hand joint angles are used only as an initialization seed; final
-MANO targets are produced by semantic palm/finger/tip landmark fitting. Static
-force-closure is retained as diagnostics, while force-closure-refined pose
-fields are intentionally omitted from the dataset contract.
-
-The model package now contains the first MANO-centered CVAE generator skeleton:
-shared PointNet++ full/partial-cloud encoder, posterior encoder, and
-diffusion-style joint decoder for MANO wrist-joint translation plus MANO
-parameters. The embodiment head is now a separate model and training script.
-
-The training package now contains the first supervised baseline support: paired
-partial-view/MANO dataset loading, grouped CVAE/DDPM losses, and a training
-script with timestep-conditioned diffusion training, bf16 AMP, DDP support,
-and EMA model tracking. The embodiment head is not part of this training path.
-
-Debug utilities cover partial-view PLY export and MANO sample export. These
-tools are for audit and failure inspection; they are not the gate for the first
-supervised model dataset.
+- Should the first downstream objective optimize for stable lift, local contact
+  quality, or exact imitation of MANO/retargeted pose?
+- Which frame should own robot wrist residuals during rollout: gripper frame,
+  object frame, or robot hand TCP frame?
+- Should Sharpa residuals modify only finger joints first, or both wrist and
+  finger joints?
+- For contact refinement, should contact targets live on object points, hand
+  links, MANO landmarks, or robot-hand surface samples?
+- How much latency is acceptable at runtime if contact-map optimization is used
+  inside `contact_adapter`?
+- What should be shared across future hands: MANO prior latent only, contact
+  intent, residual-head architecture, or optimization losses?
