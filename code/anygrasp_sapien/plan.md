@@ -1,386 +1,192 @@
 # AnyGrasp + RoboDex Simulation Plan
 
-## Goal
+## Current Goal
 
-Build a clean AnyGrasp integration path for the RoboDex ManiSkill/SAPIEN simulation environment.
+Maintain a clean AnyGrasp integration path for the RoboDex ManiSkill/SAPIEN
+grasping environment.
 
-The first target is not policy training or teleoperation. The first target is a deterministic single-environment pipeline:
+The current pipeline is a deterministic single-environment loop:
 
 1. Start a RoboDex grasping environment.
-2. Capture RGB-D from the RoboDex `base_camera`.
-3. Convert the camera observation into the point cloud format expected by AnyGrasp.
+2. Capture RGB-D from the wrist `hand_camera` policy view plus top
+   `base_camera` and table-parallel `side_camera` debug views.
+3. Convert the policy-camera RGB-D observation into the point cloud convention
+   expected by AnyGrasp.
 4. Run AnyGrasp inference.
-5. Transform predicted grasps from camera frame into RoboDex/SAPIEN world frame.
-6. Save debug artifacts and verify that the predicted grasp is geometrically plausible around the simulated object.
+5. Transform the selected grasp from camera CV frame into RoboDex/SAPIEN world
+   frame.
+6. Convert the grasp orientation into a Panda `panda_hand_tcp` target.
+7. Execute pre-grasp, descend, close, and lift with `pd_ee_pose`.
+8. Save RGB-D, overlays, videos, summaries, and batch-run records.
 
-## Scope
+## Completed
 
-In scope:
+- Validated the upstream AnyGrasp SDK demo in the `grasp-generator` conda
+  environment.
+- Added RoboDex environment creation through `code/anygrasp_sapien/simulation`.
+- Added RGB-D extraction from ManiSkill `obs_mode="rgbd"` observations.
+- Added camera intrinsics/extrinsics extraction from `sensor_param`.
+- Added AnyGrasp-compatible point cloud construction from OpenCV camera
+  intrinsics.
+- Added AnyGrasp runtime wrapper around the SDK under
+  `data/githubRepo/anygrasp_sdk/grasp_detection`.
+- Added object-centered camera-frame workspace limits using the RoboDex object
+  pose.
+- Added camera CV to world frame conversion using ManiSkill `extrinsic_cv`.
+- Added conversion from AnyGrasp rotation to Panda TCP rotation.
+- Added debug exports:
+  - `rgb.png`
+  - `rgb_side.png`
+  - `rgb_top.png`
+  - `depth_vis.png`
+  - `camera_params.json`
+  - `grasp_overlay_initial.png`
+  - `grasp_overlay_initial_side.png`
+  - `grasp_overlay_initial_top.png`
+  - `summary.json`
+- Added execution videos for `base_camera`, `side_camera`, and `hand_camera`.
+- Raised default camera output resolution to 640x480 for wrist, top, and side
+  views.
+- Switched execution to always use AnyGrasp orientation; no vertical fallback is
+  retained.
+- Removed the fixed world-z grasp height offset so the grasp target uses
+  AnyGrasp's predicted center directly.
+- Added batch execution over multiple `obj-id` values with per-object output
+  directories and `batch_summary.json`.
+- Documented local script usage in `README.md`.
 
-- RoboDex task environment under `data/githubRepo/RoboDex`.
-- AnyGrasp SDK under `data/githubRepo/anygrasp_sdk/grasp_detection`.
-- Single env, CPU/GPU-compatible debug scripts.
-- RGB-D observation extraction from ManiSkill `obs_mode="rgbd"` or equivalent sensor calls.
-- Camera intrinsics/extrinsics extraction.
-- Point cloud creation in the same convention used by AnyGrasp demo.
-- AnyGrasp output parsing, filtering, and frame conversion.
-- Debug exports for inspection.
+## Current Entry Points
 
-Out of scope for the first pass:
-
-- LeRobot datasets.
-- Teleoperation.
-- Offline diffusion / PPO training.
-- Full robot motion planning and execution.
-- Multi-env vectorized inference.
-- Hand-specific grasp retargeting.
-
-## Environment Assumptions
-
-Use:
-
-```bash
-/data/home/wjh/miniforge3/envs/grasp-generator/bin/python
-```
-
-Expected core versions:
-
-```text
-mani_skill==3.0.0b22
-gymnasium==0.29.1
-torch==2.6.0
-open3d==0.19.0
-graspnetAPI==1.2.11
-```
-
-Do not force `numpy==1.20.3` or `transforms3d==0.3.1` unless AnyGrasp runtime breaks. The installed AnyGrasp demo is already known to run in the current environment.
-
-RoboDex YCB assets must exist before importing `task.grasping`:
-
-```text
-/data/home/wjh/.maniskill/data/assets/mani_skill2_ycb/info_pick_v0.json
-```
-
-## Existing Inputs
-
-AnyGrasp demo reference:
-
-```text
-data/githubRepo/anygrasp_sdk/grasp_detection/demo.py
-```
-
-The demo expects:
-
-- RGB image as `float32`, shape `(H, W, 3)`, range `[0, 1]`.
-- Depth image in millimeters, then converted with `scale = 1000.0`.
-- Camera intrinsics `fx, fy, cx, cy`.
-- Point cloud in camera frame:
-
-```python
-points_z = depths / scale
-points_x = (xmap - cx) / fx * points_z
-points_y = (ymap - cy) / fy * points_z
-points = np.stack([points_x, points_y, points_z], axis=-1)
-```
-
-RoboDex grasping task reference:
-
-```text
-data/githubRepo/RoboDex/task/grasping.py
-```
-
-Relevant default camera:
-
-```text
-base_camera
-width: 320
-height: 240
-fov: 58 deg
-near: 0.01
-far: 100
-eye: [-0.5, -0.15, 0.6]
-target: [-0.15, -0.15, 0.10]
-```
-
-## Proposed File Layout
-
-Create small, testable modules under `code/anygrasp_sapien`:
-
-```text
-code/anygrasp_sapien/
-├── README.md
-├── plan.md
-├── robodex_env.py          # create/reset RoboDex env and extract unwrapped env handles
-├── rgbd.py                 # normalize ManiSkill RGB-D observations and camera params
-├── pointcloud.py           # depth/intrinsics to AnyGrasp point cloud
-├── anygrasp_runner.py      # import/load AnyGrasp once, run inference
-├── transforms.py           # camera/world/grasp pose conversions
-├── debug_export.py         # save rgb/depth/points/grasps metadata
-└── scripts/
-    ├── smoke_rgbd.py       # verify RGB-D extraction from RoboDex
-    ├── smoke_anygrasp.py   # run AnyGrasp on one RoboDex frame
-    └── inspect_grasp.py    # export visual/debug artifacts for one seed/object
-```
-
-Keep RoboDex source changes minimal. Prefer importing RoboDex as an external repo through `PYTHONPATH`.
-
-## Phase 1: Environment Smoke Test
-
-Objective: verify RoboDex can launch the target grasping environment with camera observations.
-
-Steps:
-
-1. Set `PYTHONPATH` to include RoboDex:
-
-   ```bash
-   export PYTHONPATH=/data/home/wjh/Gripper-Hand-Adapter/data/githubRepo/RoboDex:${PYTHONPATH}
-   ```
-
-2. Import `task.grasping`.
-3. Create a single env, likely starting with:
-
-   ```python
-   gym.make(
-       "PickSpecificSingleYCB-v1",
-       num_envs=1,
-       obs_mode="rgbd",
-       control_mode="pd_joint_pos",
-       render_mode="rgb_array",
-       obj_id=0,
-   )
-   ```
-
-4. Reset with fixed seed.
-5. Confirm observation contains `sensor_data/base_camera`.
-6. Print RGB shape, depth shape, dtype, min/max values.
-
-Acceptance:
-
-- Env reset succeeds.
-- `base_camera` RGB and depth are accessible.
-- A debug RGB/depth pair can be saved.
-
-## Phase 2: RGB-D Normalization
-
-Objective: robustly convert ManiSkill camera output into NumPy arrays.
-
-Implementation notes:
-
-- Accept torch tensors or NumPy arrays.
-- Remove batch dimension for `num_envs=1`.
-- Normalize RGB to `float32` in `[0, 1]`.
-- Determine depth convention from observed values:
-  - If depth is already meters, keep meters.
-  - If depth is integer millimeters, convert to meters.
-- Mask invalid depth:
-
-```text
-depth > near
-depth < workspace_far
-finite(depth)
-```
-
-Acceptance:
-
-- `rgb_float`: `(H, W, 3)`, `float32`, `[0, 1]`.
-- `depth_m`: `(H, W)`, `float32`, meters.
-- Depth statistics look physically plausible for tabletop scene.
-
-## Phase 3: Camera Intrinsics and Point Cloud
-
-Objective: reproduce AnyGrasp demo point-cloud construction from RoboDex camera parameters.
-
-Implementation notes:
-
-- Prefer reading camera intrinsics from ManiSkill `sensor_param`.
-- Fallback: compute intrinsics from camera width/height/FOV.
-- For vertical FOV:
-
-```python
-fy = height / (2 * tan(fov_y / 2))
-fx = fy
-cx = (width - 1) / 2
-cy = (height - 1) / 2
-```
-
-- Build `points_cam` in AnyGrasp camera convention.
-- Keep paired `colors` flattened with the same valid-depth mask.
-
-Acceptance:
-
-- Point cloud min/max is consistent with RoboDex camera placement.
-- Open3D export can visualize the table/object cloud.
-
-## Phase 4: AnyGrasp Runtime Wrapper
-
-Objective: load AnyGrasp once and run it on RoboDex point clouds.
-
-Implementation notes:
-
-- Add SDK path at runtime:
-
-```text
-data/githubRepo/anygrasp_sdk/grasp_detection
-```
-
-- Use the same required runtime files as the validated demo:
-
-```text
-gsnet.so
-lib_cxx.so
-license/
-log/checkpoint_detection.pth
-```
-
-- Match README runtime environment:
+Single execution:
 
 ```bash
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/debug/execute_grasp.py \
+  --obj-id 2 \
+  --seed 0 \
+  --output-dir outputs/anygrasp_sapien/execute_grasp_seed0_obj2 \
+  --steps-per-phase 30 \
+  --fps 20
+```
+
+Batch execution:
+
+```bash
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/debug/batch_execute_grasps.py \
+  --obj-ids 2 3 4 \
+  --seed 0 \
+  --output-root outputs/anygrasp_sapien/batch_execute_grasps \
+  --continue-on-error \
+  -- --steps-per-phase 30 --fps 20
+```
+
+Perception/debug bundle:
+
+```bash
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/debug/export_debug_bundle.py \
+  --obj-id 2 \
+  --seed 0 \
+  --output-dir outputs/anygrasp_sapien/debug_bundle_seed0_obj2
+```
+
+Required runtime environment:
+
+```bash
+export PYTHONPATH=/data/home/wjh/Gripper-Hand-Adapter/code:/data/home/wjh/Gripper-Hand-Adapter/data/githubRepo/RoboDex
 export LD_LIBRARY_PATH=/data/home/wjh/miniforge3/pkgs/openssl-1.1.1w-h7f8727e_0/lib:${LD_LIBRARY_PATH}
 export OMP_NUM_THREADS=12
+export CUDA_VISIBLE_DEVICES=0
 ```
 
-- Mirror demo parameters:
+The SAPIEN/ManiSkill rendering scripts must run outside the restricted sandbox.
+
+## Coordinate Contract
+
+- Policy point clouds are built in OpenCV-style camera CV frame:
+  - `x = (u - cx) / fx * z`
+  - `y = (v - cy) / fy * z`
+  - `z = depth_m`
+- ManiSkill `extrinsic_cv` is treated as `world -> camera_cv`.
+- Camera point to world point:
 
 ```text
-max_gripper_width <= 0.1
-gripper_height = 0.03
-dense_grasp = False
-collision_detection = True
+p_world = R_cv_world.T @ (p_camera_cv - t_cv_world)
 ```
 
-Acceptance:
+- AnyGrasp `rotation_matrix` is transformed from camera CV frame to world frame.
+- The current Panda TCP mapping assumes:
+  - AnyGrasp local x axis is approach.
+  - AnyGrasp local y axis is binormal/closing-related.
+  - Panda TCP local z axis should align with approach.
+  - Panda TCP local y axis should align with the AnyGrasp binormal after
+    orthogonalization.
+- Panda `pd_ee_pose` uses absolute `panda_hand_tcp` pose in robot root frame.
+  RoboDex currently places the Panda root with translation only, so root
+  orientation matches world orientation.
 
-- `AnyGrasp.load_net()` succeeds.
-- A single RoboDex frame produces either a non-empty sorted `GraspGroup` or a clear "no grasp" result with saved debug inputs.
+## Remaining Work
 
-## Phase 5: Workspace Filtering
+### 1. Validate TCP and Grasp Frame Alignment
 
-Objective: avoid feeding table/background-dominated point clouds into AnyGrasp.
+The main unresolved issue is whether AnyGrasp's grasp frame center and axes are
+geometrically equivalent to Panda's `panda_hand_tcp` target frame.
 
-Initial approach:
+Checks to add:
 
-- Start with a broad camera-frame workspace based on observed point cloud bounds.
-- Then add object-aware filtering from RoboDex state:
-  - Use object pose and approximate bounding region in world frame.
-  - Transform candidate points to world frame.
-  - Keep points near the object and above the table.
+- Record actual TCP pose at pre-grasp, close, and lift.
+- Record left/right finger and finger pad poses at close.
+- Compare AnyGrasp gripper mesh centerline against Panda finger centerline.
+- Verify whether a fixed offset along approach is needed between AnyGrasp
+  gripper frame and `panda_hand_tcp`.
 
-Acceptance:
+### 2. Improve Approach Trajectory
 
-- The filtered cloud still contains the object.
-- The table plane does not dominate predicted grasps.
-- Repeated seeds produce stable non-empty candidates for easy YCB objects.
+Current motion uses a pre-grasp offset along world `+z`, then descends to the
+grasp center. This is simple but not frame-consistent for non-top-down grasps.
 
-## Phase 6: Frame Conversion
+Planned improvement:
 
-Objective: convert AnyGrasp candidate poses into RoboDex/SAPIEN world frame.
+- Move pre-grasp offset along negative/positive AnyGrasp approach axis after the
+  TCP frame convention is validated.
+- Keep the final grasp target at the AnyGrasp center unless the TCP calibration
+  check proves a geometric offset is required.
 
-Known frames to resolve:
+### 3. Evaluate Batch Results
 
-- AnyGrasp point cloud frame: camera frame from depth projection.
-- ManiSkill camera frame: verify axis convention from `sensor_param`/camera pose.
-- SAPIEN world frame: task/table/object frame.
-- Robot TCP frame: future execution target.
+Use `batch_execute_grasps.py` to collect a small object-id sweep and inspect:
 
-Implementation steps:
+- AnyGrasp candidate count.
+- Top grasp score and width.
+- Final TCP position.
+- Lift delta and max lift delta.
+- `is_grasping_after_close` and `is_grasping_after_lift`.
+- Wrist and top-view overlays.
 
-1. Export camera pose and intrinsics for each run.
-2. Create a known synthetic point or use object center to validate camera-to-world transform.
-3. Convert each grasp pose:
+This should identify whether failures are object-specific, pose-specific, or
+systematic frame/TCP alignment errors.
 
-```text
-T_world_grasp = T_world_camera @ T_camera_grasp
-```
+### 4. Tune Workspace and Camera Setup
 
-4. Save both camera-frame and world-frame grasp matrices.
-5. Validate visually by drawing grasp axes around the object point cloud.
+The workspace is currently centered around the known RoboDex object center in
+camera frame. This is sufficient for controlled debugging, but may need tuning.
 
-Acceptance:
+Possible improvements:
 
-- World-frame grasp centers lie near the object.
-- Grasp approach directions are physically plausible.
-- Transform test passes for a known point projected/unprojected through the camera.
-
-## Phase 7: Debug Artifacts
-
-For every smoke run, save:
-
-```text
-outputs/anygrasp_sapien/<run_name>/
-├── rgb.png
-├── depth.npy
-├── depth_vis.png
-├── camera_params.json
-├── points_cam.npy
-├── colors.npy
-├── grasps_cam.npy
-├── grasps_world.npy
-└── summary.json
-```
-
-`summary.json` should include:
-
-- env id
-- robot uid
-- object id/model id
-- seed
-- camera name
-- RGB/depth shape
-- point count before/after filtering
-- grasp count
-- top grasp score
-
-## Phase 8: Minimal CLI
-
-Provide a script like:
-
-```bash
-PYTHONPATH=/data/home/wjh/Gripper-Hand-Adapter/data/githubRepo/RoboDex \
-LD_LIBRARY_PATH=/data/home/wjh/miniforge3/pkgs/openssl-1.1.1w-h7f8727e_0/lib:${LD_LIBRARY_PATH} \
-OMP_NUM_THREADS=12 \
-/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  code/anygrasp_sapien/scripts/smoke_anygrasp.py \
-  --env-id PickSpecificSingleYCB-v1 \
-  --obj-id 0 \
-  --seed 0 \
-  --camera base_camera \
-  --checkpoint-path /data/home/wjh/Gripper-Hand-Adapter/data/githubRepo/anygrasp_sdk/grasp_detection/log/checkpoint_detection.pth \
-  --output-dir outputs/anygrasp_sapien/smoke_seed0_obj0
-```
-
-Acceptance:
-
-- Command runs from repo root.
-- No GUI is required.
-- Output directory contains RGB-D, point cloud, and grasp summary artifacts.
-
-## Phase 9: Later Robot Execution
-
-Only after perception is validated:
-
-1. Select top grasp by score and reachability.
-2. Convert grasp to Panda TCP target.
-3. Add pre-grasp offset along approach axis.
-4. Use RoboDex/ManiSkill control mode to move arm to pre-grasp and grasp pose.
-5. Close gripper or map grasp width to the target robot hand.
-6. Lift and evaluate object motion.
-
-This is intentionally deferred because perception frame correctness must be verified first.
-
-## Immediate Next Steps
-
-1. Confirm YCB assets exist and `task.grasping` imports.
-2. Implement `scripts/smoke_rgbd.py`.
-3. Run `smoke_rgbd.py` with fixed seed and save RGB-D artifacts.
-4. Implement point cloud conversion and Open3D export.
-5. Wrap AnyGrasp inference and run `smoke_anygrasp.py`.
-6. Validate camera-to-world transform with saved debug data.
+- Narrow the workspace around object geometry rather than only object center.
+- Filter table/background points more aggressively.
+- Compare `hand_camera` and `base_camera` policy inputs.
+- Tune head camera eye/target for clearer top-view inspection.
 
 ## Risks
 
-- ManiSkill RGB-D depth convention may differ from AnyGrasp demo assumptions.
-- Camera frame axis convention may require an additional fixed transform.
-- `base_camera` resolution/FOV may be too low for robust AnyGrasp; may need 640x480 or adjusted camera pose.
-- YCB table/background points may dominate without object-aware filtering.
-- AnyGrasp gripper geometry is parallel-jaw; RoboDex target hands may require a later retargeting layer.
-- AnyGrasp SDK license and binary loading must be run in the same environment settings as the validated demo.
+- AnyGrasp gripper frame semantics may not match Panda `panda_hand_tcp`.
+- AnyGrasp gripper geometry is parallel-jaw; later dexterous hand retargeting
+  will require a separate mapping layer.
+- Euler conversion for `pd_ee_pose` can be fragile near singular rotations.
+- Current motion does not include collision-aware motion planning.
+- Camera-frame convention mistakes can still appear as plausible overlays if
+  only one camera view is inspected.
+- AnyGrasp SDK license and binary loading require the same environment settings
+  as the validated demo.

@@ -35,7 +35,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--obj-id", type=int, default=2)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--policy-camera", default="hand_camera")
-    parser.add_argument("--video-cameras", nargs="+", default=["base_camera", "hand_camera"])
+    parser.add_argument("--video-cameras", nargs="+", default=["base_camera", "side_camera", "hand_camera"])
     parser.add_argument("--head-camera-eye", type=float, nargs=3, default=(0.38, -0.32, 0.52))
     parser.add_argument("--head-camera-target", type=float, nargs=3, default=(-0.08, -0.02, 0.13))
     parser.add_argument("--camera-width", type=int, default=640)
@@ -154,6 +154,17 @@ def main() -> None:
                 top_frame,
                 top_grasps,
                 output_dir / "grasp_overlay_top.png",
+                max_grasps=args.max_render_grasps,
+            )
+        if args.policy_camera != "side_camera":
+            side_frame = extract_base_camera_rgbd(obs, "side_camera")
+            save_rgb_image(side_frame, output_dir / "rgb_side.png")
+            side_grasps = grasps[:]
+            side_grasps.transform(transform_between_camera_cv_frames(policy_frame, side_frame))
+            draw_grasp_overlay(
+                side_frame,
+                side_grasps,
+                output_dir / "grasp_overlay_side.png",
                 max_grasps=args.max_render_grasps,
             )
         write_json(output_dir / "summary.json", summary)

@@ -124,8 +124,10 @@ execution.mp4
 camera_params.json
 depth_vis.png
 grasp_overlay_initial.png
+grasp_overlay_initial_side.png
 grasp_overlay_initial_top.png
 rgb.png
+rgb_side.png
 rgb_top.png
 summary.json
 ```
@@ -144,8 +146,9 @@ is_grasping_after_lift
 ```
 
 Current execution uses the AnyGrasp center and orientation directly. The default
-sensor resolution is 640x480 for both the wrist policy camera and the top/base
-debug camera.
+sensor resolution is 640x480 for the wrist policy camera, top/base debug
+camera, and side debug camera. `side_camera` is parallel to the table and is
+only used for videos and overlay images, not as policy input.
 
 ### Batch Grasp Execution
 
@@ -188,10 +191,13 @@ outputs/anygrasp_sapien/batch_execute_grasps/
 ├── batch_summary.json
 ├── obj_002_seed0/
 │   ├── execution_base_camera.mp4
+│   ├── execution_side_camera.mp4
 │   ├── execution_hand_camera.mp4
 │   ├── grasp_overlay_initial.png
+│   ├── grasp_overlay_initial_side.png
 │   ├── grasp_overlay_initial_top.png
 │   ├── rgb.png
+│   ├── rgb_side.png
 │   ├── rgb_top.png
 │   └── summary.json
 └── obj_003_seed0/

@@ -17,7 +17,7 @@ from anygrasp_sapien.debug.grasp_render import draw_grasp_overlay
 from anygrasp_sapien.debug.video import save_mp4
 from anygrasp_sapien.inference.anygrasp_runner import AnyGraspRunner
 from anygrasp_sapien.perception.pointcloud import build_anygrasp_pointcloud
-from anygrasp_sapien.perception.rgbd import extract_base_camera_rgbd, to_numpy
+from anygrasp_sapien.perception.rgbd import copy_rgbd_frame, extract_base_camera_rgbd, to_numpy
 from anygrasp_sapien.perception.workspace import workspace_around_camera_point, world_point_to_camera_cv
 from anygrasp_sapien.simulation.robodex_env import add_robodex_to_path, make_grasping_env
 from anygrasp_sapien.perception.transforms import (
@@ -38,7 +38,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--obj-id", type=int, default=2)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--policy-camera", default="hand_camera")
-    parser.add_argument("--video-cameras", nargs="+", default=["base_camera", "hand_camera"])
+    parser.add_argument("--video-cameras", nargs="+", default=["base_camera", "side_camera", "hand_camera"])
     parser.add_argument("--output-dir", default="outputs/anygrasp_sapien/execute_grasp_seed0_obj2")
     parser.add_argument("--head-camera-eye", type=float, nargs=3, default=(0.38, -0.32, 0.52))
     parser.add_argument("--head-camera-target", type=float, nargs=3, default=(-0.08, -0.02, 0.13))
@@ -68,7 +68,13 @@ def main() -> None:
     )
     try:
         obs, _ = env.reset(seed=args.seed)
-        frame = extract_base_camera_rgbd(obs, args.policy_camera)
+        frame = copy_rgbd_frame(extract_base_camera_rgbd(obs, args.policy_camera))
+        initial_top_frame = None
+        initial_side_frame = None
+        if args.policy_camera != "base_camera":
+            initial_top_frame = copy_rgbd_frame(extract_base_camera_rgbd(obs, "base_camera"))
+        if args.policy_camera != "side_camera":
+            initial_side_frame = copy_rgbd_frame(extract_base_camera_rgbd(obs, "side_camera"))
         points_cam, colors = build_anygrasp_pointcloud(frame, args.min_depth_m, args.max_depth_m)
         object_center_world = to_numpy(env.unwrapped.obj.pose.p)[0].astype(np.float32)
         object_center_cam = world_point_to_camera_cv(frame, object_center_world)
@@ -136,12 +142,18 @@ def main() -> None:
 
         save_rgbd_images(final_frame, output_dir, summary)
         draw_grasp_overlay(frame, grasps, output_dir / "grasp_overlay_initial.png", max_grasps=10)
-        if args.policy_camera != "base_camera":
-            top_frame = extract_base_camera_rgbd(obs, "base_camera")
+        if initial_top_frame is not None:
+            top_frame = initial_top_frame
             save_rgb_image(top_frame, output_dir / "rgb_top.png")
             top_grasps = grasps[:]
             top_grasps.transform(transform_between_camera_cv_frames(frame, top_frame))
             draw_grasp_overlay(top_frame, top_grasps, output_dir / "grasp_overlay_initial_top.png", max_grasps=10)
+        if initial_side_frame is not None:
+            side_frame = initial_side_frame
+            save_rgb_image(side_frame, output_dir / "rgb_side.png")
+            side_grasps = grasps[:]
+            side_grasps.transform(transform_between_camera_cv_frames(frame, side_frame))
+            draw_grasp_overlay(side_frame, side_grasps, output_dir / "grasp_overlay_initial_side.png", max_grasps=10)
         for camera_name, frames in result.frames_by_camera.items():
             save_mp4(np.stack(frames, axis=0), output_dir / f"execution_{camera_name}.mp4", fps=args.fps)
         write_json(output_dir / "summary.json", summary)

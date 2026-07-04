@@ -54,3 +54,13 @@ def extract_base_camera_rgbd(obs: dict, camera_name: str = "base_camera") -> Rgb
         extrinsic_cv=extrinsic_cv.astype(np.float32),
         cam2world_gl=cam2world_gl.astype(np.float32),
     )
+
+
+def copy_rgbd_frame(frame: RgbdFrame) -> RgbdFrame:
+    return RgbdFrame(
+        rgb=np.array(frame.rgb, copy=True),
+        depth_m=np.array(frame.depth_m, copy=True),
+        intrinsic_cv=np.array(frame.intrinsic_cv, copy=True),
+        extrinsic_cv=np.array(frame.extrinsic_cv, copy=True),
+        cam2world_gl=np.array(frame.cam2world_gl, copy=True),
+    )
