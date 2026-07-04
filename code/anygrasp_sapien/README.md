@@ -146,3 +146,62 @@ is_grasping_after_lift
 Current execution uses the AnyGrasp center and orientation directly. The default
 sensor resolution is 640x480 for both the wrist policy camera and the top/base
 debug camera.
+
+### Batch Grasp Execution
+
+Runs `execute_grasp.py` over multiple RoboDex `obj-id` values. Each object is
+executed in a separate subprocess so one failed object does not contaminate the
+next environment run.
+
+Explicit object ids:
+
+```bash
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/debug/batch_execute_grasps.py \
+  --obj-ids 2 3 4 \
+  --seed 0 \
+  --output-root outputs/anygrasp_sapien/batch_execute_grasps \
+  --continue-on-error \
+  -- --steps-per-phase 30 --fps 20
+```
+
+Inclusive object-id range:
+
+```bash
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/debug/batch_execute_grasps.py \
+  --obj-id-start 1 \
+  --obj-id-end 10 \
+  --seed 0 \
+  --output-root outputs/anygrasp_sapien/batch_execute_grasps \
+  --skip-existing \
+  --continue-on-error \
+  -- --steps-per-phase 30 --fps 20
+```
+
+Arguments after the standalone `--` are passed through to `execute_grasp.py`.
+
+Expected output layout:
+
+```text
+outputs/anygrasp_sapien/batch_execute_grasps/
+├── batch_summary.json
+├── obj_002_seed0/
+│   ├── execution_base_camera.mp4
+│   ├── execution_hand_camera.mp4
+│   ├── grasp_overlay_initial.png
+│   ├── grasp_overlay_initial_top.png
+│   ├── rgb.png
+│   ├── rgb_top.png
+│   └── summary.json
+└── obj_003_seed0/
+    └── ...
+```
+
+Useful batch flags:
+
+```text
+--skip-existing       Skip objects whose output summary.json already exists.
+--continue-on-error   Keep running later objects if one object fails.
+--dry-run             Print the per-object execute_grasp.py commands without running them.
+```

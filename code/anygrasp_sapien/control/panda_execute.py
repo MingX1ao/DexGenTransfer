@@ -25,7 +25,6 @@ def execute_anygrasp_pose_grasp(
     camera_names: list[str],
     tcp_rotation_world: np.ndarray,
     pregrasp_height: float = 0.18,
-    grasp_height_offset: float = 0.03,
     lift_height: float = 0.25,
     steps_per_phase: int = 50,
 ) -> ExecutionResult:
@@ -34,7 +33,7 @@ def execute_anygrasp_pose_grasp(
     object_heights = [initial_object_height]
 
     pregrasp_pos = grasp_center_world + np.array([0.0, 0.0, pregrasp_height], dtype=np.float32)
-    grasp_pos = grasp_center_world + np.array([0.0, 0.0, grasp_height_offset], dtype=np.float32)
+    grasp_pos = grasp_center_world
     lift_pos = grasp_pos + np.array([0.0, 0.0, lift_height], dtype=np.float32)
     tcp_euler = Rotation.from_matrix(tcp_rotation_world).as_euler("xyz").astype(np.float32)
 
