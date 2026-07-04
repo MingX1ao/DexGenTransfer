@@ -18,5 +18,5 @@ download_dexYCB.py
 # pdfs
 *.pdf
 
-# tests
-code/grasp_diffusion_baseline/
+# archived
+code/archived/
