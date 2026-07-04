@@ -49,3 +49,100 @@ log/checkpoint_detection.pth
 ```
 
 The checkpoint path must point to a file, not a directory.
+
+## Local Scripts
+
+Run commands from the repo root:
+
+```bash
+cd /data/home/wjh/Gripper-Hand-Adapter
+
+export PYTHONPATH=/data/home/wjh/Gripper-Hand-Adapter/code:/data/home/wjh/Gripper-Hand-Adapter/data/githubRepo/RoboDex
+export LD_LIBRARY_PATH=/data/home/wjh/miniforge3/pkgs/openssl-1.1.1w-h7f8727e_0/lib:${LD_LIBRARY_PATH}
+export OMP_NUM_THREADS=12
+export CUDA_VISIBLE_DEVICES=0
+```
+
+The scripts require SAPIEN/ManiSkill CUDA rendering. In this workspace they must
+be run outside the restricted sandbox.
+
+### Perception Debug Bundle
+
+Runs RoboDex reset, captures `base_camera` RGB-D, runs AnyGrasp, and writes a
+camera-view grasp overlay.
+
+```bash
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/debug/export_debug_bundle.py \
+  --obj-id 2 \
+  --seed 0 \
+  --output-dir outputs/anygrasp_sapien/debug_bundle_seed0_obj2
+```
+
+Expected outputs:
+
+```text
+base_camera.mp4
+camera_params.json
+depth_vis.png
+grasp_overlay.png
+rgb.png
+summary.json
+```
+
+No `.npy` files are written by this script.
+
+Camera pose can be overridden without changing RoboDex source:
+
+```bash
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/debug/export_debug_bundle.py \
+  --head-camera-eye 0.38 -0.32 0.52 \
+  --head-camera-target -0.08 -0.02 0.13
+```
+
+### Grasp Execution Attempt
+
+Runs perception, converts the top AnyGrasp grasp center into world coordinates,
+then uses Panda `pd_ee_pose` control with the AnyGrasp-derived TCP orientation
+for a simple pre-grasp, descend, close, and lift sequence.
+
+```bash
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/debug/execute_grasp.py \
+  --obj-id 2 \
+  --seed 0 \
+  --output-dir outputs/anygrasp_sapien/execute_grasp_seed0_obj2 \
+  --steps-per-phase 30 \
+  --fps 20
+```
+
+Expected outputs:
+
+```text
+execution.mp4
+camera_params.json
+depth_vis.png
+grasp_overlay_initial.png
+grasp_overlay_initial_top.png
+rgb.png
+rgb_top.png
+summary.json
+```
+
+`summary.json` records:
+
+```text
+top_grasp_score
+grasp_center_cam
+grasp_center_world
+initial_object_height
+final_object_height
+lift_delta
+is_grasping_after_close
+is_grasping_after_lift
+```
+
+Current execution uses the AnyGrasp center and orientation directly. The default
+sensor resolution is 640x480 for both the wrist policy camera and the top/base
+debug camera.

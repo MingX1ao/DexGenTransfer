@@ -102,7 +102,7 @@ Preferred full training command:
 cd /data/home/wjh/Gripper-Hand-Adapter
 OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   -m grasp_generator.scripts.train.train_grasp_generator \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_contact_packed_v4 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_packed_v4 \
   --output-root outputs/grasp_generator/train_grasp_generator_packed \
   --batch-size 128 \
   --num-workers 8 \
@@ -157,7 +157,7 @@ Audit the generated contact labels and optionally export colored PLYs:
 cd /data/home/wjh/Gripper-Hand-Adapter
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.audit_packed_mano_contact \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_contact_packed_v4 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_packed_v4 \
   --output-dir outputs/grasp_generator/contact_target_audit \
   --split val \
   --start-index 0 \
@@ -172,7 +172,7 @@ Train the contact head from the current MANO backbone initialization:
 cd /data/home/wjh/Gripper-Hand-Adapter
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.train.train_contact_head \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_contact_packed_v4 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_packed_v4 \
   --backbone-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260701_151722/best.pt \
   --output-root outputs/grasp_generator/train_contact_head \
   --epochs 20 \
@@ -212,7 +212,7 @@ cd /data/home/wjh/Gripper-Hand-Adapter
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.export_grasp_generator_predictions \
   --checkpoint outputs/grasp_generator/train_grasp_generator_packed/<run_id>/best.pt \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_contact_packed_v4 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_packed_v4 \
   --mano-asset-root data/HandsAndObejects/mano \
   --output-dir outputs/grasp_generator/prediction_debug_export \
   --start-index 0 \

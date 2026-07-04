@@ -20,3 +20,7 @@ download_dexYCB.py
 
 # archived
 code/archived/
+
+
+# .env
+.*

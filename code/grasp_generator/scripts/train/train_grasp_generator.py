@@ -145,23 +145,20 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     _validate_args(args)
     distributed = _distributed_requested(args)
     rank, local_rank, world_size = _distributed_info(distributed)
+    device = resolve_device(args.device, local_rank=local_rank)
     if distributed:
+        process_group_device = None
+        if device.type == "cuda":
+            torch.cuda.set_device(device)
+            process_group_device = device
         if not dist.is_initialized():
-            dist.init_process_group(backend=args.backend)
-        if torch.cuda.is_available():
-            torch.cuda.set_device(local_rank)
+            dist.init_process_group(backend=args.backend, device_id=process_group_device)
 
     torch.manual_seed(args.seed + rank)
     np.random.seed(args.seed + rank)
-    device = resolve_device(args.device, local_rank=local_rank)
     _configure_torch_runtime(device)
 
-    dataset = build_training_dataset(args)
-    train_dataset, val_dataset = split_dataset(
-        dataset,
-        val_fraction=float(args.val_fraction),
-        seed=int(args.seed),
-    )
+    train_dataset, val_dataset, base_dataset, split_source = build_train_val_datasets(args)
 
     train_sampler = None
     val_sampler = None
@@ -237,14 +234,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             run_dir / "args.json",
             {
                 **vars(args),
-                "normalization": dataset.normalizer.config(),
+                "normalization": base_dataset.normalizer.config(),
+                "split_source": split_source,
                 "distributed": distributed,
                 "rank": rank,
                 "world_size": world_size,
                 "amp_dtype": args.amp_dtype,
             },
         )
-    _barrier()
+    _barrier(device)
 
     latest_checkpoint_path = run_dir / "latest.pt"
     best_checkpoint_path = run_dir / "best.pt"
@@ -269,7 +267,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             scaler=scaler,
             distributed=distributed,
         )
-        _barrier()
+        _barrier(device)
         with ema.apply_to(_unwrap_model(model)):
             val_metrics = evaluate(
                 model,
@@ -294,7 +292,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 epoch=epoch + 1,
                 metrics=row,
                 ema=ema,
-                normalization=dataset.normalizer.config(),
+                normalization=base_dataset.normalizer.config(),
             )
             torch.save(checkpoint, latest_checkpoint_path)
             if args.save_every > 0 and (epoch + 1) % args.save_every == 0:
@@ -304,7 +302,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 best_metric_value = metric_value
                 best_epoch = epoch + 1
                 torch.save(checkpoint, best_checkpoint_path)
-        _barrier()
+        _barrier(device)
 
     summary = {
         "run_id": run_id,
@@ -322,7 +320,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if rank == 0:
         write_json(run_dir / "summary.json", summary)
         print(f"Wrote run: {run_dir}")
-    _barrier()
+    _barrier(device)
     if distributed:
         dist.destroy_process_group()
     return summary
@@ -584,6 +582,32 @@ def build_training_dataset(
     )
 
 
+def build_train_val_datasets(
+    args: argparse.Namespace,
+) -> tuple[torch.utils.data.Dataset, torch.utils.data.Dataset, PackedDexGraspNetManoDataset, str]:
+    split_path = args.packed_root / "arrays" / "split_id.npy"
+    if split_path.is_file():
+        train_dataset = PackedDexGraspNetManoDataset(
+            args.packed_root,
+            max_samples=args.max_samples,
+            split="train",
+        )
+        val_dataset = PackedDexGraspNetManoDataset(
+            args.packed_root,
+            max_samples=args.max_samples,
+            split="val",
+        )
+        return train_dataset, val_dataset, train_dataset, "packed_split_id"
+
+    dataset = build_training_dataset(args)
+    train_dataset, val_dataset = split_dataset(
+        dataset,
+        val_fraction=float(args.val_fraction),
+        seed=int(args.seed),
+    )
+    return train_dataset, val_dataset, dataset, "random_val_fraction"
+
+
 class MetricAccumulator:
     def __init__(self) -> None:
         self.values: dict[str, list[float]] = {}
@@ -798,9 +822,12 @@ def _make_worker_init_fn(base_seed: int, rank: int):
     return _init
 
 
-def _barrier() -> None:
+def _barrier(device: torch.device | None = None) -> None:
     if dist.is_available() and dist.is_initialized():
-        dist.barrier()
+        if device is not None and device.type == "cuda":
+            dist.barrier(device_ids=[device.index])
+        else:
+            dist.barrier()
 
 
 def _broadcast_object(value: Any, *, src: int = 0) -> Any:

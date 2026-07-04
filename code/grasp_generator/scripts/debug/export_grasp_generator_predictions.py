@@ -39,6 +39,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mano-asset-root", type=Path, default=Path("data/HandsAndObejects/mano"))
     parser.add_argument("--mano-side", choices=("right", "left"), default="right")
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--split",
+        choices=("train", "val", "all"),
+        default="val",
+        help="Packed dataset split to export. Defaults to val.",
+    )
     parser.add_argument("--start-index", type=int, default=0)
     parser.add_argument("--max-samples", type=int, default=16)
     parser.add_argument("--diffusion-steps", type=int, default=100)
@@ -97,6 +103,7 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
     dataset = PackedDexGraspNetManoDataset(
         args.packed_root,
         include_debug_fields=True,
+        split=args.split,
     )
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
     posterior_conditioning = _resolve_posterior_conditioning(
@@ -149,10 +156,12 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
     summary = {
         "checkpoint": args.checkpoint.resolve().as_posix(),
         "packed_root": args.packed_root.resolve().as_posix(),
+        "split": args.split,
         "mano_asset_root": args.mano_asset_root.resolve().as_posix(),
         "mano_side": args.mano_side,
         "output_dir": output_dir.as_posix(),
         "start_index": int(args.start_index),
+        "start_index_note": "Index is relative to the selected packed split.",
         "max_samples": int(args.max_samples),
         "diffusion_steps": int(args.diffusion_steps),
         "hand_type": str(args.hand_type),
@@ -341,6 +350,8 @@ def _export_one_sample(
 
     metadata = {
         "sample_index": int(sample_index),
+        "dataset_index": int(sample["dataset_index"]),
+        "split": str(sample.get("split", "")),
         "object_code": str(sample["object_code"]),
         "grasp_index": int(sample["grasp_index"]),
         "frame_contract": (
