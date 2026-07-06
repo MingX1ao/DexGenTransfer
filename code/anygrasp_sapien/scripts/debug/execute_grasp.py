@@ -49,12 +49,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--workspace-radius-xy-m", type=float, default=0.18)
     parser.add_argument("--workspace-radius-z-m", type=float, default=0.25)
     parser.add_argument("--steps-per-phase", type=int, default=50)
+    parser.add_argument("--max-attempts", type=int, default=1)
+    parser.add_argument("--candidate-top-k", type=int, default=10)
     parser.add_argument("--fps", type=int, default=20)
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    if args.max_attempts < 1:
+        raise ValueError("--max-attempts must be >= 1.")
+    if args.candidate_top_k < 1:
+        raise ValueError("--candidate-top-k must be >= 1.")
     robodex_root = add_robodex_to_path(args.robodex_root)
     env = make_grasping_env(
         args.env_id,
@@ -68,39 +74,125 @@ def main() -> None:
     )
     try:
         obs, _ = env.reset(seed=args.seed)
-        frame = copy_rgbd_frame(extract_base_camera_rgbd(obs, args.policy_camera))
+        frames_by_camera: dict[str, list[np.ndarray]] = {name: [] for name in args.video_cameras}
+        attempt_records = []
+        first_frame = None
+        first_grasps = None
         initial_top_frame = None
         initial_side_frame = None
-        if args.policy_camera != "base_camera":
-            initial_top_frame = copy_rgbd_frame(extract_base_camera_rgbd(obs, "base_camera"))
-        if args.policy_camera != "side_camera":
-            initial_side_frame = copy_rgbd_frame(extract_base_camera_rgbd(obs, "side_camera"))
-        points_cam, colors = build_anygrasp_pointcloud(frame, args.min_depth_m, args.max_depth_m)
-        object_center_world = to_numpy(env.unwrapped.obj.pose.p)[0].astype(np.float32)
-        object_center_cam = world_point_to_camera_cv(frame, object_center_world)
-        workspace_lims = workspace_around_camera_point(
-            object_center_cam,
-            args.workspace_radius_xy_m,
-            args.workspace_radius_z_m,
-        )
-
         runner = AnyGraspRunner(args.anygrasp_sdk_root, args.checkpoint_path)
-        grasps, _ = runner.run(points_cam, colors, workspace_lims)
-        if len(grasps) == 0:
-            raise RuntimeError("AnyGrasp produced no grasp candidates.")
+        final_result = None
+        final_top = None
+        final_grasp_center_cam = None
+        final_grasp_center_world = None
+        final_grasp_rotation_world = None
+        final_tcp_rotation_world = None
+        final_object_center_world = None
 
-        top = grasps[0]
-        grasp_center_cam = top.translation.astype(np.float32)
-        grasp_center_world = camera_cv_point_to_world(frame, grasp_center_cam).astype(np.float32)
-        grasp_rotation_world = camera_cv_rotation_to_world(frame, top.rotation_matrix.astype(np.float32))
-        tcp_rotation_world = anygrasp_rotation_to_panda_tcp_world(grasp_rotation_world)
-        result = execute_anygrasp_pose_grasp(
-            env,
-            grasp_center_world,
-            list(args.video_cameras),
-            tcp_rotation_world=tcp_rotation_world,
-            steps_per_phase=args.steps_per_phase,
-        )
+        for attempt_index in range(args.max_attempts):
+            if attempt_index > 0:
+                obs, _ = env.reset(seed=args.seed)
+                retry_reset_record = {
+                    "mode": "reset",
+                    "seed": int(args.seed),
+                }
+            else:
+                retry_reset_record = None
+
+            frame = copy_rgbd_frame(extract_base_camera_rgbd(obs, args.policy_camera))
+            if first_frame is None:
+                first_frame = frame
+                if args.policy_camera != "base_camera":
+                    initial_top_frame = copy_rgbd_frame(extract_base_camera_rgbd(obs, "base_camera"))
+                if args.policy_camera != "side_camera":
+                    initial_side_frame = copy_rgbd_frame(extract_base_camera_rgbd(obs, "side_camera"))
+
+            points_cam, colors = build_anygrasp_pointcloud(frame, args.min_depth_m, args.max_depth_m)
+            object_center_world = to_numpy(env.unwrapped.obj.pose.p)[0].astype(np.float32)
+            object_center_cam = world_point_to_camera_cv(frame, object_center_world)
+            workspace_lims = workspace_around_camera_point(
+                object_center_cam,
+                args.workspace_radius_xy_m,
+                args.workspace_radius_z_m,
+            )
+            grasps, _ = runner.run(points_cam, colors, workspace_lims)
+            if len(grasps) == 0:
+                attempt_records.append(
+                    {
+                        "attempt": attempt_index + 1,
+                        "status": "no_grasp_candidates",
+                        "reset_before_attempt": retry_reset_record,
+                        "object_center_world": object_center_world.astype(float).tolist(),
+                        "object_center_cam": object_center_cam.astype(float).tolist(),
+                        "workspace_lims": workspace_lims,
+                        "point_count": int(points_cam.shape[0]),
+                        "candidate_top_k": int(args.candidate_top_k),
+                    }
+                )
+                break
+            if first_grasps is None:
+                first_grasps = grasps[:]
+
+            candidate_index = min(attempt_index, args.candidate_top_k - 1)
+            if candidate_index >= len(grasps):
+                attempt_records.append(
+                    {
+                        "attempt": attempt_index + 1,
+                        "status": "no_unused_grasp_candidate",
+                        "reset_before_attempt": retry_reset_record,
+                        "candidate_index": int(candidate_index),
+                        "grasp_count": int(len(grasps)),
+                        "candidate_top_k": int(args.candidate_top_k),
+                    }
+                )
+                break
+            top = grasps[candidate_index]
+            grasp_center_cam = top.translation.astype(np.float32)
+            grasp_center_world = camera_cv_point_to_world(frame, grasp_center_cam).astype(np.float32)
+            grasp_rotation_world = camera_cv_rotation_to_world(frame, top.rotation_matrix.astype(np.float32))
+            tcp_rotation_world = anygrasp_rotation_to_panda_tcp_world(grasp_rotation_world)
+            result = execute_anygrasp_pose_grasp(
+                env,
+                grasp_center_world,
+                list(args.video_cameras),
+                tcp_rotation_world=tcp_rotation_world,
+                steps_per_phase=args.steps_per_phase,
+            )
+            _extend_frames(frames_by_camera, result.frames_by_camera)
+            success = bool(result.is_grasping_after_lift)
+            attempt_records.append(
+                {
+                    "attempt": attempt_index + 1,
+                    "status": "success" if success else "failed_grasp",
+                    "reset_before_attempt": retry_reset_record,
+                    "candidate_index": int(candidate_index),
+                    "candidate_rank": int(candidate_index + 1),
+                    "grasp_count": int(len(grasps)),
+                    "top_grasp_score": float(top.score),
+                    "top_grasp_width": float(top.width),
+                    "grasp_center_cam": grasp_center_cam.astype(float).tolist(),
+                    "grasp_center_world": grasp_center_world.astype(float).tolist(),
+                    "object_center_world": object_center_world.astype(float).tolist(),
+                    "initial_object_height": result.initial_object_height,
+                    "final_object_height": result.final_object_height,
+                    "max_object_height": result.max_object_height,
+                    "lift_delta": result.final_object_height - result.initial_object_height,
+                    "max_lift_delta": result.max_object_height - result.initial_object_height,
+                    "final_tcp_world": result.final_tcp_world,
+                    "is_grasping_after_close": result.is_grasping_after_close,
+                    "is_grasping_after_lift": result.is_grasping_after_lift,
+                }
+            )
+            final_result = result
+            final_top = top
+            final_grasp_center_cam = grasp_center_cam
+            final_grasp_center_world = grasp_center_world
+            final_grasp_rotation_world = grasp_rotation_world
+            final_tcp_rotation_world = tcp_rotation_world
+            final_object_center_world = object_center_world
+            if success:
+                break
+            obs = env.unwrapped.get_obs()
 
         output_dir = Path(args.output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -108,7 +200,12 @@ def main() -> None:
             stale_npy.unlink()
 
         final_frame = extract_base_camera_rgbd(env.unwrapped.get_obs(), args.policy_camera)
+        if final_result is None or final_top is None:
+            raise RuntimeError("AnyGrasp produced no executable grasp candidates.")
+        task_success = bool(final_result.is_grasping_after_lift)
         summary = {
+            "status": "success" if task_success else "failed_grasp",
+            "task_success": task_success,
             "env_id": args.env_id,
             "robot_uid": args.robot_uid,
             "obj_id": args.obj_id,
@@ -119,48 +216,60 @@ def main() -> None:
             "camera_height": int(args.camera_height),
             "robodex_root": str(robodex_root),
             "object_model_id": str(env.unwrapped.available_model_ids[0]),
-            "top_grasp_score": float(top.score),
-            "top_grasp_width": float(top.width),
-            "grasp_center_cam": grasp_center_cam.astype(float).tolist(),
-            "grasp_center_world": grasp_center_world.astype(float).tolist(),
-            "grasp_rotation_world": grasp_rotation_world.astype(float).tolist(),
-            "tcp_rotation_world": tcp_rotation_world.astype(float).tolist(),
+            "top_grasp_score": float(final_top.score),
+            "top_grasp_width": float(final_top.width),
+            "grasp_center_cam": final_grasp_center_cam.astype(float).tolist(),
+            "grasp_center_world": final_grasp_center_world.astype(float).tolist(),
+            "grasp_rotation_world": final_grasp_rotation_world.astype(float).tolist(),
+            "tcp_rotation_world": final_tcp_rotation_world.astype(float).tolist(),
             "used_anygrasp_orientation_for_control": True,
-            "object_center_world_initial": object_center_world.astype(float).tolist(),
-            "initial_object_height": result.initial_object_height,
-            "final_object_height": result.final_object_height,
-            "max_object_height": result.max_object_height,
-            "lift_delta": result.final_object_height - result.initial_object_height,
-            "max_lift_delta": result.max_object_height - result.initial_object_height,
-            "final_tcp_world": result.final_tcp_world,
-            "is_grasping_after_close": result.is_grasping_after_close,
-            "is_grasping_after_lift": result.is_grasping_after_lift,
+            "object_center_world_initial": final_object_center_world.astype(float).tolist(),
+            "initial_object_height": final_result.initial_object_height,
+            "final_object_height": final_result.final_object_height,
+            "max_object_height": final_result.max_object_height,
+            "lift_delta": final_result.final_object_height - final_result.initial_object_height,
+            "max_lift_delta": final_result.max_object_height - final_result.initial_object_height,
+            "final_tcp_world": final_result.final_tcp_world,
+            "is_grasping_after_close": final_result.is_grasping_after_close,
+            "is_grasping_after_lift": final_result.is_grasping_after_lift,
             "steps_per_phase": args.steps_per_phase,
+            "max_attempts": args.max_attempts,
+            "retry_mode": "reset",
+            "candidate_top_k": args.candidate_top_k,
+            "attempt_count": len(attempt_records),
+            "attempts": attempt_records,
             "controller": "pd_ee_pose",
-            "execution_strategy": "anygrasp_center_anygrasp_tcp_pregrasp_close_lift",
+            "execution_strategy": "anygrasp_reset_retry_next_candidate",
         }
 
         save_rgbd_images(final_frame, output_dir, summary)
-        draw_grasp_overlay(frame, grasps, output_dir / "grasp_overlay_initial.png", max_grasps=10)
+        draw_grasp_overlay(first_frame, first_grasps, output_dir / "grasp_overlay_initial.png", max_grasps=10)
         if initial_top_frame is not None:
             top_frame = initial_top_frame
             save_rgb_image(top_frame, output_dir / "rgb_top.png")
-            top_grasps = grasps[:]
-            top_grasps.transform(transform_between_camera_cv_frames(frame, top_frame))
+            top_grasps = first_grasps[:]
+            top_grasps.transform(transform_between_camera_cv_frames(first_frame, top_frame))
             draw_grasp_overlay(top_frame, top_grasps, output_dir / "grasp_overlay_initial_top.png", max_grasps=10)
         if initial_side_frame is not None:
             side_frame = initial_side_frame
             save_rgb_image(side_frame, output_dir / "rgb_side.png")
-            side_grasps = grasps[:]
-            side_grasps.transform(transform_between_camera_cv_frames(frame, side_frame))
+            side_grasps = first_grasps[:]
+            side_grasps.transform(transform_between_camera_cv_frames(first_frame, side_frame))
             draw_grasp_overlay(side_frame, side_grasps, output_dir / "grasp_overlay_initial_side.png", max_grasps=10)
-        for camera_name, frames in result.frames_by_camera.items():
+        for camera_name, frames in frames_by_camera.items():
             save_mp4(np.stack(frames, axis=0), output_dir / f"execution_{camera_name}.mp4", fps=args.fps)
         write_json(output_dir / "summary.json", summary)
         print(f"saved {output_dir}")
-        print(summary)
     finally:
         env.close()
+
+
+def _extend_frames(
+    target: dict[str, list[np.ndarray]],
+    source: dict[str, list[np.ndarray]],
+) -> None:
+    for camera_name, frames in source.items():
+        target.setdefault(camera_name, []).extend(frames)
 
 
 if __name__ == "__main__":

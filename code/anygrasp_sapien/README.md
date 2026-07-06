@@ -66,41 +66,6 @@ export CUDA_VISIBLE_DEVICES=0
 The scripts require SAPIEN/ManiSkill CUDA rendering. In this workspace they must
 be run outside the restricted sandbox.
 
-### Perception Debug Bundle
-
-Runs RoboDex reset, captures `base_camera` RGB-D, runs AnyGrasp, and writes a
-camera-view grasp overlay.
-
-```bash
-/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  code/anygrasp_sapien/scripts/debug/export_debug_bundle.py \
-  --obj-id 2 \
-  --seed 0 \
-  --output-dir outputs/anygrasp_sapien/debug_bundle_seed0_obj2
-```
-
-Expected outputs:
-
-```text
-base_camera.mp4
-camera_params.json
-depth_vis.png
-grasp_overlay.png
-rgb.png
-summary.json
-```
-
-No `.npy` files are written by this script.
-
-Camera pose can be overridden without changing RoboDex source:
-
-```bash
-/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  code/anygrasp_sapien/scripts/debug/export_debug_bundle.py \
-  --head-camera-eye 0.38 -0.32 0.52 \
-  --head-camera-target -0.08 -0.02 0.13
-```
-
 ### Grasp Execution Attempt
 
 Runs perception, converts the top AnyGrasp grasp center into world coordinates,
@@ -113,6 +78,7 @@ for a simple pre-grasp, descend, close, and lift sequence.
   --obj-id 2 \
   --seed 0 \
   --output-dir outputs/anygrasp_sapien/execute_grasp_seed0_obj2 \
+  --max-attempts 1 \
   --steps-per-phase 30 \
   --fps 20
 ```
@@ -135,6 +101,8 @@ summary.json
 `summary.json` records:
 
 ```text
+status
+task_success
 top_grasp_score
 grasp_center_cam
 grasp_center_world
@@ -143,12 +111,23 @@ final_object_height
 lift_delta
 is_grasping_after_close
 is_grasping_after_lift
+attempt_count
+attempts
 ```
 
-Current execution uses the AnyGrasp center and orientation directly. The default
-sensor resolution is 640x480 for the wrist policy camera, top/base debug
-camera, and side debug camera. `side_camera` is parallel to the table and is
-only used for videos and overlay images, not as policy input.
+Current execution uses the AnyGrasp center and orientation directly. If
+`--max-attempts` is greater than 1 and an attempt fails to grasp after lift, the
+default retry behavior is to reset the environment with the same seed, rerun
+AnyGrasp, and execute the next candidate in the top-k list. The default sensor
+resolution is 640x480 for the wrist policy camera, top/base debug camera, and
+side debug camera. `side_camera` is parallel to the table and is only used for
+videos and overlay images, not as policy input.
+
+Retry behavior can be tuned with:
+
+```text
+--candidate-top-k            Candidate pool size; attempt N uses rank N when available.
+```
 
 ### Batch Grasp Execution
 
@@ -179,10 +158,21 @@ Inclusive object-id range:
   --output-root outputs/anygrasp_sapien/batch_execute_grasps \
   --skip-existing \
   --continue-on-error \
-  -- --steps-per-phase 30 --fps 20
+  -- --steps-per-phase 30 --max-attempts 2 --fps 20
 ```
 
 Arguments after the standalone `--` are passed through to `execute_grasp.py`.
+The batch script writes `batch_summary.json` after each object. Failed or
+interrupted objects also get a per-object `summary.json` with the error type,
+message, command, and output directory.
+
+Batch `status` distinguishes process success from grasp success:
+
+```text
+task_success        Script ran and `is_grasping_after_lift` was true.
+task_failed_grasp   Script ran and saved outputs, but the object was not grasped.
+failed              The subprocess crashed or returned a non-zero code.
+```
 
 Expected output layout:
 
@@ -209,5 +199,5 @@ Useful batch flags:
 ```text
 --skip-existing       Skip objects whose output summary.json already exists.
 --continue-on-error   Keep running later objects if one object fails.
---dry-run             Print the per-object execute_grasp.py commands without running them.
+--dry-run             Print per-object execution commands without running them.
 ```

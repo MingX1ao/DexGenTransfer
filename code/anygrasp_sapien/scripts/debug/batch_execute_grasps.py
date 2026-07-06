@@ -40,9 +40,17 @@ def main() -> None:
     records = []
     for obj_id in obj_ids:
         output_dir = output_root / f"obj_{obj_id:03d}_seed{args.seed}"
+        output_dir.mkdir(parents=True, exist_ok=True)
         summary_path = output_dir / "summary.json"
         if args.skip_existing and summary_path.is_file():
-            records.append({"obj_id": obj_id, "status": "skipped", "output_dir": str(output_dir)})
+            records.append(
+                {
+                    "obj_id": obj_id,
+                    "status": "skipped",
+                    "execute_script": str(execute_script),
+                    "output_dir": str(output_dir),
+                }
+            )
             print(f"[skip] obj-id={obj_id} output={output_dir}", flush=True)
             continue
 
@@ -60,30 +68,70 @@ def main() -> None:
         print("[run] " + " ".join(cmd), flush=True)
         start = time.time()
         if args.dry_run:
-            records.append({"obj_id": obj_id, "status": "dry_run", "output_dir": str(output_dir), "cmd": cmd})
+            records.append(
+                {
+                    "obj_id": obj_id,
+                    "status": "dry_run",
+                    "execute_script": str(execute_script),
+                    "output_dir": str(output_dir),
+                    "cmd": cmd,
+                }
+            )
             continue
 
-        result = subprocess.run(cmd, cwd=_repo_root(), check=False)
-        elapsed_s = time.time() - start
-        status = "ok" if result.returncode == 0 else "failed"
-        records.append(
-            {
+        try:
+            result = subprocess.run(cmd, cwd=_repo_root(), check=False)
+        except KeyboardInterrupt:
+            elapsed_s = time.time() - start
+            record = {
                 "obj_id": obj_id,
-                "status": status,
-                "returncode": int(result.returncode),
+                "status": "interrupted",
+                "execute_script": str(execute_script),
                 "elapsed_s": elapsed_s,
                 "output_dir": str(output_dir),
                 "cmd": cmd,
             }
-        )
+            records.append(record)
+            _write_object_failure_summary(output_dir, record, "KeyboardInterrupt", "Batch run interrupted by user.")
+            _write_batch_summary(output_root, records)
+            raise
+        elapsed_s = time.time() - start
+        task_status = _read_task_status(summary_path) if result.returncode == 0 else None
+        status = _batch_status_from_result(result.returncode, task_status)
+        record = {
+            "obj_id": obj_id,
+            "status": status,
+            "task_status": task_status,
+            "execute_script": str(execute_script),
+            "returncode": int(result.returncode),
+            "elapsed_s": elapsed_s,
+            "output_dir": str(output_dir),
+            "cmd": cmd,
+        }
+        records.append(record)
+        if result.returncode != 0 and not summary_path.is_file():
+            _write_object_failure_summary(
+                output_dir,
+                record,
+                "SubprocessFailed",
+                f"Execution subprocess exited with return code {result.returncode}.",
+            )
         _write_batch_summary(output_root, records)
         if result.returncode != 0 and not args.continue_on_error:
             raise SystemExit(result.returncode)
 
     _write_batch_summary(output_root, records)
-    failed = [record for record in records if record["status"] == "failed"]
-    print(f"batch complete: {len(records) - len(failed)}/{len(records)} succeeded or skipped", flush=True)
-    if failed:
+    failures = [record for record in records if record["status"] in {"failed", "interrupted"}]
+    task_successes = [record for record in records if record["status"] == "task_success"]
+    task_failures = [record for record in records if record["status"] == "task_failed_grasp"]
+    skipped_or_dry = [record for record in records if record["status"] in {"skipped", "dry_run"}]
+    print(
+        f"batch complete: {len(task_successes)} task successes, "
+        f"{len(task_failures)} task failures, {len(skipped_or_dry)} skipped/dry-run, "
+        f"{len(failures)} process failures",
+        flush=True,
+    )
+    if failures:
         raise SystemExit(1)
 
 
@@ -126,10 +174,57 @@ def _strip_remainder_separator(args: list[str]) -> list[str]:
 def _write_batch_summary(output_root: Path, records: list[dict]) -> None:
     payload = {
         "records": records,
-        "success_count": sum(record["status"] in {"ok", "skipped", "dry_run"} for record in records),
-        "failure_count": sum(record["status"] == "failed" for record in records),
+        "success_count": sum(record["status"] in {"task_success", "skipped", "dry_run"} for record in records),
+        "task_failure_count": sum(record["status"] == "task_failed_grasp" for record in records),
+        "failure_count": sum(record["status"] in {"failed", "interrupted"} for record in records),
     }
     (output_root / "batch_summary.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _read_task_status(summary_path: Path) -> str | None:
+    if not summary_path.is_file():
+        return None
+    try:
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+    if summary.get("task_success") is True:
+        return "success"
+    if summary.get("task_success") is False:
+        return str(summary.get("status", "failed_grasp"))
+    return summary.get("status")
+
+
+def _batch_status_from_result(returncode: int, task_status: str | None) -> str:
+    if returncode != 0:
+        return "failed"
+    if task_status == "success":
+        return "task_success"
+    if task_status in {"failed_grasp", "no_grasp_candidates"}:
+        return "task_failed_grasp"
+    return "ok"
+
+
+def _write_object_failure_summary(
+    output_dir: Path,
+    record: dict,
+    error_type: str,
+    error: str,
+) -> None:
+    payload = {
+        "status": record["status"],
+        "error_type": error_type,
+        "error": error,
+        "obj_id": record["obj_id"],
+        "execute_script": record["execute_script"],
+        "output_dir": record["output_dir"],
+        "cmd": record["cmd"],
+    }
+    if "returncode" in record:
+        payload["returncode"] = record["returncode"]
+    if "elapsed_s" in record:
+        payload["elapsed_s"] = record["elapsed_s"]
+    (output_dir / "summary.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

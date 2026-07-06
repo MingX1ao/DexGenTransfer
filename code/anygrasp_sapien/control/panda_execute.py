@@ -66,9 +66,11 @@ def _step_pose(
     object_heights: list[float],
 ) -> None:
     position_root = _world_position_to_robot_root(env, position)
+    rotation_root = _world_rotation_to_robot_root(env, Rotation.from_euler("xyz", euler_xyz).as_matrix())
+    euler_root = Rotation.from_matrix(rotation_root).as_euler("xyz").astype(np.float32)
     action = np.zeros((7,), dtype=np.float32)
     action[:3] = position_root.astype(np.float32)
-    action[3:6] = euler_xyz.astype(np.float32)
+    action[3:6] = euler_root.astype(np.float32)
     action[6] = float(gripper)
     for _ in range(steps):
         obs, _, terminated, truncated, _ = env.step(action)
@@ -92,6 +94,11 @@ def _is_grasping(env) -> bool:
 def _world_position_to_robot_root(env, position_world: np.ndarray) -> np.ndarray:
     root = to_numpy(env.unwrapped.agent.robot.pose.to_transformation_matrix())[0]
     return root[:3, :3].T @ (position_world - root[:3, 3])
+
+
+def _world_rotation_to_robot_root(env, rotation_world: np.ndarray) -> np.ndarray:
+    root = to_numpy(env.unwrapped.agent.robot.pose.to_transformation_matrix())[0]
+    return root[:3, :3].T @ rotation_world
 
 
 def _tcp_world_position(env) -> np.ndarray:

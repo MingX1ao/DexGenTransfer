@@ -55,6 +55,10 @@ class AnyGraspRunner:
                 dense_grasp=dense_grasp,
                 collision_detection=collision_detection,
             )
+        if grasps is None:
+            from graspnetAPI import GraspGroup
+
+            return GraspGroup(), cloud
         if len(grasps) == 0:
             return grasps, cloud
         return grasps.nms().sort_by_score(), cloud

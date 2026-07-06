@@ -54,6 +54,13 @@ The current pipeline is a deterministic single-environment loop:
 - Added batch execution over multiple `obj-id` values with per-object output
   directories and `batch_summary.json`.
 - Documented local script usage in `README.md`.
+- Verified that the grasp pose produced by AnyGrasp and the grasp pose actually
+  executed by the robot are equivalent up to negligible numerical error. Current
+  failures should not be attributed to a mismatch between the AnyGrasp gripper
+  strategy and the executed Panda gripper strategy.
+- Added `--max-attempts` retry support to `execute_grasp.py`. After a failed
+  lift, the environment is reset with the same seed, AnyGrasp is rerun, and the
+  next candidate in the top-k list is executed.
 
 ## Current Entry Points
 
@@ -65,6 +72,7 @@ Single execution:
   --obj-id 2 \
   --seed 0 \
   --output-dir outputs/anygrasp_sapien/execute_grasp_seed0_obj2 \
+  --max-attempts 1 \
   --steps-per-phase 30 \
   --fps 20
 ```
@@ -79,16 +87,6 @@ Batch execution:
   --output-root outputs/anygrasp_sapien/batch_execute_grasps \
   --continue-on-error \
   -- --steps-per-phase 30 --fps 20
-```
-
-Perception/debug bundle:
-
-```bash
-/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  code/anygrasp_sapien/scripts/debug/export_debug_bundle.py \
-  --obj-id 2 \
-  --seed 0 \
-  --output-dir outputs/anygrasp_sapien/debug_bundle_seed0_obj2
 ```
 
 Required runtime environment:
@@ -128,44 +126,48 @@ p_world = R_cv_world.T @ (p_camera_cv - t_cv_world)
 
 ## Remaining Work
 
-### 1. Validate TCP and Grasp Frame Alignment
+### 1. Classify and Handle IK Failures
 
-The main unresolved issue is whether AnyGrasp's grasp frame center and axes are
-geometrically equivalent to Panda's `panda_hand_tcp` target frame.
+Some predicted grasps are not reachable by the Panda controller because the
+requested TCP pose has no valid IK solution.
 
-Checks to add:
+Planned work:
 
-- Record actual TCP pose at pre-grasp, close, and lift.
-- Record left/right finger and finger pad poses at close.
-- Compare AnyGrasp gripper mesh centerline against Panda finger centerline.
-- Verify whether a fixed offset along approach is needed between AnyGrasp
-  gripper frame and `panda_hand_tcp`.
+- Detect and record IK failures separately from physical grasp failures.
+- Try the next-ranked AnyGrasp candidate when the top candidate is unreachable.
+- Add reachability-related fields to `summary.json` and `batch_summary.json`.
+- Keep the verified AnyGrasp-to-Panda TCP mapping unchanged unless a new
+  calibration check shows a real geometric error.
 
-### 2. Improve Approach Trajectory
+### 2. Reduce Open-Loop Execution Failures
 
-Current motion uses a pre-grasp offset along world `+z`, then descends to the
-grasp center. This is simple but not frame-consistent for non-top-down grasps.
+The current execution is open loop. During pre-grasp, descent, or closure, the
+gripper can contact the object and move it, but the remaining trajectory is not
+updated from the new object pose.
 
-Planned improvement:
+Planned work:
 
-- Move pre-grasp offset along negative/positive AnyGrasp approach axis after the
-  TCP frame convention is validated.
-- Keep the final grasp target at the AnyGrasp center unless the TCP calibration
-  check proves a geometric offset is required.
+- Record object pose changes during each execution phase.
+- Identify failures where contact before closure moves the object away from the
+  planned grasp.
+- Evaluate the reset-and-next-candidate retry strategy against the single-attempt
+  baseline.
+- Consider stopping descent or recomputing the target when unexpected object
+  motion is detected.
 
-### 3. Evaluate Batch Results
+### 3. Improve Coverage Beyond Top-Down AnyGrasp
 
-Use `batch_execute_grasps.py` to collect a small object-id sweep and inspect:
+AnyGrasp currently provides top-down grasp proposals in this pipeline. This is
+hard for objects with irregular or unsuitable top geometry, such as the yellow
+mustard bottle.
 
-- AnyGrasp candidate count.
-- Top grasp score and width.
-- Final TCP position.
-- Lift delta and max lift delta.
-- `is_grasping_after_close` and `is_grasping_after_lift`.
-- Wrist and top-view overlays.
+Planned work:
 
-This should identify whether failures are object-specific, pose-specific, or
-systematic frame/TCP alignment errors.
+- Track failures caused by object shape/top-surface geometry separately from IK
+  and open-loop control failures.
+- Inspect top-view and wrist-view overlays for known difficult objects.
+- Evaluate whether non-top-down candidates, alternate camera viewpoints, or
+  object-specific fallback strategies are needed.
 
 ### 4. Tune Workspace and Camera Setup
 
@@ -181,10 +183,14 @@ Possible improvements:
 
 ## Risks
 
-- AnyGrasp gripper frame semantics may not match Panda `panda_hand_tcp`.
 - AnyGrasp gripper geometry is parallel-jaw; later dexterous hand retargeting
   will require a separate mapping layer.
 - Euler conversion for `pd_ee_pose` can be fragile near singular rotations.
+- Some AnyGrasp candidates are unreachable because the requested Panda TCP pose
+  has no valid IK solution.
+- Current open-loop motion does not react when the object moves after contact.
+- Top-down AnyGrasp proposals can fail on objects whose top geometry is
+  irregular or unsuitable for stable grasping.
 - Current motion does not include collision-aware motion planning.
 - Camera-frame convention mistakes can still appear as plausible overlays if
   only one camera view is inspected.
