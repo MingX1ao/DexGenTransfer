@@ -166,11 +166,14 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --overwrite
 ```
 
-Train the contact head from the current MANO backbone initialization:
+Train the contact head from the current MANO backbone initialization. The
+preferred full run uses `torchrun`; the script infers distributed mode from
+`WORLD_SIZE`, wraps only the contact head in DDP, and keeps the MANO backbone
+frozen on each rank:
 
 ```bash
 cd /data/home/wjh/Gripper-Hand-Adapter
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   -m grasp_generator.scripts.train.train_contact_head \
   --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_packed_v4 \
   --backbone-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260701_151722/best.pt \
@@ -178,16 +181,20 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --epochs 20 \
   --batch-size 64 \
   --num-workers 8 \
+  --prefetch-factor 8 \
   --learning-rate 1e-4 \
   --weight-decay 1e-4 \
   --positive-weight-alpha 10.0 \
   --mse-weight 0.25 \
-  --device cuda:0 \
+  --amp-dtype bf16 \
   --seed 0
 ```
 
-Use `--device cpu` only for small smoke tests. Full contact-head training should
-use CUDA because it still runs the frozen PointNet++ backbone on every batch.
+Use `--amp-dtype none` for full-precision debugging. Use `--device cpu` only
+for small smoke tests; full contact-head training should use CUDA because it
+still runs the frozen PointNet++ backbone on every batch. For a single-GPU
+debug run, use the same module with plain Python and `--device cuda:0`.
+Rank 0 writes checkpoints, metrics, and summaries.
 
 ## Visual Checks
 

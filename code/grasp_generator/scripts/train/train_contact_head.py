@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 from datetime import datetime
 from pathlib import Path
-from statistics import mean
 from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, DistributedSampler
 from tqdm import tqdm
 
 from grasp_generator.datasets import PackedDexGraspNetManoDataset
@@ -43,6 +46,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument(
+        "--distributed",
+        action="store_true",
+        help="Enable distributed training. Usually inferred from torchrun.",
+    )
+    parser.add_argument(
+        "--backend",
+        type=str,
+        default="nccl",
+        help="Distributed backend. Use nccl for CUDA training.",
+    )
+    parser.add_argument(
+        "--amp-dtype",
+        type=str,
+        default="bf16",
+        choices=("bf16", "fp16", "none"),
+        help="Mixed precision mode. A100 should use bf16.",
+    )
+    parser.add_argument(
+        "--prefetch-factor",
+        type=int,
+        default=4,
+        help="DataLoader prefetch factor when num_workers > 0.",
+    )
+    parser.add_argument(
         "--weights",
         choices=("ema", "model"),
         default="ema",
@@ -58,21 +85,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    train_contact_head(build_arg_parser().parse_args())
+    try:
+        train_contact_head(build_arg_parser().parse_args())
+    finally:
+        if dist.is_available() and dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
     _validate_args(args)
-    torch.manual_seed(int(args.seed))
-    np.random.seed(int(args.seed))
-    device = _resolve_device(str(args.device))
-    if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        torch.set_float32_matmul_precision("high")
+    distributed = _distributed_requested(args)
+    rank, local_rank, world_size = _distributed_info(distributed)
+    device = _resolve_device(str(args.device), local_rank=local_rank)
+    if distributed:
+        process_group_device = None
+        if device.type == "cuda":
+            torch.cuda.set_device(device)
+            process_group_device = device
+        if not dist.is_initialized():
+            dist.init_process_group(backend=str(args.backend), device_id=process_group_device)
 
     run_id, run_dir = _make_run_dir(args.output_root, args.run_id)
-    run_dir.mkdir(parents=True, exist_ok=False)
+    if distributed:
+        run_id = _broadcast_object(run_id if rank == 0 else None, src=0)
+    run_dir = args.output_root / run_id
+    if rank == 0:
+        run_dir.mkdir(parents=True, exist_ok=False)
+    _barrier(device)
+
+    torch.manual_seed(int(args.seed) + rank)
+    np.random.seed(int(args.seed) + rank)
+    _configure_torch_runtime(device)
 
     train_dataset = PackedDexGraspNetManoDataset(
         args.packed_root,
@@ -86,21 +129,45 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
         include_contact_fields=True,
         split="val",
     )
+    train_sampler = None
+    val_sampler = None
+    if distributed:
+        train_sampler = DistributedSampler(
+            train_dataset,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=True,
+            drop_last=True,
+        )
+        val_sampler = DistributedSampler(
+            val_dataset,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=False,
+            drop_last=False,
+        )
+    loader_kwargs = {
+        "num_workers": int(args.num_workers),
+        "pin_memory": device.type == "cuda",
+        "persistent_workers": int(args.num_workers) > 0,
+        "prefetch_factor": int(args.prefetch_factor) if int(args.num_workers) > 0 else None,
+        "worker_init_fn": _make_worker_init_fn(int(args.seed), rank),
+    }
     train_loader = DataLoader(
         train_dataset,
         batch_size=int(args.batch_size),
-        shuffle=True,
-        num_workers=int(args.num_workers),
-        pin_memory=device.type == "cuda",
-        drop_last=True,
+        shuffle=train_sampler is None,
+        sampler=train_sampler,
+        drop_last=train_sampler is not None,
+        **loader_kwargs,
     )
     val_loader = DataLoader(
         val_dataset,
         batch_size=int(args.batch_size),
         shuffle=False,
-        num_workers=int(args.num_workers),
-        pin_memory=device.type == "cuda",
+        sampler=val_sampler,
         drop_last=False,
+        **loader_kwargs,
     )
 
     checkpoint = torch.load(args.backbone_checkpoint, map_location=device, weights_only=False)
@@ -119,17 +186,44 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
         num_layers=int(args.num_layers),
         dropout=float(args.dropout),
     ).to(device)
+    if distributed:
+        head = DDP(
+            head,
+            device_ids=[device.index] if device.type == "cuda" else None,
+            output_device=device.index if device.type == "cuda" else None,
+            broadcast_buffers=False,
+            find_unused_parameters=False,
+            gradient_as_bucket_view=True,
+        )
     optimizer = torch.optim.AdamW(
         head.parameters(),
         lr=float(args.learning_rate),
         weight_decay=float(args.weight_decay),
     )
+    amp_dtype, use_amp, use_scaler = _resolve_amp(str(args.amp_dtype), device)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler) if device.type == "cuda" else None
+    if rank == 0:
+        _write_json(
+            run_dir / "args.json",
+            {
+                **vars(args),
+                "normalization": train_dataset.normalizer.config(),
+                "distributed": distributed,
+                "rank": rank,
+                "world_size": world_size,
+                "amp_dtype": str(args.amp_dtype),
+            },
+        )
+    _barrier(device)
 
     best_metric = -float("inf")
     best_path = run_dir / "best.pt"
     latest_path = run_dir / "latest.pt"
-    history: list[dict[str, float]] = []
-    for epoch in range(1, int(args.epochs) + 1):
+    best_epoch = 0
+    history: list[dict[str, Any]] = []
+    for epoch in tqdm(range(1, int(args.epochs) + 1), desc="epochs", disable=rank != 0):
+        if train_sampler is not None:
+            train_sampler.set_epoch(epoch - 1)
         train_metrics = _run_epoch(
             backbone=backbone,
             head=head,
@@ -139,9 +233,14 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
             train=True,
             positive_weight_alpha=float(args.positive_weight_alpha),
             mse_weight=float(args.mse_weight),
-            no_progress=bool(args.no_progress),
-            desc=f"train {epoch}",
+            amp_dtype=amp_dtype,
+            use_amp=use_amp,
+            scaler=scaler,
+            distributed=distributed,
+            no_progress=bool(args.no_progress) or rank != 0,
+            desc="train",
         )
+        _barrier(device)
         val_metrics = _run_epoch(
             backbone=backbone,
             head=head,
@@ -151,65 +250,82 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
             train=False,
             positive_weight_alpha=float(args.positive_weight_alpha),
             mse_weight=float(args.mse_weight),
-            no_progress=bool(args.no_progress),
-            desc=f"val {epoch}",
+            amp_dtype=amp_dtype,
+            use_amp=use_amp,
+            scaler=None,
+            distributed=distributed,
+            no_progress=bool(args.no_progress) or rank != 0,
+            desc="val",
         )
         metrics = {
-            "epoch": float(epoch),
-            **{f"train_{key}": value for key, value in train_metrics.items()},
-            **{f"val_{key}": value for key, value in val_metrics.items()},
+            "epoch": int(epoch),
+            **train_metrics,
+            **val_metrics,
         }
         history.append(metrics)
-        _write_json(run_dir / "metrics.json", {"history": history})
-        checkpoint_payload = _make_checkpoint(
-            head=head,
-            optimizer=optimizer,
-            args=args,
-            epoch=epoch,
-            metrics=metrics,
-            normalization=train_dataset.metadata["normalization"],
-            posterior_conditioning=posterior_conditioning,
-        )
-        torch.save(checkpoint_payload, latest_path)
-        selection = float(val_metrics["heatmap_correlation"]) + float(val_metrics["topk_recall"])
-        if selection > best_metric:
-            best_metric = selection
-            torch.save(checkpoint_payload, best_path)
-        if args.save_every > 0 and epoch % int(args.save_every) == 0:
-            torch.save(checkpoint_payload, run_dir / f"epoch_{epoch:04d}.pt")
+        if rank == 0:
+            with (run_dir / "metrics.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(_json_safe(metrics), sort_keys=True) + "\n")
+            _write_json(run_dir / "metrics.json", {"history": history})
+            checkpoint_payload = _make_checkpoint(
+                head=_unwrap_head(head),
+                optimizer=optimizer,
+                args=args,
+                epoch=epoch,
+                metrics=metrics,
+                normalization=train_dataset.metadata["normalization"],
+                posterior_conditioning=posterior_conditioning,
+            )
+            torch.save(checkpoint_payload, latest_path)
+            selection = float(metrics["val_heatmap_correlation"]) + float(metrics["val_topk_recall"])
+            if selection > best_metric:
+                best_metric = selection
+                best_epoch = epoch
+                torch.save(checkpoint_payload, best_path)
+            if args.save_every > 0 and epoch % int(args.save_every) == 0:
+                torch.save(checkpoint_payload, run_dir / f"epoch_{epoch:04d}.pt")
+        _barrier(device)
 
     summary = {
         "run_id": run_id,
         "run_dir": run_dir.as_posix(),
         "best_checkpoint_path": best_path.as_posix(),
         "latest_checkpoint_path": latest_path.as_posix(),
+        "best_metric_name": "val_heatmap_correlation + val_topk_recall",
         "best_selection_score": best_metric,
+        "best_epoch": best_epoch,
+        "train_sample_count": len(train_dataset),
+        "val_sample_count": len(val_dataset),
         "final_metrics": history[-1] if history else {},
     }
-    _write_json(run_dir / "summary.json", summary)
+    if rank == 0:
+        _write_json(run_dir / "summary.json", summary)
+        print(f"Wrote run: {run_dir}")
+    _barrier(device)
+    if distributed:
+        dist.destroy_process_group()
     return summary
 
 
 def _run_epoch(
     *,
     backbone: GraspGeneratorModel,
-    head: ContactMapHead,
+    head: ContactMapHead | DDP,
     loader: DataLoader,
     optimizer: torch.optim.Optimizer | None,
     device: torch.device,
     train: bool,
     positive_weight_alpha: float,
     mse_weight: float,
+    amp_dtype: torch.dtype | None,
+    use_amp: bool,
+    scaler: torch.cuda.amp.GradScaler | None,
+    distributed: bool,
     no_progress: bool,
     desc: str,
 ) -> dict[str, float]:
     head.train(train)
-    losses: list[float] = []
-    bce_losses: list[float] = []
-    mse_losses: list[float] = []
-    correlations: list[float] = []
-    topk_recalls: list[float] = []
-    topk_distance_means: list[float] = []
+    stats = MetricAccumulator()
     iterator = tqdm(loader, desc=desc, unit="batch", disable=no_progress)
     context = torch.enable_grad() if train else torch.no_grad()
     with context:
@@ -220,50 +336,51 @@ def _run_epoch(
             if isinstance(distance, torch.Tensor):
                 distance = distance.to(device, non_blocking=True)
             with torch.no_grad():
-                encoded = backbone.encoder(partial_points)
-                prior = backbone.prior_encoder(
-                    partial_feature=encoded.latent_input,
-                    sample_latent=False,
+                with _autocast_context(device=device, dtype=amp_dtype, enabled=use_amp):
+                    encoded = backbone.encoder(partial_points)
+                    prior = backbone.prior_encoder(
+                        partial_feature=encoded.latent_input,
+                        sample_latent=False,
+                    )
+            with _autocast_context(device=device, dtype=amp_dtype, enabled=use_amp):
+                output = head(
+                    points=partial_points,
+                    condition_feature=encoded.latent_input,
+                    prior_mu=prior.mu,
                 )
-            output = head(
-                points=partial_points,
-                condition_feature=encoded.latent_input,
-                prior_mu=prior.mu,
-            )
-            weights = 1.0 + float(positive_weight_alpha) * target
-            bce = torch.nn.functional.binary_cross_entropy_with_logits(
-                output.logits,
-                target,
-                weight=weights,
-            )
-            mse = torch.mean(weights * torch.square(output.scores - target))
-            loss = bce + float(mse_weight) * mse
+                weights = 1.0 + float(positive_weight_alpha) * target
+                bce = torch.nn.functional.binary_cross_entropy_with_logits(
+                    output.logits,
+                    target,
+                    weight=weights,
+                )
+                mse = torch.mean(weights * torch.square(output.scores - target))
+                loss = bce + float(mse_weight) * mse
             if train:
                 if optimizer is None:
                     raise RuntimeError("optimizer is required for training")
                 optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                optimizer.step()
+                if scaler is not None and scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    optimizer.step()
             batch_size = int(partial_points.shape[0])
-            losses.append(float(loss.detach().cpu()))
-            bce_losses.append(float(bce.detach().cpu()))
-            mse_losses.append(float(mse.detach().cpu()))
-            correlations.extend(_batch_correlations(output.scores.detach(), target.detach()))
-            topk_recalls.extend(_batch_topk_recall(output.scores.detach(), target.detach()))
+            stats.update("loss", loss, weight=batch_size)
+            stats.update("bce", bce, weight=batch_size)
+            stats.update("mse", mse, weight=batch_size)
+            stats.update("heatmap_correlation", _batch_correlations(output.scores.detach(), target.detach()).mean(), weight=batch_size)
+            stats.update("topk_recall", _batch_topk_recall(output.scores.detach(), target.detach()).mean(), weight=batch_size)
             if isinstance(distance, torch.Tensor):
-                topk_distance_means.extend(_batch_topk_distance(output.scores.detach(), distance.detach()))
-            iterator.set_postfix(loss=f"{losses[-1]:.4f}", batch=batch_size)
-    return {
-        "loss": _mean_or_zero(losses),
-        "bce": _mean_or_zero(bce_losses),
-        "mse": _mean_or_zero(mse_losses),
-        "heatmap_correlation": _mean_or_zero(correlations),
-        "topk_recall": _mean_or_zero(topk_recalls),
-        "topk_distance_m": _mean_or_zero(topk_distance_means),
-    }
+                stats.update("topk_distance_m", _batch_topk_distance(output.scores.detach(), distance.detach()).mean(), weight=batch_size)
+            iterator.set_postfix(loss=f"{float(loss.detach().cpu()):.4f}", batch=batch_size)
+    stats.reduce(device=device, distributed=distributed)
+    return stats.metrics(prefix="train" if train else "val")
 
 
-def _batch_correlations(scores: torch.Tensor, target: torch.Tensor) -> list[float]:
+def _batch_correlations(scores: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     scores = scores.float()
     target = target.float()
     scores_centered = scores - scores.mean(dim=1, keepdim=True)
@@ -273,10 +390,10 @@ def _batch_correlations(scores: torch.Tensor, target: torch.Tensor) -> list[floa
         torch.clamp(torch.sum(scores_centered.square(), dim=1), min=1e-12)
         * torch.clamp(torch.sum(target_centered.square(), dim=1), min=1e-12)
     )
-    return (numerator / denominator).detach().cpu().tolist()
+    return numerator / denominator
 
 
-def _batch_topk_recall(scores: torch.Tensor, target: torch.Tensor) -> list[float]:
+def _batch_topk_recall(scores: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     point_count = int(scores.shape[1])
     k = max(1, int(round(point_count * 0.05)))
     labels = target > 0.5
@@ -284,15 +401,15 @@ def _batch_topk_recall(scores: torch.Tensor, target: torch.Tensor) -> list[float
     selected = torch.gather(labels, dim=1, index=topk)
     positives = torch.clamp(labels.sum(dim=1), min=1)
     recall = selected.sum(dim=1).float() / positives.float()
-    return recall.detach().cpu().tolist()
+    return recall
 
 
-def _batch_topk_distance(scores: torch.Tensor, distance: torch.Tensor) -> list[float]:
+def _batch_topk_distance(scores: torch.Tensor, distance: torch.Tensor) -> torch.Tensor:
     point_count = int(scores.shape[1])
     k = max(1, int(round(point_count * 0.05)))
     topk = torch.topk(scores, k=k, dim=1).indices
     selected = torch.gather(distance, dim=1, index=topk)
-    return selected.mean(dim=1).detach().cpu().tolist()
+    return selected.mean(dim=1)
 
 
 def _load_backbone_checkpoint(
@@ -349,9 +466,41 @@ def _make_checkpoint(
     }
 
 
-def _resolve_device(spec: str) -> torch.device:
+class MetricAccumulator:
+    def __init__(self) -> None:
+        self.values: dict[str, list[float]] = {}
+
+    def update(self, name: str, value: torch.Tensor | float, *, weight: int | float = 1.0) -> None:
+        if isinstance(value, torch.Tensor):
+            scalar = float(value.detach().cpu())
+        else:
+            scalar = float(value)
+        bucket = self.values.setdefault(name, [0.0, 0.0])
+        bucket[0] += scalar * float(weight)
+        bucket[1] += float(weight)
+
+    def reduce(self, *, device: torch.device, distributed: bool) -> None:
+        if not distributed or not dist.is_available() or not dist.is_initialized():
+            return
+        for name, bucket in self.values.items():
+            tensor = torch.tensor(bucket, dtype=torch.float64, device=device)
+            dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+            self.values[name] = [float(tensor[0].item()), float(tensor[1].item())]
+
+    def metrics(self, *, prefix: str) -> dict[str, float]:
+        return {
+            f"{prefix}_{name}": (values[0] / values[1] if values[1] > 0.0 else 0.0)
+            for name, values in self.values.items()
+        }
+
+
+def _resolve_device(spec: str, *, local_rank: int = 0) -> torch.device:
     if spec == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            return torch.device(f"cuda:{local_rank}")
+        return torch.device("cpu")
+    if spec == "cuda" and torch.cuda.is_available():
+        return torch.device(f"cuda:{local_rank}")
     return torch.device(spec)
 
 
@@ -361,8 +510,80 @@ def _make_run_dir(output_root: Path, run_id: str | None) -> tuple[str, Path]:
     return run_id, output_root / run_id
 
 
-def _mean_or_zero(values: list[float]) -> float:
-    return float(mean(values)) if values else 0.0
+def _distributed_requested(args: argparse.Namespace) -> bool:
+    return bool(args.distributed or int(os.environ.get("WORLD_SIZE", "1")) > 1)
+
+
+def _distributed_info(distributed: bool) -> tuple[int, int, int]:
+    if not distributed:
+        return 0, 0, 1
+    return (
+        int(os.environ.get("RANK", "0")),
+        int(os.environ.get("LOCAL_RANK", "0")),
+        int(os.environ.get("WORLD_SIZE", "1")),
+    )
+
+
+def _configure_torch_runtime(device: torch.device) -> None:
+    if device.type != "cuda":
+        return
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+    torch.set_float32_matmul_precision("high")
+
+
+def _resolve_amp(
+    amp_dtype_spec: str,
+    device: torch.device,
+) -> tuple[torch.dtype | None, bool, bool]:
+    if device.type != "cuda" or amp_dtype_spec == "none":
+        return None, False, False
+    if amp_dtype_spec == "bf16":
+        return torch.bfloat16, True, False
+    if amp_dtype_spec == "fp16":
+        return torch.float16, True, True
+    raise ValueError(f"unsupported amp dtype: {amp_dtype_spec}")
+
+
+def _autocast_context(
+    *,
+    device: torch.device,
+    dtype: torch.dtype | None,
+    enabled: bool,
+) -> contextlib.AbstractContextManager[Any]:
+    if not enabled or dtype is None or device.type != "cuda":
+        return contextlib.nullcontext()
+    return torch.autocast(device_type="cuda", dtype=dtype)
+
+
+def _make_worker_init_fn(base_seed: int, rank: int):
+    def _init(worker_id: int) -> None:
+        worker_seed = base_seed + rank * 1_000_003 + worker_id
+        np.random.seed(worker_seed)
+        torch.manual_seed(worker_seed)
+
+    return _init
+
+
+def _barrier(device: torch.device | None = None) -> None:
+    if dist.is_available() and dist.is_initialized():
+        if device is not None and device.type == "cuda":
+            dist.barrier(device_ids=[device.index])
+        else:
+            dist.barrier()
+
+
+def _broadcast_object(value: Any, *, src: int = 0) -> Any:
+    if not dist.is_available() or not dist.is_initialized():
+        return value
+    payload = [value]
+    dist.broadcast_object_list(payload, src=src)
+    return payload[0]
+
+
+def _unwrap_head(head: ContactMapHead | DDP) -> ContactMapHead:
+    return head.module if isinstance(head, DDP) else head
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -405,6 +626,10 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--mse-weight must be non-negative")
     if args.save_every < 0:
         raise ValueError("--save-every must be non-negative")
+    if args.prefetch_factor <= 0:
+        raise ValueError("--prefetch-factor must be positive")
+    if args.amp_dtype not in ("bf16", "fp16", "none"):
+        raise ValueError("--amp-dtype must be bf16, fp16, or none")
 
 
 if __name__ == "__main__":
