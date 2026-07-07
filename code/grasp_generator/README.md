@@ -196,6 +196,32 @@ still runs the frozen PointNet++ backbone on every batch. For a single-GPU
 debug run, use the same module with plain Python and `--device cuda:0`.
 Rank 0 writes checkpoints, metrics, and summaries.
 
+Export contact-head predictions for visual debugging. The script loads the
+contact checkpoint, resolves the frozen MANO backbone checkpoint recorded in
+that checkpoint, runs inference from partial points to contact scores, and
+writes GT, prediction, and absolute-error heatmaps:
+
+```bash
+cd /data/home/wjh/Gripper-Hand-Adapter
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.debug.export_contact_head_predictions \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/<run_id>/best.pt \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_packed_v4 \
+  --output-dir outputs/grasp_generator/contact_head_prediction_debug \
+  --split val \
+  --start-index 0 \
+  --max-samples 16 \
+  --device cuda:0 \
+  --overwrite
+```
+
+Each sample directory contains gripper-frame and object-frame partial/full point
+clouds, `contact_gt_*.ply`, `contact_pred_*.ply`,
+`contact_abs_error_*.ply`, and `metadata.json`. The top-level
+`debug_manifest.json` records checkpoint paths, export settings, and per-sample
+metrics. Pass `--backbone-checkpoint` only when the contact checkpoint does not
+record the intended MANO backbone.
+
 ## Visual Checks
 
 Export model predictions for validation. Each sample directory contains:
