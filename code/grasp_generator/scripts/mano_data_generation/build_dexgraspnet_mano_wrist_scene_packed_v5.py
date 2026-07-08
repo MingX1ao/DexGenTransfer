@@ -463,6 +463,13 @@ class WristSceneView:
     roll_jitter_rad: float
 
 
+_WORKER_ARRAYS_CACHE: dict[Path, dict[str, np.memmap]] = {}
+_WORKER_SOURCE_V4_CACHE: dict[Path, dict[str, Any]] = {}
+_WORKER_RETARGETER_CACHE: dict[tuple[Any, ...], ShadowHandToManoRetargeter] = {}
+_WORKER_MANO_MODEL_CACHE: dict[tuple[Any, ...], ManoModel] = {}
+_WORKER_SURFACE_SAMPLER_CACHE: dict[tuple[Any, ...], Any] = {}
+
+
 def _collect_specs(
     *,
     roots: DexGraspNetRoots,
@@ -653,8 +660,21 @@ def _run_jobs(
             initializer=_bind_gpu_for_worker,
             initargs=(gpu_ids,),
         ) as executor:
-            future_to_job = {executor.submit(_build_job, job): job for job in jobs}
-            pending = set(future_to_job)
+            future_to_job = {}
+            pending = set()
+            next_job_index = 0
+            max_in_flight = max(1, int(num_workers) * 2)
+
+            def submit_more() -> None:
+                nonlocal next_job_index
+                while len(pending) < max_in_flight and next_job_index < len(jobs):
+                    job = jobs[next_job_index]
+                    future = executor.submit(_build_job, job)
+                    future_to_job[future] = job
+                    pending.add(future)
+                    next_job_index += 1
+
+            submit_more()
             while pending:
                 done, pending = wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
                 _update_progress_from_files(
@@ -672,6 +692,7 @@ def _run_jobs(
                         progress=progress,
                         final_results=[result],
                     )
+                submit_more()
     finally:
         progress.close()
     return results
@@ -762,44 +783,28 @@ def _build_job_impl(
     job: BuildJob,
     progress_callback: Callable[[int], None] | None = None,
 ) -> BuildResult:
-    arrays = _open_arrays(job.output_root / "arrays")
-    normalizer = GraspDataNormalizer()
-    source_v4 = _open_source_v4_for_worker(job.source_v4_root)
-    retargeter = None
-    if source_v4 is None:
-        retargeter = ShadowHandToManoRetargeter(
-            ShadowToManoRetargetConfig(
-                mano_root=job.mano_asset_root,
-                mano_side=job.mano_side,
-                dexgraspnet_root=job.roots.repo_root,
-                device="auto",
-                landmark_fit_steps=job.landmark_fit_steps,
-                force_closure_steps=job.force_closure_steps,
-                skip_force_closure=job.skip_force_closure,
-            )
-        )
-    mano_model = ManoModel(
-        ManoModelConfig(
-            mano_root=job.mano_asset_root,
-            mano_side=job.mano_side,
-            device="cuda:0" if os.environ.get("CUDA_VISIBLE_DEVICES") else "cpu",
-        )
-    )
-    surface_sampler = ManoSurfaceSampler(
-        faces=mano_model.faces,
-        sample_count=job.surface_sample_count,
-    )
     metadata_part_path = job.output_root / "metadata_parts" / f"part_{job.job_index:06d}.jsonl"
     progress_path = _job_progress_path(job)
+    status_path = _job_status_path(job)
     metadata_part_path.parent.mkdir(parents=True, exist_ok=True)
     progress_path.parent.mkdir(parents=True, exist_ok=True)
     _write_job_progress(progress_path, 0)
+    _write_job_status(status_path, "initializing")
+
+    arrays = _open_worker_arrays(job.output_root / "arrays")
+    normalizer = GraspDataNormalizer()
+    source_v4 = _open_source_v4_for_worker(job.source_v4_root)
+    retargeter = None if source_v4 is not None else _get_worker_retargeter(job)
+    mano_model = _get_worker_mano_model(job)
+    surface_sampler = _get_worker_surface_sampler(job, mano_model)
+    _write_job_status(status_path, "running")
     mesh_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     entries_cache: dict[Path, np.ndarray] = {}
     completed = 0
     with metadata_part_path.open("w", encoding="utf-8", buffering=1) as metadata_file:
         for start in range(0, len(job.specs), job.batch_size):
             batch_specs = job.specs[start : start + job.batch_size]
+            _write_job_status(status_path, f"preparing {completed}/{len(job.specs)}")
             prepared = [
                 _prepare_sample(
                     job=job,
@@ -812,12 +817,15 @@ def _build_job_impl(
             if source_v4 is None:
                 if retargeter is None:
                     raise RuntimeError("retargeter was not initialized")
+                _write_job_status(status_path, f"retargeting_mano {completed}/{len(job.specs)}")
                 mano_results = retargeter.retarget_samples([item["retarget_sample"] for item in prepared])
             else:
+                _write_job_status(status_path, f"loading_mano_from_v4 {completed}/{len(job.specs)}")
                 mano_results = [
                     _mano_result_from_source_v4(source_v4, item["spec"])
                     for item in prepared
                 ]
+            _write_job_status(status_path, f"writing {completed}/{len(job.specs)}")
             for item, mano_result in zip(prepared, mano_results):
                 row = _write_sample(
                     arrays=arrays,
@@ -834,6 +842,7 @@ def _build_job_impl(
                 _write_job_progress(progress_path, completed)
                 if progress_callback is not None:
                     progress_callback(completed)
+    _write_job_status(status_path, f"done {completed}/{len(job.specs)}")
     for array in arrays.values():
         array.flush()
     return BuildResult(
@@ -848,10 +857,84 @@ def _job_progress_path(job: BuildJob) -> Path:
     return job.output_root / "progress_parts" / f"part_{job.job_index:06d}.txt"
 
 
+def _job_status_path(job: BuildJob) -> Path:
+    return job.output_root / "progress_parts" / f"part_{job.job_index:06d}.status"
+
+
 def _write_job_progress(progress_path: Path, completed: int) -> None:
     tmp_path = progress_path.with_suffix(".tmp")
     tmp_path.write_text(f"{int(completed)}\n", encoding="utf-8")
     tmp_path.replace(progress_path)
+
+
+def _write_job_status(status_path: Path, text: str) -> None:
+    tmp_path = status_path.with_suffix(".status.tmp")
+    tmp_path.write_text(f"{text}\n", encoding="utf-8")
+    tmp_path.replace(status_path)
+
+
+def _open_worker_arrays(arrays_root: Path) -> dict[str, np.memmap]:
+    resolved = arrays_root.resolve()
+    cached = _WORKER_ARRAYS_CACHE.get(resolved)
+    if cached is None:
+        cached = _open_arrays(resolved)
+        _WORKER_ARRAYS_CACHE[resolved] = cached
+    return cached
+
+
+def _get_worker_retargeter(job: BuildJob) -> ShadowHandToManoRetargeter:
+    key = (
+        job.mano_asset_root.resolve(),
+        job.mano_side,
+        job.roots.repo_root.resolve(),
+        job.landmark_fit_steps,
+        job.force_closure_steps,
+        job.skip_force_closure,
+        os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+    )
+    cached = _WORKER_RETARGETER_CACHE.get(key)
+    if cached is None:
+        cached = ShadowHandToManoRetargeter(
+            ShadowToManoRetargetConfig(
+                mano_root=job.mano_asset_root,
+                mano_side=job.mano_side,
+                dexgraspnet_root=job.roots.repo_root,
+                device="auto",
+                landmark_fit_steps=job.landmark_fit_steps,
+                force_closure_steps=job.force_closure_steps,
+                skip_force_closure=job.skip_force_closure,
+            )
+        )
+        _WORKER_RETARGETER_CACHE[key] = cached
+    return cached
+
+
+def _get_worker_mano_model(job: BuildJob) -> ManoModel:
+    device = "cuda:0" if os.environ.get("CUDA_VISIBLE_DEVICES") else "cpu"
+    key = (job.mano_asset_root.resolve(), job.mano_side, device)
+    cached = _WORKER_MANO_MODEL_CACHE.get(key)
+    if cached is None:
+        cached = ManoModel(
+            ManoModelConfig(
+                mano_root=job.mano_asset_root,
+                mano_side=job.mano_side,
+                device=device,
+            )
+        )
+        _WORKER_MANO_MODEL_CACHE[key] = cached
+    return cached
+
+
+def _get_worker_surface_sampler(job: BuildJob, mano_model: ManoModel) -> "ManoSurfaceSampler":
+    key = (job.mano_asset_root.resolve(), job.mano_side, job.surface_sample_count)
+    cached = _WORKER_SURFACE_SAMPLER_CACHE.get(key)
+    if cached is None:
+        cached = ManoSurfaceSampler(
+            faces=mano_model.faces,
+            sample_count=job.surface_sample_count,
+        )
+        _WORKER_SURFACE_SAMPLER_CACHE[key] = cached
+    return cached
 
 
 def _open_arrays(arrays_root: Path) -> dict[str, np.memmap]:
@@ -1512,7 +1595,14 @@ def _load_source_packed_v4(source_root: Path | None) -> dict[str, Any] | None:
 
 
 def _open_source_v4_for_worker(source_root: Path | None) -> dict[str, Any] | None:
-    return _load_source_packed_v4(source_root)
+    if source_root is None:
+        return None
+    resolved = Path(source_root).resolve()
+    cached = _WORKER_SOURCE_V4_CACHE.get(resolved)
+    if cached is None:
+        cached = _load_source_packed_v4(resolved)
+        _WORKER_SOURCE_V4_CACHE[resolved] = cached
+    return cached
 
 
 def _mano_result_from_source_v4(source_v4: dict[str, Any], spec: SampleSpec) -> ManoCacheResult:
@@ -1551,6 +1641,20 @@ def _read_metadata_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def _optional_float(value: Any) -> float | None:
     if value is None:
+        return None
+    if isinstance(value, bool):
+        return float(value)
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return float(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped == "":
+            return None
+        return float(stripped)
+    if isinstance(value, dict):
+        for key in ("error", "value", "mean", "loss"):
+            if key in value:
+                return _optional_float(value[key])
         return None
     return float(value)
 
