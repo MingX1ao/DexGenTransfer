@@ -22,6 +22,7 @@ def make_grasping_env(
     head_camera_target: tuple[float, float, float] | None = None,
     camera_width: int | None = None,
     camera_height: int | None = None,
+    dexhand_arm_init_qpos: tuple[float, ...] | None = None,
     obs_mode: str = "rgbd",
     control_mode: str = "pd_joint_pos",
     render_mode: str = "rgb_array",
@@ -30,6 +31,9 @@ def make_grasping_env(
     from mani_skill.sensors.camera import CameraConfig
     from mani_skill.utils import sapien_utils
     import numpy as np
+
+    if dexhand_arm_init_qpos is not None:
+        _override_single_dexhand_arm_init_qpos(robot_uids, dexhand_arm_init_qpos)
 
     if head_camera_eye is not None:
         grasping.DexPickSingleYCBEnv.head_camera_eye = list(head_camera_eye)
@@ -82,3 +86,46 @@ def make_grasping_env(
         obj_id=obj_id,
         robot_uids=robot_uids,
     )
+
+
+def anygrasp_vertical_arm_qpos() -> tuple[float, ...]:
+    import numpy as np
+
+    return (0.0, 0.0, 0.0, -np.pi * 2.0 / 3.0, 0.0, np.pi * 2.0 / 3.0, np.pi / 4.0)
+
+
+def _override_single_dexhand_arm_init_qpos(
+    robot_uids: str,
+    arm_qpos: tuple[float, ...],
+) -> None:
+    import numpy as np
+
+    arm_qpos_array = np.asarray(arm_qpos, dtype=np.float32).reshape(-1)
+    if arm_qpos_array.shape != (7,):
+        raise ValueError("dexhand_arm_init_qpos must contain exactly 7 arm joints")
+    robot_classes = _single_dexhand_robot_classes()
+    robot_class = robot_classes.get(str(robot_uids))
+    if robot_class is None:
+        return
+    rest = robot_class.keyframes["rest"]
+    qpos = np.asarray(rest.qpos, dtype=np.float32).copy()
+    if qpos.shape[0] < 7:
+        raise ValueError(f"{robot_uids} rest qpos has fewer than 7 joints")
+    qpos[:7] = arm_qpos_array
+    rest.qpos = qpos
+
+
+def _single_dexhand_robot_classes() -> dict[str, object]:
+    from task.robots.panda_shadow_hand_right import PandaShadowHandRight
+    from task.robots.panda_sharpa_hand_right import PandaSharpaHandRight
+    from task.robots.panda_soft_hand_right import PandaSoftHandRight
+    from task.robots.panda_soft_hand_right_reduced import PandaSoftHandRightReduced
+    from task.robots.panda_wuji_hand_right import PandaWujiHandRight
+
+    return {
+        "panda_shadow_hand_right": PandaShadowHandRight,
+        "panda_soft_hand_right": PandaSoftHandRight,
+        "panda_soft_hand_right_reduced": PandaSoftHandRightReduced,
+        "panda_sharpa_hand_right": PandaSharpaHandRight,
+        "panda_wuji_hand_right": PandaWujiHandRight,
+    }

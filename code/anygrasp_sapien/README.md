@@ -66,6 +66,66 @@ export CUDA_VISIBLE_DEVICES=0
 The scripts require SAPIEN/ManiSkill CUDA rendering. In this workspace they must
 be run outside the restricted sandbox.
 
+### Grasp Generator Dex-Hand Planning
+
+Runs the MANO grasp generator and contact head directly from the wrist-camera
+point cloud, retargets the MANO prior to a robot hand, then refines the robot
+hand seed against the predicted contact map. This path does not use AnyGrasp.
+The first implementation exports the planned seed/refined hand poses and debug
+PLYs; execution is intentionally disabled until the dex-hand action layout is
+validated per robot.
+
+```bash
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/debug/execute_generator_grasp.py \
+  --env-id SharpaPickSpecificSingleYCB-v1 \
+  --hand-type sharpa_wave_right \
+  --obj-id 2 \
+  --seed 0 \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/<run_id>/best.pt \
+  --output-dir outputs/anygrasp_sapien/execute_generator_grasp_seed0_obj2
+```
+
+Expected outputs:
+
+```text
+summary.json
+camera_params.json
+rgb.png
+depth_vis.png
+generator_points_world.ply
+contact_scores_world.ply
+robot_seed_wrist.ply
+robot_refined_wrist.ply
+planning_base_camera.mp4
+planning_side_camera.mp4
+planning_wrist_camera.mp4
+```
+
+The current hand registry defaults `sharpa_wave_right` to RoboDex robot
+`panda_sharpa_hand_right` and policy camera `base_camera`. RoboDex also exposes
+the Sharpa `wrist_camera`, but its current mounted pose is side-facing at reset
+and may not see the object. The debug script still exports `base_camera`,
+`side_camera`, and `wrist_camera` videos so the wrist-camera extrinsic can be
+calibrated before using it as the direct visual input. The generator debug
+script uses a raised, pulled-back `base_camera` default view so the robot
+installation is visible in `planning_base_camera.mp4`.
+
+The policy depth image is currently captured from `base_camera`, then cropped
+around the simulated object center with `--object-crop-half-extents-m` and
+transformed into the current robot TCP/wrist frame before normalization and
+generator inference. This object-only crop is a simulator debugging shortcut for
+testing the generator/contact/refinement flow before handling full-scene
+segmentation. Nearby robot palm/fingertip points are excluded with
+`--robot-point-exclusion-radius-m`, and the point-cloud debug exports are kept
+in world coordinates. For single dexterous-hand robots, the script defaults
+`--arm-init anygrasp_vertical`, which overrides only the first seven Panda arm
+joints to match the vertical AnyGrasp deployment reset posture; pass
+`--arm-init robot_rest` to use the robot class rest keyframe unchanged. Add
+future hands by
+registering a new adapter under `anygrasp_sapien/generator/hand_registry.py`
+instead of hard-coding hand-specific behavior in the planning script.
+
 ### Grasp Execution Attempt
 
 Runs perception, converts the top AnyGrasp grasp center into world coordinates,

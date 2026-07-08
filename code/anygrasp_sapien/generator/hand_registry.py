@@ -1,0 +1,66 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+
+from grasp_generator.retargeting.robot_hand_model import RobotHandSpec
+from grasp_generator.retargeting.sharpa import (
+    create_sharpa_wave_right_spec,
+    sharpa_wave_right_global_orient_from_gripper_mano,
+)
+
+
+RobotHandSpecFactory = Callable[[Path], RobotHandSpec]
+RobotOrientSeedFn = Callable[[np.ndarray], np.ndarray | None]
+
+
+@dataclass(frozen=True)
+class HandAdapter:
+    hand_type: str
+    robodex_robot_uid: str
+    default_policy_camera: str
+    spec_factory: RobotHandSpecFactory
+    orient_seed_from_mano_gripper: RobotOrientSeedFn | None = None
+
+    def create_spec(self, hand_assets_root: Path) -> RobotHandSpec:
+        return self.spec_factory(Path(hand_assets_root))
+
+
+def get_hand_adapter(hand_type: str) -> HandAdapter:
+    try:
+        return _HAND_ADAPTERS[str(hand_type)]
+    except KeyError as exc:
+        supported = ", ".join(supported_hand_types())
+        raise ValueError(f"unsupported hand_type {hand_type!r}; supported: {supported}") from exc
+
+
+def supported_hand_types() -> tuple[str, ...]:
+    return tuple(sorted(_HAND_ADAPTERS))
+
+
+def _sharpa_spec(hand_assets_root: Path) -> RobotHandSpec:
+    return create_sharpa_wave_right_spec(
+        hand_root=Path(hand_assets_root) / "right_sharpa_wave",
+    )
+
+
+def _sharpa_orient_seed(mano_orient_gripper: np.ndarray) -> np.ndarray:
+    identity = np.eye(4, dtype=np.float32)
+    return sharpa_wave_right_global_orient_from_gripper_mano(
+        mano_global_orient_object=np.asarray(mano_orient_gripper, dtype=np.float32).reshape(3),
+        gripper_t_object=identity,
+    )
+
+
+_HAND_ADAPTERS: dict[str, HandAdapter] = {
+    "sharpa_wave_right": HandAdapter(
+        hand_type="sharpa_wave_right",
+        robodex_robot_uid="panda_sharpa_hand_right",
+        default_policy_camera="base_camera",
+        spec_factory=_sharpa_spec,
+        orient_seed_from_mano_gripper=_sharpa_orient_seed,
+    ),
+}
