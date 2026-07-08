@@ -109,7 +109,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--camera-offset-min-m",
         type=float,
         default=0.0,
-        help="Extra offset along the wrist-to-object approach direction.",
+        help=(
+            "Extra pre-contact standoff from the grasp wrist-camera pose, "
+            "moving away from the object along the wrist-to-object approach axis."
+        ),
     )
     parser.add_argument("--camera-offset-max-m", type=float, default=0.22)
     parser.add_argument("--camera-position-jitter-m", type=float, default=0.02)
@@ -290,7 +293,12 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
     )
     _merge_metadata_parts(results, output_root / "metadata.jsonl")
 
-    normalizer = GraspDataNormalizer()
+    normalizer = GraspDataNormalizer(
+        point_scale_m=1.0,
+        wrist_translation_scale_m=1.0,
+        mano_pose_scale_rad=1.0,
+        hand_joint_scale_rad=float(np.pi),
+    )
     split_ids = np.load(arrays_root / "split_id.npy", mmap_mode="r")
     split_counts = {
         split_name: int(np.count_nonzero(split_ids == split_index))
@@ -306,6 +314,7 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
         "target_schema": "wrist_camera_frame_mano_wrist_translation_plus_mano_orient_and_hand_pose_45d",
         "point_frame": "virtual_wrist_camera",
         "target_frame": "virtual_wrist_camera",
+        "stored_value_schema": "raw_camera_frame_meters_and_radians",
         "scene_sampling": {
             "mode": "area_uniform_visible_scene",
             "semantics": {
@@ -324,6 +333,7 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
             "wrist_camera_p": list(float(v) for v in args.wrist_camera_p),
             "camera_offset_min_m": float(args.camera_offset_min_m),
             "camera_offset_max_m": float(args.camera_offset_max_m),
+            "camera_offset_direction": "away_from_object_along_wrist_to_object_approach_axis",
             "camera_position_jitter_m": float(args.camera_position_jitter_m),
             "view_jitter_deg": float(args.view_jitter_deg),
             "roll_jitter_deg": float(args.roll_jitter_deg),
@@ -792,7 +802,12 @@ def _build_job_impl(
     _write_job_status(status_path, "initializing")
 
     arrays = _open_worker_arrays(job.output_root / "arrays")
-    normalizer = GraspDataNormalizer()
+    normalizer = GraspDataNormalizer(
+        point_scale_m=1.0,
+        wrist_translation_scale_m=1.0,
+        mano_pose_scale_rad=1.0,
+        hand_joint_scale_rad=float(np.pi),
+    )
     source_v4 = _open_source_v4_for_worker(job.source_v4_root)
     retargeter = None if source_v4 is not None else _get_worker_retargeter(job)
     mano_model = _get_worker_mano_model(job)
@@ -1147,7 +1162,8 @@ def _write_sample(
         "mano_mapping": mano_result.mano_mapping,
         "frame_contract": (
             "partial_points/full_points and grasp_target are in virtual wrist-camera frame; "
-            "partial_points include area-uniform visible object+plane scene points."
+            "partial_points include area-uniform visible object+plane scene points; "
+            "camera_offset_m moves the contact wrist-camera pose away from the object."
         ),
     }
 
@@ -1192,7 +1208,7 @@ def make_virtual_wrist_scene_view(
     camera_origin = (
         wrist_translation
         + wrist_rotation @ np.asarray(wrist_camera_p, dtype=np.float32).reshape(3)
-        + approach * np.float32(offset)
+        - approach * np.float32(offset)
         + jitter_object
     ).astype(np.float32)
     forward = _normalize(object_center - camera_origin)
@@ -1726,7 +1742,10 @@ def _validate_args(args: argparse.Namespace, roots: DexGraspNetRoots) -> None:
 
 
 def _validate_smoke_output(output_root: Path) -> dict[str, Any]:
-    arrays_root = Path(output_root) / "arrays"
+    output_root = Path(output_root)
+    dataset_meta = json.loads((output_root / "dataset.json").read_text(encoding="utf-8"))
+    point_scale_m = float(dataset_meta["normalization"]["point_scale_m"])
+    arrays_root = output_root / "arrays"
     partial = np.load(arrays_root / "partial_points.npy", mmap_mode="r")
     contact = np.load(arrays_root / "contact_target.npy", mmap_mode="r")
     semantic = np.load(arrays_root / "point_semantic.npy", mmap_mode="r")
@@ -1736,7 +1755,7 @@ def _validate_smoke_output(output_root: Path) -> dict[str, Any]:
         raise ValueError("contact_target shape does not match partial_points")
     if semantic.shape != partial.shape[:2]:
         raise ValueError("point_semantic shape does not match partial_points")
-    raw = np.asarray(partial[:]) * np.float32(0.2)
+    raw = np.asarray(partial[:]) * np.float32(point_scale_m)
     norms = np.linalg.norm(raw.reshape(-1, 3), axis=1)
     object_ratio = np.mean(np.asarray(semantic[:]) == POINT_SEMANTIC_OBJECT, axis=1)
     summary = {

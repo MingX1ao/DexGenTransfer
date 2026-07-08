@@ -274,6 +274,7 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
                 epoch=epoch,
                 metrics=metrics,
                 normalization=train_dataset.metadata["normalization"],
+                target_normalization=checkpoint.get("target_normalization"),
                 posterior_conditioning=posterior_conditioning,
             )
             torch.save(checkpoint_payload, latest_path)
@@ -445,9 +446,10 @@ def _make_checkpoint(
     epoch: int,
     metrics: dict[str, Any],
     normalization: dict[str, float],
+    target_normalization: dict[str, Any] | None,
     posterior_conditioning: str,
 ) -> dict[str, Any]:
-    return {
+    payload = {
         "contact_head_state_dict": head.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "args": vars(args),
@@ -464,6 +466,9 @@ def _make_checkpoint(
             "dropout": float(args.dropout),
         },
     }
+    if isinstance(target_normalization, dict):
+        payload["target_normalization"] = target_normalization
+    return payload
 
 
 class MetricAccumulator:

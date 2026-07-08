@@ -98,12 +98,13 @@ parameters, MANO object-frame parameters, and contact labels.
 
 `packed_v5` is the wrist-camera-frame scene format used to reduce the data
 contract gap with RoboDex runtime wrist-camera input. It samples a virtual
-wrist camera from the Shadow Hand wrist/back side, adds a randomized table-like
-plane tangent to the object back side, samples the visible object plus plane
-scene with area-uniform probability, and stores both input points and MANO
-targets in the virtual wrist camera frame. `point_semantic.npy` is saved for
-debug visualization only; training should still treat the scene as an
-unsegmented point cloud.
+wrist camera from the Shadow Hand wrist/back side, offsets that contact-pose
+camera away from the object to mimic a pre-contact wrist-camera view, adds a
+randomized table-like plane tangent to the object back side, samples the visible
+object plus plane scene with area-uniform probability, and stores both input
+points and MANO targets in the virtual wrist camera frame. `point_semantic.npy`
+is saved for debug visualization only; training should still treat the scene as
+an unsegmented point cloud.
 
 Run a smoke build first:
 
@@ -134,8 +135,8 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --visibility-image-resolution 192 \
   --wrist-axis x \
   --wrist-camera-p -0.045 0.0 0.105 \
-  --camera-offset-min-m 0.0 \
-  --camera-offset-max-m 0.22 \
+  --camera-offset-min-m 0.06 \
+  --camera-offset-max-m 0.16 \
   --camera-position-jitter-m 0.02 \
   --view-jitter-deg 25.0 \
   --roll-jitter-deg 180.0 \
@@ -151,7 +152,7 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --seed 0 \
   --num-workers 8 \
   --gpu-ids 0,1,2,3,4,5,6,7 \
-  --chunk-size 1 \
+  --chunk-size 256 \
   --batch-size 32 \
   --landmark-fit-steps 100 \
   --skip-force-closure \
@@ -165,7 +166,9 @@ arrays are still `partial_points`, `full_points`, `grasp_target`,
 frame is `virtual_wrist_camera`. Debug arrays include `scene_points_object`,
 `object_partial_points_camera`, `full_points_object`, `camera_T_object`,
 `object_T_camera`, `wrist_T_camera`, plane metadata, MANO object-frame
-parameters, and `point_semantic`.
+parameters, and `point_semantic`. `camera_offset_m` is a pre-contact standoff:
+positive values move the contact wrist-camera pose away from the object along
+the wrist-to-object approach axis.
 
 When `--source-packed-v4` is provided, v5 reuses only the per-sample MANO
 retarget parameters from packed v4 (`mano_pose_object`, `mano_betas`,

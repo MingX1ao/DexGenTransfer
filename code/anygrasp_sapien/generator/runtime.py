@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from anygrasp_sapien.generator.hand_registry import HandAdapter
-from grasp_generator.datasets.packed_mano_dataset import GraspDataNormalizer
+from grasp_generator.datasets.packed_mano_dataset import GraspDataNormalizer, GraspTargetNormalizer
 from grasp_generator.models import ContactMapHead, DDPMSchedule, GraspGeneratorModel
 from grasp_generator.retargeting import ManoToRobotRetargetConfig, ManoToRobotRetargeter
 from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
@@ -53,10 +53,14 @@ class GeneratorRuntime:
         self.hand_adapter = hand_adapter
         self.device = _resolve_device(config.device)
         torch.manual_seed(int(config.seed))
-        self.normalizer = GraspDataNormalizer()
         contact_checkpoint = _load_checkpoint(config.contact_checkpoint, self.device)
         backbone_checkpoint_path = _resolve_backbone_checkpoint_path(contact_checkpoint)
         backbone_checkpoint = _load_checkpoint(backbone_checkpoint_path, self.device)
+        self.normalizer = _data_normalizer_from_checkpoint(backbone_checkpoint)
+        self.target_normalizer = _target_normalizer_from_checkpoints(
+            backbone_checkpoint,
+            contact_checkpoint,
+        )
         posterior_conditioning = _resolve_posterior_conditioning(
             backbone_checkpoint,
             contact_checkpoint=contact_checkpoint,
@@ -116,7 +120,7 @@ class GeneratorRuntime:
         )
         wrist, mano_orient, mano_hand_pose = _denormalize_prediction(
             prediction,
-            normalizer=self.normalizer,
+            target_normalizer=self.target_normalizer,
         )
         contact_scores = self._predict_contact_scores(
             points_t=points_t,
@@ -252,16 +256,47 @@ def _make_contact_head(checkpoint: dict[str, Any]) -> ContactMapHead:
 def _denormalize_prediction(
     prediction: Any,
     *,
-    normalizer: GraspDataNormalizer,
+    target_normalizer: GraspTargetNormalizer,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     wrist = prediction.wrist_translation[0].detach().cpu().numpy().astype(np.float32)
     mano_orient = prediction.mano_orient[0].detach().cpu().numpy().astype(np.float32)
     hand_pose = prediction.hand_pose[0].detach().cpu().numpy().astype(np.float32)
     return (
-        normalizer.denormalize_wrist_translation(wrist),
-        normalizer.denormalize_mano_pose(mano_orient),
-        normalizer.denormalize_mano_pose(hand_pose),
+        target_normalizer.denormalize_wrist_translation(wrist),
+        target_normalizer.denormalize_mano_orient(mano_orient),
+        target_normalizer.denormalize_hand_pose(hand_pose),
     )
+
+
+def _target_normalizer_from_checkpoints(
+    backbone_checkpoint: dict[str, Any],
+    contact_checkpoint: dict[str, Any],
+) -> GraspTargetNormalizer:
+    config = backbone_checkpoint.get("target_normalization")
+    if isinstance(config, dict):
+        return GraspTargetNormalizer.from_config(config)
+    config = contact_checkpoint.get("target_normalization")
+    if isinstance(config, dict):
+        return GraspTargetNormalizer.from_config(config)
+    data_config = backbone_checkpoint.get("normalization")
+    if isinstance(data_config, dict):
+        return GraspTargetNormalizer.from_data_normalizer(GraspDataNormalizer(**data_config))
+    return GraspTargetNormalizer.from_data_normalizer(GraspDataNormalizer())
+
+
+def _data_normalizer_from_checkpoint(checkpoint: dict[str, Any]) -> GraspDataNormalizer:
+    config = checkpoint.get("normalization")
+    if isinstance(config, dict):
+        allowed = {
+            "point_scale_m",
+            "wrist_translation_scale_m",
+            "mano_pose_scale_rad",
+            "hand_joint_scale_rad",
+        }
+        return GraspDataNormalizer(
+            **{key: value for key, value in config.items() if key in allowed}
+        )
+    return GraspDataNormalizer()
 
 
 def _mano_translation_for_wrist(

@@ -12,6 +12,7 @@ import torch
 from tqdm import tqdm
 
 from grasp_generator.datasets import PackedDexGraspNetManoDataset
+from grasp_generator.datasets.packed_mano_dataset import GraspDataNormalizer, GraspTargetNormalizer
 from grasp_generator.datasets.ply import write_colored_mesh_ply, write_point_cloud_ply
 from grasp_generator.models import DDPMSchedule, GraspGeneratorModel
 from grasp_generator.retargeting import (
@@ -106,6 +107,7 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         split=args.split,
     )
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    target_normalizer = _target_normalizer_from_checkpoint(checkpoint)
     posterior_conditioning = _resolve_posterior_conditioning(
         checkpoint,
         requested=str(args.posterior_conditioning),
@@ -146,7 +148,7 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
                 model=model,
                 diffusion_schedule=diffusion_schedule,
                 mano_model=mano_model,
-                normalizer=dataset.normalizer,
+                target_normalizer=target_normalizer,
                 output_dir=output_dir / _sample_dir_name(index, sample),
                 device=device,
                 hand_exporter=hand_exporter,
@@ -182,7 +184,7 @@ def _export_one_sample(
     model: GraspGeneratorModel,
     diffusion_schedule: DDPMSchedule,
     mano_model: ManoModel,
-    normalizer: Any,
+    target_normalizer: GraspTargetNormalizer,
     output_dir: Path,
     device: torch.device,
     hand_exporter: RobotHandDebugExporter | None = None,
@@ -191,21 +193,22 @@ def _export_one_sample(
     partial_points = sample["partial_points"].unsqueeze(0).to(device)
     full_points = sample["full_points"].unsqueeze(0).to(device)
     grasp_target = sample["grasp_target"].unsqueeze(0).to(device)
+    normalized_grasp_target = target_normalizer.normalize_tensor(grasp_target)
     prior_prediction = model.sample(partial_points, diffusion_schedule=diffusion_schedule)
     posterior_prediction = model.sample_posterior(
         partial_points,
         full_points,
-        grasp_target,
+        normalized_grasp_target,
         diffusion_schedule=diffusion_schedule,
         sample_latent=False,
     )
     prior_wrist_raw, prior_orient_raw, prior_hand_pose_raw = _denormalized_prediction(
         prior_prediction,
-        normalizer=normalizer,
+        target_normalizer=target_normalizer,
     )
     posterior_wrist_raw, posterior_orient_raw, posterior_hand_pose_raw = _denormalized_prediction(
         posterior_prediction,
-        normalizer=normalizer,
+        target_normalizer=target_normalizer,
     )
 
     gt_orient_raw = sample["mano_orient_raw"].detach().cpu().numpy().astype(np.float32)
@@ -434,18 +437,28 @@ def _resolve_posterior_conditioning(
     return "target_film"
 
 
+def _target_normalizer_from_checkpoint(checkpoint: dict[str, Any]) -> GraspTargetNormalizer:
+    target_config = checkpoint.get("target_normalization")
+    if isinstance(target_config, dict):
+        return GraspTargetNormalizer.from_config(target_config)
+    data_config = checkpoint.get("normalization")
+    if isinstance(data_config, dict):
+        return GraspTargetNormalizer.from_data_normalizer(GraspDataNormalizer(**data_config))
+    return GraspTargetNormalizer.from_data_normalizer(GraspDataNormalizer())
+
+
 def _denormalized_prediction(
     prediction: Any,
     *,
-    normalizer: Any,
+    target_normalizer: GraspTargetNormalizer,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     wrist = prediction.wrist_translation[0].detach().cpu().numpy().astype(np.float32)
     mano_orient = prediction.mano_orient[0].detach().cpu().numpy().astype(np.float32)
     hand_pose = prediction.hand_pose[0].detach().cpu().numpy().astype(np.float32)
     return (
-        normalizer.denormalize_wrist_translation(wrist),
-        normalizer.denormalize_mano_pose(mano_orient),
-        normalizer.denormalize_mano_pose(hand_pose),
+        target_normalizer.denormalize_wrist_translation(wrist),
+        target_normalizer.denormalize_mano_orient(mano_orient),
+        target_normalizer.denormalize_hand_pose(hand_pose),
     )
 
 

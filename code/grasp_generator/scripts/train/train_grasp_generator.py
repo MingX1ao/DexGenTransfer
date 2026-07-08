@@ -16,7 +16,10 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, DistributedSampler, random_split
 from tqdm import tqdm
 
-from grasp_generator.datasets import PackedDexGraspNetManoDataset
+from grasp_generator.datasets.packed_mano_dataset import (
+    GraspTargetNormalizer,
+    PackedDexGraspNetManoDataset,
+)
 from grasp_generator.models import DDPMSchedule, GraspGeneratorModel
 from grasp_generator.training import ExponentialMovingAverage, compute_grasp_generator_loss
 
@@ -80,6 +83,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.5,
         help="Relative weight for denoising with prior latent during training.",
+    )
+    parser.add_argument(
+        "--target-wrist-translation-scale-m",
+        type=float,
+        default=None,
+        help=(
+            "Scale applied to wrist translation only in diffusion target space. "
+            "Defaults to dataset normalization for packed v4 and 0.3m for raw-meter v5."
+        ),
+    )
+    parser.add_argument(
+        "--target-mano-pose-scale-rad",
+        type=float,
+        default=None,
+        help=(
+            "Scale applied to MANO global orient and hand pose only in diffusion target space. "
+            "Defaults to dataset normalization for packed v4 and pi for raw-radian v5."
+        ),
     )
     parser.add_argument(
         "--posterior-conditioning",
@@ -159,6 +180,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     _configure_torch_runtime(device)
 
     train_dataset, val_dataset, base_dataset, split_source = build_train_val_datasets(args)
+    target_normalizer = build_target_normalizer(args, base_dataset)
 
     train_sampler = None
     val_sampler = None
@@ -235,6 +257,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             {
                 **vars(args),
                 "normalization": base_dataset.normalizer.config(),
+                "target_normalization": target_normalizer.config(),
+                "dataset_format": base_dataset.metadata.get("dataset_format"),
                 "split_source": split_source,
                 "distributed": distributed,
                 "rank": rank,
@@ -261,6 +285,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             args=args,
             device=device,
             diffusion_schedule=diffusion_schedule,
+            target_normalizer=target_normalizer,
             ema=ema,
             amp_dtype=amp_dtype,
             use_amp=use_amp,
@@ -275,6 +300,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 args=args,
                 device=device,
                 diffusion_schedule=diffusion_schedule,
+                target_normalizer=target_normalizer,
                 amp_dtype=amp_dtype,
                 use_amp=use_amp,
                 distributed=distributed,
@@ -293,6 +319,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 metrics=row,
                 ema=ema,
                 normalization=base_dataset.normalizer.config(),
+                target_normalization=target_normalizer.config(),
             )
             torch.save(checkpoint, latest_checkpoint_path)
             if args.save_every > 0 and (epoch + 1) % args.save_every == 0:
@@ -334,6 +361,7 @@ def train_one_epoch(
     args: argparse.Namespace,
     device: torch.device,
     diffusion_schedule: DDPMSchedule,
+    target_normalizer: GraspTargetNormalizer,
     ema: ExponentialMovingAverage,
     amp_dtype: torch.dtype | None,
     use_amp: bool,
@@ -350,11 +378,13 @@ def train_one_epoch(
             noisy_target, diffusion_noise, timesteps = make_decoder_input(
                 batch,
                 diffusion_schedule,
+                target_normalizer=target_normalizer,
             )
+            normalized_target = target_normalizer.normalize_tensor(batch["grasp_target"])
             output = model(
                 batch["partial_points"],
                 batch["full_points"],
-                batch["grasp_target"],
+                normalized_target,
                 timesteps,
                 noisy_grasp_target=noisy_target,
             )
@@ -407,6 +437,7 @@ def evaluate(
     args: argparse.Namespace,
     device: torch.device,
     diffusion_schedule: DDPMSchedule,
+    target_normalizer: GraspTargetNormalizer,
     amp_dtype: torch.dtype | None,
     use_amp: bool,
     distributed: bool,
@@ -428,11 +459,13 @@ def evaluate(
                 noisy_target, diffusion_noise, timesteps = make_decoder_input(
                     batch,
                     diffusion_schedule,
+                    target_normalizer=target_normalizer,
                 )
+                normalized_target = target_normalizer.normalize_tensor(batch["grasp_target"])
                 output = model(
                     batch["partial_points"],
                     batch["full_points"],
-                    batch["grasp_target"],
+                    normalized_target,
                     timesteps,
                     noisy_grasp_target=noisy_target,
                     sample_latent=False,
@@ -475,13 +508,17 @@ def evaluate(
                     diffusion_schedule=prior_schedule,
                     sample_latent=False,
                 )
-                prior_metrics = compute_prior_sample_metrics(prior_output, batch)
+                prior_metrics = compute_prior_sample_metrics(
+                    prior_output,
+                    batch,
+                    target_normalizer=target_normalizer,
+                )
                 for name, value in prior_metrics.items():
                     stats.update(name, value, weight=batch_size)
                 posterior_output = _unwrap_model(model).sample_posterior(
                     batch["partial_points"],
                     batch["full_points"],
-                    batch["grasp_target"],
+                    normalized_target,
                     diffusion_schedule=prior_schedule,
                     sample_latent=False,
                 )
@@ -489,6 +526,7 @@ def evaluate(
                     posterior_output,
                     batch,
                     prefix="posterior",
+                    target_normalizer=target_normalizer,
                 )
                 for name, value in posterior_metrics.items():
                     stats.update(name, value, weight=batch_size)
@@ -507,8 +545,15 @@ def evaluate(
 def compute_prior_sample_metrics(
     output: Any,
     batch: dict[str, torch.Tensor],
+    *,
+    target_normalizer: GraspTargetNormalizer,
 ) -> dict[str, torch.Tensor]:
-    return compute_sample_metrics(output, batch, prefix="prior")
+    return compute_sample_metrics(
+        output,
+        batch,
+        prefix="prior",
+        target_normalizer=target_normalizer,
+    )
 
 
 def compute_latent_alignment_metrics(output: Any) -> dict[str, torch.Tensor]:
@@ -539,35 +584,39 @@ def compute_sample_metrics(
     batch: dict[str, torch.Tensor],
     *,
     prefix: str,
+    target_normalizer: GraspTargetNormalizer,
 ) -> dict[str, torch.Tensor]:
-    wrist_error = output.wrist_translation - batch["wrist_translation"]
-    orient_error = output.mano_orient - batch["mano_orient"]
-    hand_pose_error = output.hand_pose - batch["hand_pose"]
+    output_target = target_normalizer.denormalize_tensor(output.grasp_target)
+    output_wrist, output_orient, output_hand_pose = torch.split(output_target, [3, 3, 45], dim=-1)
+    wrist_error = output_wrist - batch["wrist_translation"]
+    orient_error = output_orient - batch["mano_orient"]
+    hand_pose_error = output_hand_pose - batch["hand_pose"]
     combined_pose_error = torch.cat([orient_error, hand_pose_error], dim=-1)
-    translation_error_m = wrist_error * 0.2
     combined_pose_rmse = combined_pose_error.square().mean().sqrt()
     hand_pose_rmse = hand_pose_error.square().mean().sqrt()
     mano_orient_rmse = orient_error.square().mean().sqrt()
     return {
         f"{prefix}_wrist_mse": wrist_error.square().mean(),
-        f"{prefix}_wrist_translation_rmse_m": translation_error_m.square().sum(dim=-1).sqrt().mean(),
+        f"{prefix}_wrist_translation_rmse_m": wrist_error.square().sum(dim=-1).sqrt().mean(),
         f"{prefix}_mano_orient_mse": orient_error.square().mean(),
         f"{prefix}_hand_pose_mse": hand_pose_error.square().mean(),
         f"{prefix}_combined_pose_mse": combined_pose_error.square().mean(),
-        f"{prefix}_combined_pose_rmse_rad": combined_pose_rmse * torch.pi,
-        f"{prefix}_combined_pose_rmse_deg": combined_pose_rmse * 180.0,
-        f"{prefix}_mano_orient_rmse_rad": mano_orient_rmse * torch.pi,
-        f"{prefix}_mano_orient_rmse_deg": mano_orient_rmse * 180.0,
-        f"{prefix}_hand_pose_rmse_rad": hand_pose_rmse * torch.pi,
-        f"{prefix}_hand_pose_rmse_deg": hand_pose_rmse * 180.0,
+        f"{prefix}_combined_pose_rmse_rad": combined_pose_rmse,
+        f"{prefix}_combined_pose_rmse_deg": torch.rad2deg(combined_pose_rmse),
+        f"{prefix}_mano_orient_rmse_rad": mano_orient_rmse,
+        f"{prefix}_mano_orient_rmse_deg": torch.rad2deg(mano_orient_rmse),
+        f"{prefix}_hand_pose_rmse_rad": hand_pose_rmse,
+        f"{prefix}_hand_pose_rmse_deg": torch.rad2deg(hand_pose_rmse),
     }
 
 
 def make_decoder_input(
     batch: dict[str, Any],
     diffusion_schedule: DDPMSchedule,
+    *,
+    target_normalizer: GraspTargetNormalizer,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    target = batch["grasp_target"]
+    target = target_normalizer.normalize_tensor(batch["grasp_target"])
     timesteps = diffusion_schedule.sample_timesteps(target.shape[0])
     noisy_target, noise = diffusion_schedule.add_noise(target, timesteps)
     return noisy_target, noise, timesteps
@@ -606,6 +655,31 @@ def build_train_val_datasets(
         seed=int(args.seed),
     )
     return train_dataset, val_dataset, dataset, "random_val_fraction"
+
+
+def build_target_normalizer(
+    args: argparse.Namespace,
+    dataset: PackedDexGraspNetManoDataset,
+) -> GraspTargetNormalizer:
+    dataset_format = str(dataset.metadata.get("dataset_format", ""))
+    is_raw_meter_v5 = dataset_format == "grasp_generator_paired_mano_wrist_scene_contact_packed_v5"
+    default_wrist_scale = 0.3 if is_raw_meter_v5 else dataset.normalizer.wrist_translation_scale_m
+    default_pose_scale = float(np.pi) if is_raw_meter_v5 else dataset.normalizer.mano_pose_scale_rad
+    wrist_scale = (
+        float(args.target_wrist_translation_scale_m)
+        if args.target_wrist_translation_scale_m is not None
+        else float(default_wrist_scale)
+    )
+    pose_scale = (
+        float(args.target_mano_pose_scale_rad)
+        if args.target_mano_pose_scale_rad is not None
+        else float(default_pose_scale)
+    )
+    return GraspTargetNormalizer(
+        wrist_translation_scale_m=wrist_scale,
+        mano_pose_scale_rad=pose_scale,
+        hand_pose_scale_rad=pose_scale,
+    )
 
 
 class MetricAccumulator:
@@ -679,6 +753,7 @@ def make_checkpoint(
     metrics: dict[str, Any],
     ema: ExponentialMovingAverage,
     normalization: dict[str, float],
+    target_normalization: dict[str, Any],
 ) -> dict[str, Any]:
     return {
         "model_state_dict": model.state_dict(),
@@ -686,6 +761,7 @@ def make_checkpoint(
         "optimizer_state_dict": optimizer.state_dict(),
         "args": vars(args),
         "normalization": normalization,
+        "target_normalization": target_normalization,
         "epoch": epoch,
         "metrics": metrics,
         "model_class": "grasp_generator.models.GraspGeneratorModel",
