@@ -3,7 +3,7 @@
 Data-driven MANO-centered dexterous grasp generator for DexGraspNet-derived
 partial-view samples. The current mainline is:
 
-1. Build `packed_v4` directly from raw DexGraspNet grasps and meshes.
+1. Build packed arrays directly from raw DexGraspNet grasps and meshes.
 2. Train/use the MANO backbone from the packed arrays.
 3. Export MANO predictions for visual validation.
 4. Retarget generated MANO grasps to robot hands through embodiment-specific
@@ -37,11 +37,11 @@ data/HandsAndObejects/mano/models/MANO_LEFT.pkl
 
 ## Build Packed V4
 
-`packed_v4` is the only supported data-generation path. It reads raw
-DexGraspNet grasp files and meshes, samples a wrist-camera/gripper frame with a
-per-sample offset distribution, retargets Shadow Hand poses to MANO, computes
-contact labels, and writes all training plus debug visualization arrays into
-one memmap dataset.
+`packed_v4` reads raw DexGraspNet grasp files and meshes, samples a
+wrist-camera/gripper frame with a per-sample offset distribution, retargets
+Shadow Hand poses to MANO, computes contact labels, and writes all training
+plus debug visualization arrays into one memmap dataset. This is the stable
+training format for the original gripper-frame model path.
 
 Before the full build, run the built-in smoke test. It writes a tiny v4 dataset
 and validates that the packed loader can read training, debug, and contact
@@ -93,6 +93,111 @@ The generated dataset format is
 remain in the sampled gripper frame. Debug arrays include object-frame partial
 and full clouds, `object_T_gripper`, `gripper_T_wrist`, view sampling
 parameters, MANO object-frame parameters, and contact labels.
+
+## Build Packed V5 Wrist Scene
+
+`packed_v5` is the wrist-camera-frame scene format used to reduce the data
+contract gap with RoboDex runtime wrist-camera input. It samples a virtual
+wrist camera from the Shadow Hand wrist/back side, adds a randomized table-like
+plane tangent to the object back side, samples the visible object plus plane
+scene with area-uniform probability, and stores both input points and MANO
+targets in the virtual wrist camera frame. `point_semantic.npy` is saved for
+debug visualization only; training should still treat the scene as an
+unsegmented point cloud.
+
+Run a smoke build first:
+
+```bash
+cd /data/home/wjh/Gripper-Hand-Adapter
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.mano_data_generation.build_dexgraspnet_mano_wrist_scene_packed_v5 \
+  --smoke-test \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --mano-asset-root data/HandsAndObejects/mano \
+  --output-root outputs/grasp_generator/grasp_generator_v5_wrist_scene_smoke
+```
+
+Full build example:
+
+```bash
+cd /data/home/wjh/Gripper-Hand-Adapter
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.mano_data_generation.build_dexgraspnet_mano_wrist_scene_packed_v5 \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --source-packed-v4 /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_packed_v4 \
+  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_wrist_scene_packed_v5 \
+  --mano-asset-root data/HandsAndObejects/mano \
+  --mano-side right \
+  --num-points 2048 \
+  --full-num-points 2048 \
+  --visibility-candidate-multiplier 32 \
+  --visibility-image-resolution 192 \
+  --wrist-axis x \
+  --wrist-camera-p -0.045 0.0 0.105 \
+  --camera-offset-min-m 0.0 \
+  --camera-offset-max-m 0.22 \
+  --camera-position-jitter-m 0.02 \
+  --view-jitter-deg 25.0 \
+  --roll-jitter-deg 180.0 \
+  --plane-size-min-m 0.25 \
+  --plane-size-max-m 0.35 \
+  --plane-offset-m 0.0 \
+  --surface-sample-count 4096 \
+  --contact-sigma-m 0.01 \
+  --contact-d-max-m 0.03 \
+  --contact-binary-threshold-m 0.005 \
+  --val-object-ratio 0.05 \
+  --split-seed 0 \
+  --seed 0 \
+  --num-workers 8 \
+  --gpu-ids 0,1,2,3,4,5,6,7 \
+  --chunk-size 1 \
+  --batch-size 32 \
+  --landmark-fit-steps 100 \
+  --skip-force-closure \
+  --overwrite
+```
+
+The generated dataset format is
+`grasp_generator_paired_mano_wrist_scene_contact_packed_v5`. The core training
+arrays are still `partial_points`, `full_points`, `grasp_target`,
+`contact_target`, `contact_distance_m`, and `contact_binary`, but their point
+frame is `virtual_wrist_camera`. Debug arrays include `scene_points_object`,
+`object_partial_points_camera`, `full_points_object`, `camera_T_object`,
+`object_T_camera`, `wrist_T_camera`, plane metadata, MANO object-frame
+parameters, and `point_semantic`.
+
+When `--source-packed-v4` is provided, v5 reuses only the per-sample MANO
+retarget parameters from packed v4 (`mano_pose_object`, `mano_betas`,
+`mano_global_orient_object`, and `mano_root_translation_object`). V5 still
+resamples its own wrist-camera scene and full object points, so
+`--num-points` and `--full-num-points` remain v5-specific.
+
+Export collected v5 samples as wrist-camera-frame PLY files:
+
+```bash
+cd /data/home/wjh/Gripper-Hand-Adapter
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.debug.export_wrist_scene_packed_v5 \
+  --packed-root outputs/grasp_generator/grasp_generator_v5_wrist_scene_smoke \
+  --output-dir outputs/grasp_generator/wrist_scene_packed_v5_debug \
+  --mano-asset-root data/HandsAndObejects/mano \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --split all \
+  --start-index 0 \
+  --max-samples 16 \
+  --overwrite
+```
+
+Each sample directory contains `scene_points_camera_semantic.ply`,
+`object_points_camera.ply`, `table_points_camera.ply`,
+`contact_target_camera.ply`, `contact_object_only_camera.ply`,
+`full_object_camera.ply`, `object_partial_points_camera.ply`,
+`mano_gt_camera.ply`, `shadow_hand_camera.ply`, camera/object axis PLYs,
+`plane_normal_camera.ply`, and `metadata.json`. The top-level
+`debug_manifest.json` records export settings and per-sample object/table
+ratios, contact statistics, and camera/plane metadata. Add
+`--skip-hand-meshes` when only scene point clouds are needed.
 
 ## Train MANO Backbone
 

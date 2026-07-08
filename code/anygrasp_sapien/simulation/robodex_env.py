@@ -23,6 +23,9 @@ def make_grasping_env(
     camera_width: int | None = None,
     camera_height: int | None = None,
     dexhand_arm_init_qpos: tuple[float, ...] | None = None,
+    dexhand_wrist_camera_p: tuple[float, float, float] | None = None,
+    dexhand_wrist_camera_q: tuple[float, float, float, float] | None = None,
+    dexhand_wrist_camera_fov_deg: float = 58.0,
     obs_mode: str = "rgbd",
     control_mode: str = "pd_joint_pos",
     render_mode: str = "rgb_array",
@@ -34,6 +37,15 @@ def make_grasping_env(
 
     if dexhand_arm_init_qpos is not None:
         _override_single_dexhand_arm_init_qpos(robot_uids, dexhand_arm_init_qpos)
+    if dexhand_wrist_camera_p is not None or dexhand_wrist_camera_q is not None:
+        _override_single_dexhand_wrist_camera(
+            robot_uids,
+            camera_p=dexhand_wrist_camera_p,
+            camera_q=dexhand_wrist_camera_q,
+            camera_width=camera_width,
+            camera_height=camera_height,
+            fov_deg=dexhand_wrist_camera_fov_deg,
+        )
 
     if head_camera_eye is not None:
         grasping.DexPickSingleYCBEnv.head_camera_eye = list(head_camera_eye)
@@ -129,3 +141,52 @@ def _single_dexhand_robot_classes() -> dict[str, object]:
         "panda_sharpa_hand_right": PandaSharpaHandRight,
         "panda_wuji_hand_right": PandaWujiHandRight,
     }
+
+
+def _override_single_dexhand_wrist_camera(
+    robot_uids: str,
+    *,
+    camera_p: tuple[float, float, float] | None,
+    camera_q: tuple[float, float, float, float] | None,
+    camera_width: int | None,
+    camera_height: int | None,
+    fov_deg: float,
+) -> None:
+    import numpy as np
+    import sapien
+    from mani_skill.sensors.camera import CameraConfig
+
+    robot_classes = _single_dexhand_robot_classes()
+    robot_class = robot_classes.get(str(robot_uids))
+    if robot_class is None:
+        return
+    default_pose = robot_class.wrist_camera_pose
+    p = np.asarray(
+        camera_p if camera_p is not None else default_pose.p,
+        dtype=np.float32,
+    ).reshape(3)
+    q = np.asarray(
+        camera_q if camera_q is not None else default_pose.q,
+        dtype=np.float32,
+    ).reshape(4)
+    width = int(camera_width if camera_width is not None else 320)
+    height = int(camera_height if camera_height is not None else 240)
+    fov = np.deg2rad(float(fov_deg))
+    robot_class.wrist_camera_pose = sapien.Pose(p=p.tolist(), q=q.tolist())
+
+    @property
+    def _sensor_configs(self):
+        return [
+            CameraConfig(
+                "wrist_camera",
+                self.wrist_camera_pose,
+                width,
+                height,
+                fov,
+                0.01,
+                100,
+                mount=self.palm_link,
+            )
+        ]
+
+    robot_class._sensor_configs = _sensor_configs

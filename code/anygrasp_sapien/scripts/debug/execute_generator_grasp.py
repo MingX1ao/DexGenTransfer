@@ -58,6 +58,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--camera-width", type=int, default=640)
     parser.add_argument("--camera-height", type=int, default=480)
     parser.add_argument(
+        "--override-wrist-camera",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Override the RoboDex dex-hand wrist_camera pose from this wrapper.",
+    )
+    parser.add_argument(
+        "--wrist-camera-p",
+        type=float,
+        nargs=3,
+        default=(-0.045, 0.0, 0.105),
+        help="Palm-link-frame wrist camera translation used when override is enabled.",
+    )
+    parser.add_argument(
+        "--wrist-camera-q",
+        type=float,
+        nargs=4,
+        default=(0.5, 0.5, -0.5, 0.5),
+        help="Palm-link-frame wrist camera quaternion wxyz used when override is enabled.",
+    )
+    parser.add_argument("--wrist-camera-fov-deg", type=float, default=70.0)
+    parser.add_argument(
         "--head-camera-eye",
         type=float,
         nargs=3,
@@ -82,9 +103,34 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=Path("data/HandsAndObejects/hands"),
     )
-    parser.add_argument("--diffusion-steps", type=int, default=100)
+    parser.add_argument("--diffusion-steps", type=int, default=50)
     parser.add_argument("--retarget-landmark-fit-steps", type=int, default=50)
-    parser.add_argument("--refine-steps", type=int, default=150)
+    parser.add_argument("--refine-steps", type=int, default=50)
+    parser.add_argument(
+        "--runtime-gripper-offset-m",
+        type=float,
+        default=0.09,
+        help=(
+            "Offset from current robot wrist/palm frame origin to the generator "
+            "gripper-frame origin, matching the packed-v4 sampled gripper contract."
+        ),
+    )
+    parser.add_argument(
+        "--runtime-gripper-frame-mode",
+        choices=("object_camera", "wrist"),
+        default="object_camera",
+        help=(
+            "How to construct the generator gripper frame. object_camera anchors "
+            "near the observed object and points +x at the object; wrist offsets "
+            "from the current robot wrist/palm frame."
+        ),
+    )
+    parser.add_argument(
+        "--runtime-gripper-approach-axis",
+        choices=("+x", "-x", "+y", "-y", "+z", "-z"),
+        default="+x",
+        help="Current wrist/palm local axis used as the generator gripper +x approach.",
+    )
     parser.add_argument("--num-points", type=int, default=2048)
     parser.add_argument("--min-depth-m", type=float, default=0.01)
     parser.add_argument("--max-depth-m", type=float, default=5.0)
@@ -127,6 +173,13 @@ def main() -> None:
         camera_width=args.camera_width,
         camera_height=args.camera_height,
         dexhand_arm_init_qpos=arm_init_qpos,
+        dexhand_wrist_camera_p=tuple(args.wrist_camera_p)
+        if args.override_wrist_camera
+        else None,
+        dexhand_wrist_camera_q=tuple(args.wrist_camera_q)
+        if args.override_wrist_camera
+        else None,
+        dexhand_wrist_camera_fov_deg=args.wrist_camera_fov_deg,
         control_mode="pd_joint_pos",
     )
     try:
@@ -144,6 +197,21 @@ def main() -> None:
         world_t_policy_camera = _invert_rigid_transform(
             _as_homogeneous_extrinsic(frame.extrinsic_cv)
         )
+        if args.runtime_gripper_frame_mode == "object_camera":
+            runtime_gripper_frame = _runtime_gripper_frame_from_object_camera(
+                object_center_world=object_center_world,
+                world_t_policy_camera=world_t_policy_camera,
+                offset_m=args.runtime_gripper_offset_m,
+            )
+        else:
+            runtime_gripper_frame = _runtime_gripper_frame_from_wrist(
+                env,
+                offset_m=args.runtime_gripper_offset_m,
+                approach_axis=args.runtime_gripper_approach_axis,
+            )
+        gripper_t_policy_camera = (
+            runtime_gripper_frame["gripper_T_world"] @ world_t_policy_camera
+        ).astype(np.float32)
         robot_exclusion_centers = _robot_exclusion_centers_world(env)
         runtime = GeneratorRuntime(
             config=GeneratorRuntimeConfig(
@@ -174,9 +242,11 @@ def main() -> None:
             table_clearance_m=args.table_clearance_m,
             exclude_centers_world=robot_exclusion_centers,
             exclude_radius_m=args.robot_point_exclusion_radius_m,
-            target_from_source=wrist_t_policy_camera,
+            target_from_source=gripper_t_policy_camera,
             seed=args.seed,
         )
+        pointcloud_stats = _pointcloud_stats(pointcloud.raw_points)
+        normalized_pointcloud_stats = _pointcloud_stats(pointcloud.normalized_points)
         generated = runtime.run(pointcloud.normalized_points)
         if generated.contact_scores is None:
             raise RuntimeError("contact checkpoint did not produce contact scores")
@@ -214,6 +284,16 @@ def main() -> None:
             "hand_type": args.hand_type,
             "policy_camera": policy_camera,
             "video_cameras": video_cameras,
+            "wrist_camera_override": {
+                "enabled": bool(args.override_wrist_camera),
+                "p": list(args.wrist_camera_p)
+                if args.override_wrist_camera
+                else None,
+                "q_wxyz": list(args.wrist_camera_q)
+                if args.override_wrist_camera
+                else None,
+                "fov_deg": float(args.wrist_camera_fov_deg),
+            },
             "arm_init": args.arm_init,
             "arm_init_qpos": None if arm_init_qpos is None else list(arm_init_qpos),
             "obj_id": int(args.obj_id),
@@ -221,9 +301,23 @@ def main() -> None:
             "robodex_root": str(robodex_root),
             "object_center_world": object_center_world.astype(float).tolist(),
             "object_center_policy_camera": object_center_cam.astype(float).tolist(),
-            "generator_frame": "current_robot_tcp_wrist_frame",
+            "generator_frame": "runtime_gripper_frame",
             "pointcloud_source_frame": f"{policy_camera}_cv_frame",
             "wrist_T_policy_camera": wrist_t_policy_camera.astype(float).tolist(),
+            "runtime_gripper_T_policy_camera": gripper_t_policy_camera.astype(float).tolist(),
+            "world_T_runtime_gripper": runtime_gripper_frame[
+                "world_T_gripper"
+            ].astype(float).tolist(),
+            "runtime_gripper_T_world": runtime_gripper_frame[
+                "gripper_T_world"
+            ].astype(float).tolist(),
+            "wrist_T_runtime_gripper": runtime_gripper_frame.get(
+                "wrist_T_gripper",
+                np.eye(4, dtype=np.float32),
+            ).astype(float).tolist(),
+            "runtime_gripper_frame_mode": args.runtime_gripper_frame_mode,
+            "runtime_gripper_approach_axis": args.runtime_gripper_approach_axis,
+            "runtime_gripper_offset_m": float(args.runtime_gripper_offset_m),
             "world_T_policy_camera": world_t_policy_camera.astype(float).tolist(),
             "object_crop_half_extents_m": list(args.object_crop_half_extents_m),
             "table_height_world_m": float(args.table_height_world_m),
@@ -231,6 +325,8 @@ def main() -> None:
             "robot_point_exclusion_radius_m": float(args.robot_point_exclusion_radius_m),
             "robot_exclusion_center_count": int(robot_exclusion_centers.shape[0]),
             "point_count": int(pointcloud.raw_points.shape[0]),
+            "pointcloud_raw_stats": pointcloud_stats,
+            "pointcloud_normalized_stats": normalized_pointcloud_stats,
             "runtime": generated.metadata,
             "mano": {
                 "wrist_translation": generated.wrist_translation.astype(float).tolist(),
@@ -333,6 +429,85 @@ def _wrist_from_camera_transform(env, frame) -> np.ndarray:
     return (world_t_wrist @ camera_t_world).astype(np.float32)
 
 
+def _runtime_gripper_frame_from_wrist(
+    env,
+    *,
+    offset_m: float,
+    approach_axis: str,
+) -> dict[str, np.ndarray]:
+    if not np.isfinite(offset_m) or offset_m < 0.0:
+        raise ValueError("--runtime-gripper-offset-m must be finite and non-negative")
+    world_t_wrist = to_numpy(env.unwrapped.agent.tcp.pose.to_transformation_matrix())[0]
+    world_t_wrist = np.asarray(world_t_wrist, dtype=np.float32).reshape(4, 4)
+    wrist_r_gripper = _wrist_r_gripper_from_axis(approach_axis)
+    wrist_t_gripper = np.eye(4, dtype=np.float32)
+    wrist_t_gripper[:3, :3] = wrist_r_gripper
+    wrist_t_gripper[:3, 3] = wrist_r_gripper[:, 0] * np.float32(offset_m)
+    world_t_gripper = (world_t_wrist @ wrist_t_gripper).astype(np.float32)
+    gripper_t_world = _invert_rigid_transform(world_t_gripper)
+    return {
+        "world_T_wrist": world_t_wrist.astype(np.float32),
+        "wrist_T_gripper": wrist_t_gripper.astype(np.float32),
+        "world_T_gripper": world_t_gripper,
+        "gripper_T_world": gripper_t_world,
+    }
+
+
+def _runtime_gripper_frame_from_object_camera(
+    *,
+    object_center_world: np.ndarray,
+    world_t_policy_camera: np.ndarray,
+    offset_m: float,
+) -> dict[str, np.ndarray]:
+    if not np.isfinite(offset_m) or offset_m < 0.0:
+        raise ValueError("--runtime-gripper-offset-m must be finite and non-negative")
+    object_center = np.asarray(object_center_world, dtype=np.float32).reshape(3)
+    world_t_policy_camera = np.asarray(world_t_policy_camera, dtype=np.float32).reshape(4, 4)
+    camera_origin = world_t_policy_camera[:3, 3].astype(np.float32)
+    camera_to_object = object_center - camera_origin
+    approach_world = _normalize(camera_to_object)
+    gripper_origin = object_center - approach_world * np.float32(offset_m)
+
+    up_hint = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    if abs(float(np.dot(up_hint, approach_world))) > 0.95:
+        up_hint = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    z_axis = _normalize(np.cross(approach_world, up_hint))
+    y_axis = _normalize(np.cross(z_axis, approach_world))
+
+    world_t_gripper = np.eye(4, dtype=np.float32)
+    world_t_gripper[:3, :3] = np.stack([approach_world, y_axis, z_axis], axis=1)
+    world_t_gripper[:3, 3] = gripper_origin
+    return {
+        "world_T_gripper": world_t_gripper,
+        "gripper_T_world": _invert_rigid_transform(world_t_gripper),
+        "object_center_world": object_center,
+        "policy_camera_origin_world": camera_origin,
+    }
+
+
+def _wrist_r_gripper_from_axis(axis: str) -> np.ndarray:
+    approach = _axis_vector(axis)
+    y_hint = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    if abs(float(np.dot(y_hint, approach))) > 0.95:
+        y_hint = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    z_axis = _normalize(np.cross(approach, y_hint))
+    y_axis = _normalize(np.cross(z_axis, approach))
+    return np.stack([approach, y_axis, z_axis], axis=1).astype(np.float32)
+
+
+def _axis_vector(axis: str) -> np.ndarray:
+    sign = -1.0 if axis.startswith("-") else 1.0
+    name = axis[-1]
+    mapping = {
+        "x": np.array([1.0, 0.0, 0.0], dtype=np.float32),
+        "y": np.array([0.0, 1.0, 0.0], dtype=np.float32),
+        "z": np.array([0.0, 0.0, 1.0], dtype=np.float32),
+    }
+    if name not in mapping:
+        raise ValueError(f"unsupported axis: {axis}")
+    return (sign * mapping[name]).astype(np.float32)
+
+
 def _robot_exclusion_centers_world(env) -> np.ndarray:
     agent = env.unwrapped.agent
     links = []
@@ -360,6 +535,33 @@ def _invert_rigid_transform(transform: np.ndarray) -> np.ndarray:
     inverse[:3, :3] = transform[:3, :3].T
     inverse[:3, 3] = -inverse[:3, :3] @ transform[:3, 3]
     return inverse
+
+
+def _normalize(vector: np.ndarray) -> np.ndarray:
+    vector = np.asarray(vector, dtype=np.float32).reshape(3)
+    norm = float(np.linalg.norm(vector))
+    if norm < 1e-8:
+        raise ValueError("cannot normalize near-zero vector")
+    return (vector / norm).astype(np.float32)
+
+
+def _pointcloud_stats(points: np.ndarray) -> dict[str, object]:
+    points = np.asarray(points, dtype=np.float32)
+    if points.ndim != 2 or points.shape[1] != 3 or points.shape[0] == 0:
+        return {
+            "count": int(points.shape[0]) if points.ndim >= 1 else 0,
+        }
+    norms = np.linalg.norm(points, axis=1)
+    return {
+        "count": int(points.shape[0]),
+        "xyz_min": points.min(axis=0).astype(float).tolist(),
+        "xyz_max": points.max(axis=0).astype(float).tolist(),
+        "xyz_mean": points.mean(axis=0).astype(float).tolist(),
+        "xyz_std": points.std(axis=0).astype(float).tolist(),
+        "norm_min": float(norms.min()),
+        "norm_max": float(norms.max()),
+        "norm_mean": float(norms.mean()),
+    }
 
 
 def _video_cameras(requested: list[str], policy_camera: str) -> list[str]:

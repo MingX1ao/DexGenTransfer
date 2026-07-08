@@ -59,7 +59,7 @@ _HAND_ADAPTERS: dict[str, HandAdapter] = {
     "sharpa_wave_right": HandAdapter(
         hand_type="sharpa_wave_right",
         robodex_robot_uid="panda_sharpa_hand_right",
-        default_policy_camera="base_camera",
+        default_policy_camera="wrist_camera",
         spec_factory=_sharpa_spec,
         orient_seed_from_mano_gripper=_sharpa_orient_seed,
     ),
