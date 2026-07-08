@@ -23,7 +23,7 @@ class HandAdapter:
     robodex_robot_uid: str
     default_policy_camera: str
     spec_factory: RobotHandSpecFactory
-    orient_seed_from_mano_gripper: RobotOrientSeedFn | None = None
+    orient_seed_from_mano_frame: RobotOrientSeedFn | None = None
 
     def create_spec(self, hand_assets_root: Path) -> RobotHandSpec:
         return self.spec_factory(Path(hand_assets_root))
@@ -47,10 +47,10 @@ def _sharpa_spec(hand_assets_root: Path) -> RobotHandSpec:
     )
 
 
-def _sharpa_orient_seed(mano_orient_gripper: np.ndarray) -> np.ndarray:
+def _sharpa_orient_seed(mano_orient_frame: np.ndarray) -> np.ndarray:
     identity = np.eye(4, dtype=np.float32)
     return sharpa_wave_right_global_orient_from_gripper_mano(
-        mano_global_orient_object=np.asarray(mano_orient_gripper, dtype=np.float32).reshape(3),
+        mano_global_orient_object=np.asarray(mano_orient_frame, dtype=np.float32).reshape(3),
         gripper_t_object=identity,
     )
 
@@ -61,6 +61,6 @@ _HAND_ADAPTERS: dict[str, HandAdapter] = {
         robodex_robot_uid="panda_sharpa_hand_right",
         default_policy_camera="wrist_camera",
         spec_factory=_sharpa_spec,
-        orient_seed_from_mano_gripper=_sharpa_orient_seed,
+        orient_seed_from_mano_frame=_sharpa_orient_seed,
     ),
 }

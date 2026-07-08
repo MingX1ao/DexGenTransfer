@@ -101,6 +101,8 @@ class GeneratorRuntime:
             "contact_checkpoint": Path(config.contact_checkpoint).as_posix(),
             "backbone_weights": config.backbone_weights,
             "posterior_conditioning": posterior_conditioning,
+            "data_normalization": self.normalizer.config(),
+            "target_normalization": self.target_normalizer.config(),
             "diffusion_steps": int(config.diffusion_steps),
             "seed": int(config.seed),
             "hand_type": hand_adapter.hand_type,
@@ -108,9 +110,9 @@ class GeneratorRuntime:
         }
 
     @torch.no_grad()
-    def run(self, normalized_points: np.ndarray) -> GeneratorRuntimeOutput:
+    def run(self, points: np.ndarray) -> GeneratorRuntimeOutput:
         points_t = torch.as_tensor(
-            np.asarray(normalized_points, dtype=np.float32),
+            np.asarray(points, dtype=np.float32),
             dtype=torch.float32,
             device=self.device,
         ).unsqueeze(0)
@@ -128,8 +130,8 @@ class GeneratorRuntime:
             prior_mu=prediction.prior_mu,
         )
         init_orient = None
-        if self.hand_adapter.orient_seed_from_mano_gripper is not None:
-            init_orient = self.hand_adapter.orient_seed_from_mano_gripper(mano_orient)
+        if self.hand_adapter.orient_seed_from_mano_frame is not None:
+            init_orient = self.hand_adapter.orient_seed_from_mano_frame(mano_orient)
         mano_transl = _mano_translation_for_wrist(
             mano_model=self.mano_model,
             wrist_translation=wrist,
