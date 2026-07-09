@@ -15,7 +15,10 @@ from grasp_generator.datasets.ply import write_colored_mesh_ply, write_colored_p
 from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
 
 
-CONTACT_V5_FORMAT = "grasp_generator_paired_mano_wrist_scene_contact_packed_v5"
+SUPPORTED_FORMATS = {
+    "grasp_generator_paired_mano_wrist_scene_contact_packed_v5",
+    "grasp_generator_paired_mano_wrist_scene_contact_packed_v6",
+}
 POINT_SEMANTIC_OBJECT = 1
 POINT_SEMANTIC_TABLE = 2
 
@@ -34,7 +37,7 @@ UNKNOWN_COLOR = (255, 80, 200)
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Export packed v5 wrist-scene samples as wrist-camera-frame PLY files."
+        description="Export packed v5/v6 wrist-scene samples as wrist-camera-frame PLY files."
     )
     parser.add_argument("--packed-root", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -72,9 +75,10 @@ def export_wrist_scene_packed_v5(args: argparse.Namespace) -> dict[str, Any]:
     output_dir.mkdir(parents=True)
 
     dataset_meta = _read_json(packed_root / "dataset.json")
-    if str(dataset_meta.get("dataset_format")) != CONTACT_V5_FORMAT:
+    dataset_format = str(dataset_meta.get("dataset_format"))
+    if dataset_format not in SUPPORTED_FORMATS:
         raise ValueError(
-            f"expected dataset_format={CONTACT_V5_FORMAT}, got {dataset_meta.get('dataset_format')}"
+            f"expected one of {sorted(SUPPORTED_FORMATS)}, got {dataset_meta.get('dataset_format')}"
         )
     arrays = _load_arrays(packed_root / "arrays")
     rows = _read_metadata_rows(packed_root / "metadata.jsonl")
@@ -99,7 +103,7 @@ def export_wrist_scene_packed_v5(args: argparse.Namespace) -> dict[str, Any]:
     records = []
     iterator = tqdm(
         selected_rows,
-        desc="v5 wrist scene exports",
+        desc="wrist scene exports",
         unit="sample",
         disable=bool(args.no_progress),
     )
@@ -150,6 +154,8 @@ def _export_one_sample(
     sample_dir = output_dir / _sample_dir_name(selected_index, row_index, row, arrays)
     sample_dir.mkdir(parents=True)
 
+    camera_T_object = np.asarray(arrays["camera_T_object"][row_index], dtype=np.float32)
+    object_T_camera = _object_T_camera(arrays, row_index)
     scene_points_camera = normalizer.denormalize_points(arrays["partial_points"][row_index])
     contact_target = np.asarray(arrays["contact_target"][row_index], dtype=np.float32)
     contact_distance_m = np.asarray(arrays["contact_distance_m"][row_index], dtype=np.float32)
@@ -160,31 +166,30 @@ def _export_one_sample(
     unknown_mask = ~(object_mask | table_mask)
 
     full_object_camera = _transform_points(
-        arrays["camera_T_object"][row_index],
+        camera_T_object,
         arrays["full_points_object"][row_index],
     )
     object_partial_points_camera = np.asarray(
         arrays["object_partial_points_camera"][row_index],
         dtype=np.float32,
     )
+    scene_points_world = np.asarray(arrays["scene_points_object"][row_index], dtype=np.float32)
+    full_object_world = np.asarray(arrays["full_points_object"][row_index], dtype=np.float32)
+    object_partial_points_world = _transform_points(
+        object_T_camera,
+        object_partial_points_camera,
+    )
     scene_points_object_to_camera = _transform_points(
-        arrays["camera_T_object"][row_index],
+        camera_T_object,
         arrays["scene_points_object"][row_index],
     )
 
     paths = {
         "scene_semantic": sample_dir / "scene_points_camera_semantic.ply",
         "scene_contact": sample_dir / "contact_target_camera.ply",
-        "scene_contact_binary": sample_dir / "contact_binary_camera.ply",
-        "object_scene": sample_dir / "object_points_camera.ply",
-        "table_scene": sample_dir / "table_points_camera.ply",
-        "object_contact": sample_dir / "contact_object_only_camera.ply",
         "full_object": sample_dir / "full_object_camera.ply",
         "object_partial": sample_dir / "object_partial_points_camera.ply",
-        "scene_object_debug": sample_dir / "scene_points_object_transformed_camera.ply",
-        "camera_axes": sample_dir / "camera_frame_axes.ply",
-        "object_axes": sample_dir / "object_frame_axes_camera.ply",
-        "plane_normal": sample_dir / "plane_normal_camera.ply",
+        "world_scene_combined": sample_dir / "world_scene_combined.ply",
     }
     if mano_model is not None:
         paths["mano_mesh"] = sample_dir / "mano_gt_camera.ply"
@@ -202,26 +207,6 @@ def _export_one_sample(
         _heatmap_colors(contact_target),
     )
     write_colored_point_cloud_ply(
-        paths["scene_contact_binary"],
-        scene_points_camera,
-        _heatmap_colors(contact_binary),
-    )
-    write_colored_point_cloud_ply(
-        paths["object_scene"],
-        scene_points_camera[object_mask],
-        _solid_colors(int(np.count_nonzero(object_mask)), OBJECT_COLOR),
-    )
-    write_colored_point_cloud_ply(
-        paths["table_scene"],
-        scene_points_camera[table_mask],
-        _solid_colors(int(np.count_nonzero(table_mask)), TABLE_COLOR),
-    )
-    write_colored_point_cloud_ply(
-        paths["object_contact"],
-        scene_points_camera[object_mask],
-        _heatmap_colors(contact_target[object_mask]),
-    )
-    write_colored_point_cloud_ply(
         paths["full_object"],
         full_object_camera,
         _solid_colors(full_object_camera.shape[0], FULL_OBJECT_COLOR),
@@ -231,32 +216,33 @@ def _export_one_sample(
         object_partial_points_camera,
         _solid_colors(object_partial_points_camera.shape[0], PARTIAL_OBJECT_COLOR),
     )
-    write_colored_point_cloud_ply(
-        paths["scene_object_debug"],
-        scene_points_object_to_camera,
-        _semantic_colors(semantic),
-    )
-    _write_camera_axes(paths["camera_axes"], axis_length_m=axis_length_m, axis_points=axis_points)
-    _write_object_axes(
-        paths["object_axes"],
-        camera_T_object=arrays["camera_T_object"][row_index],
+    camera_axes_world_points, camera_axes_world_colors = _camera_axes_world_points(
+        object_T_camera=object_T_camera,
         axis_length_m=axis_length_m,
         axis_points=axis_points,
     )
-    _write_plane_normal(
-        paths["plane_normal"],
-        camera_T_object=arrays["camera_T_object"][row_index],
-        plane_center_object=arrays["plane_center_object"][row_index],
-        plane_normal_object=arrays["plane_normal_object"][row_index],
-        axis_length_m=axis_length_m,
-        axis_points=axis_points,
+    camera_origin_world_points, camera_origin_world_colors = _camera_origin_world_points(
+        object_T_camera=object_T_camera,
+        radius_m=axis_length_m * 0.08,
+        points_per_axis=axis_points,
     )
+    camera_frustum_world_points, camera_frustum_world_colors = _camera_frustum_world_points(
+        object_T_camera=object_T_camera,
+        depth_m=axis_length_m,
+        half_extent_m=axis_length_m * 0.35,
+        edge_points=axis_points,
+    )
+    mano_vertices_world = None
+    shadow_vertices_world = None
+    shadow_faces = None
+    mano_faces = None
     if mano_model is not None:
         mano_vertices_camera, mano_faces = _mano_mesh_camera(
             arrays=arrays,
             row_index=row_index,
             mano_model=mano_model,
         )
+        mano_vertices_world = _transform_points(object_T_camera, mano_vertices_camera)
         write_colored_mesh_ply(
             paths["mano_mesh"],
             mano_vertices_camera,
@@ -269,12 +255,25 @@ def _export_one_sample(
             row_index=row_index,
             shadow_builder=shadow_builder,
         )
+        shadow_vertices_world = _transform_points(object_T_camera, shadow_vertices_camera)
         write_colored_mesh_ply(
             paths["shadow_mesh"],
             shadow_vertices_camera,
             shadow_faces,
             _solid_colors(shadow_vertices_camera.shape[0], SHADOW_COLOR),
         )
+    _write_combined_world_scene(
+        paths["world_scene_combined"],
+        scene_points_world=scene_points_world,
+        semantic=semantic,
+        object_partial_points_world=object_partial_points_world,
+        full_object_world=full_object_world,
+        camera_axes_world=(camera_axes_world_points, camera_axes_world_colors),
+        camera_origin_world=(camera_origin_world_points, camera_origin_world_colors),
+        camera_frustum_world=(camera_frustum_world_points, camera_frustum_world_colors),
+        mano_vertices_world=mano_vertices_world,
+        shadow_vertices_world=shadow_vertices_world,
+    )
 
     metrics = _sample_metrics(
         scene_points_camera=scene_points_camera,
@@ -291,6 +290,10 @@ def _export_one_sample(
         "grasp_index": int(row.get("grasp_index", arrays["grasp_index"][row_index])),
         "split": _split_name(arrays, row_index),
         "frame": "wrist_camera",
+        "world_frame": "dexgraspnet_object_frame",
+        "wrist_camera_origin_world": np.asarray(
+            object_T_camera, dtype=np.float32
+        )[:3, 3].astype(float).tolist(),
         "camera_offset_m": row.get("camera_offset_m"),
         "plane_size_m": row.get("plane_size_m"),
         "camera_position_jitter_object": row.get("camera_position_jitter_object"),
@@ -329,7 +332,7 @@ def _load_arrays(arrays_root: Path) -> dict[str, np.ndarray]:
     for key in required:
         path = arrays_root / f"{key}.npy"
         if not path.is_file():
-            raise FileNotFoundError(f"missing packed v5 array: {path}")
+            raise FileNotFoundError(f"missing packed wrist-scene array: {path}")
         arrays[key] = np.load(path, mmap_mode="r")
     for key in optional:
         path = arrays_root / f"{key}.npy"
@@ -373,43 +376,132 @@ def _transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
     return (points @ transform[:3, :3].T + transform[:3, 3]).astype(np.float32)
 
 
-def _write_camera_axes(path: Path, *, axis_length_m: float, axis_points: int) -> None:
-    points, colors = _axis_points(np.eye(4, dtype=np.float32), axis_length_m, axis_points)
-    write_colored_point_cloud_ply(path, points, colors)
+def _object_T_camera(arrays: dict[str, np.ndarray], row_index: int) -> np.ndarray:
+    if "object_T_camera" in arrays:
+        return np.asarray(arrays["object_T_camera"][row_index], dtype=np.float32).reshape(4, 4)
+    return _invert_transform(np.asarray(arrays["camera_T_object"][row_index], dtype=np.float32))
 
 
-def _write_object_axes(
-    path: Path,
+def _invert_transform(transform: np.ndarray) -> np.ndarray:
+    transform = np.asarray(transform, dtype=np.float32).reshape(4, 4)
+    inverse = np.eye(4, dtype=np.float32)
+    inverse[:3, :3] = transform[:3, :3].T
+    inverse[:3, 3] = -inverse[:3, :3] @ transform[:3, 3]
+    return inverse
+
+
+def _camera_axes_world_points(
     *,
-    camera_T_object: np.ndarray,
+    object_T_camera: np.ndarray,
     axis_length_m: float,
     axis_points: int,
-) -> None:
-    points, colors = _axis_points(camera_T_object, axis_length_m, axis_points)
-    write_colored_point_cloud_ply(path, points, colors)
+) -> tuple[np.ndarray, np.ndarray]:
+    return _axis_points(object_T_camera, axis_length_m, axis_points)
 
 
-def _write_plane_normal(
+def _camera_origin_world_points(
+    *,
+    object_T_camera: np.ndarray,
+    radius_m: float,
+    points_per_axis: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    transform = np.asarray(object_T_camera, dtype=np.float32).reshape(4, 4)
+    center = transform[:3, 3]
+    radius = max(float(radius_m), 1e-4)
+    steps = np.linspace(-radius, radius, max(3, int(points_per_axis)), dtype=np.float32)
+    local_points = np.concatenate(
+        [
+            np.stack([steps, np.zeros_like(steps), np.zeros_like(steps)], axis=1),
+            np.stack([np.zeros_like(steps), steps, np.zeros_like(steps)], axis=1),
+            np.stack([np.zeros_like(steps), np.zeros_like(steps), steps], axis=1),
+        ],
+        axis=0,
+    )
+    points = center[None, :] + local_points
+    colors = _solid_colors(points.shape[0], AXIS_Z_COLOR)
+    return points.astype(np.float32), colors
+
+
+def _camera_frustum_world_points(
+    *,
+    object_T_camera: np.ndarray,
+    depth_m: float,
+    half_extent_m: float,
+    edge_points: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    depth = float(depth_m)
+    half = float(half_extent_m)
+    corners = np.asarray(
+        [
+            [-half, -half, depth],
+            [half, -half, depth],
+            [half, half, depth],
+            [-half, half, depth],
+        ],
+        dtype=np.float32,
+    )
+    origin = np.zeros((1, 3), dtype=np.float32)
+    local_segments = []
+    for corner in corners:
+        local_segments.append(_line_points(origin[0], corner, edge_points))
+    for start, stop in zip(corners, np.roll(corners, shift=-1, axis=0)):
+        local_segments.append(_line_points(start, stop, edge_points))
+    forward = _line_points(np.zeros(3, dtype=np.float32), np.array([0.0, 0.0, depth * 1.35], dtype=np.float32), edge_points)
+    local_points = np.concatenate([*local_segments, forward], axis=0)
+    world_points = _transform_points(object_T_camera, local_points)
+    colors = _solid_colors(world_points.shape[0], AXIS_Z_COLOR)
+    frustum_count = sum(segment.shape[0] for segment in local_segments)
+    colors[frustum_count:] = np.asarray((255, 230, 80), dtype=np.uint8)
+    return world_points, colors
+
+
+def _write_combined_world_scene(
     path: Path,
     *,
-    camera_T_object: np.ndarray,
-    plane_center_object: np.ndarray,
-    plane_normal_object: np.ndarray,
-    axis_length_m: float,
-    axis_points: int,
+    scene_points_world: np.ndarray,
+    semantic: np.ndarray,
+    object_partial_points_world: np.ndarray,
+    full_object_world: np.ndarray,
+    camera_axes_world: tuple[np.ndarray, np.ndarray],
+    camera_origin_world: tuple[np.ndarray, np.ndarray],
+    camera_frustum_world: tuple[np.ndarray, np.ndarray],
+    mano_vertices_world: np.ndarray | None,
+    shadow_vertices_world: np.ndarray | None,
 ) -> None:
-    center_camera = _transform_points(camera_T_object, np.asarray(plane_center_object).reshape(1, 3))[0]
-    rotation = np.asarray(camera_T_object, dtype=np.float32)[:3, :3]
-    normal_camera = rotation @ np.asarray(plane_normal_object, dtype=np.float32).reshape(3)
-    norm = float(np.linalg.norm(normal_camera))
-    if norm <= 1e-8:
-        normal_camera = np.array([1.0, 0.0, 0.0], dtype=np.float32)
-    else:
-        normal_camera = (normal_camera / norm).astype(np.float32)
-    steps = np.linspace(0.0, axis_length_m, max(2, axis_points), dtype=np.float32)
-    points = center_camera[None, :] + steps[:, None] * normal_camera[None, :]
-    colors = _solid_colors(points.shape[0], PLANE_NORMAL_COLOR)
-    write_colored_point_cloud_ply(path, points.astype(np.float32), colors)
+    points_parts = [
+        np.asarray(scene_points_world, dtype=np.float32),
+        np.asarray(object_partial_points_world, dtype=np.float32),
+        np.asarray(full_object_world, dtype=np.float32),
+        camera_axes_world[0],
+        camera_origin_world[0],
+        camera_frustum_world[0],
+    ]
+    color_parts = [
+        _semantic_colors(semantic),
+        _solid_colors(object_partial_points_world.shape[0], PARTIAL_OBJECT_COLOR),
+        _solid_colors(full_object_world.shape[0], FULL_OBJECT_COLOR),
+        camera_axes_world[1],
+        camera_origin_world[1],
+        camera_frustum_world[1],
+    ]
+    if mano_vertices_world is not None:
+        points_parts.append(np.asarray(mano_vertices_world, dtype=np.float32))
+        color_parts.append(_solid_colors(mano_vertices_world.shape[0], MANO_COLOR))
+    if shadow_vertices_world is not None:
+        points_parts.append(np.asarray(shadow_vertices_world, dtype=np.float32))
+        color_parts.append(_solid_colors(shadow_vertices_world.shape[0], SHADOW_COLOR))
+    write_colored_point_cloud_ply(
+        path,
+        np.concatenate(points_parts, axis=0),
+        np.concatenate(color_parts, axis=0),
+    )
+
+
+def _line_points(start: np.ndarray, stop: np.ndarray, count: int) -> np.ndarray:
+    steps = np.linspace(0.0, 1.0, max(2, int(count)), dtype=np.float32)
+    start = np.asarray(start, dtype=np.float32).reshape(3)
+    stop = np.asarray(stop, dtype=np.float32).reshape(3)
+    return start[None, :] + steps[:, None] * (stop - start)[None, :]
 
 
 def _mano_mesh_camera(

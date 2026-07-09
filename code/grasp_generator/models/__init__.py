@@ -11,3 +11,8 @@ from .encoder import (
 )
 from .latent import PosteriorEncoder, PosteriorOutput
 from .model import GraspGeneratorModel, GraspGeneratorOutput
+from .segmentation import (
+    PointNetPlusPlusSegmentation,
+    PointSegmentationOutput,
+    resample_object_points,
+)

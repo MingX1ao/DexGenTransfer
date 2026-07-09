@@ -103,6 +103,9 @@ class GeneratorRuntime:
             "posterior_conditioning": posterior_conditioning,
             "data_normalization": self.normalizer.config(),
             "target_normalization": self.target_normalizer.config(),
+            "point_translation_normalization": _point_translation_normalization_from_checkpoint(
+                backbone_checkpoint
+            ),
             "diffusion_steps": int(config.diffusion_steps),
             "seed": int(config.seed),
             "hand_type": hand_adapter.hand_type,
@@ -110,9 +113,19 @@ class GeneratorRuntime:
         }
 
     @torch.no_grad()
-    def run(self, points: np.ndarray) -> GeneratorRuntimeOutput:
+    def run(
+        self,
+        points: np.ndarray,
+        *,
+        object_center: np.ndarray | None = None,
+    ) -> GeneratorRuntimeOutput:
+        center_raw = _resolve_runtime_object_center(
+            object_center=object_center,
+            contract=str(self.metadata.get("point_translation_normalization", "none")),
+        )
+        center_points = self.normalizer.normalize_points(center_raw)
         points_t = torch.as_tensor(
-            np.asarray(points, dtype=np.float32),
+            _translate_runtime_points(points, center_points),
             dtype=torch.float32,
             device=self.device,
         ).unsqueeze(0)
@@ -124,6 +137,7 @@ class GeneratorRuntime:
             prediction,
             target_normalizer=self.target_normalizer,
         )
+        wrist = (wrist + center_raw).astype(np.float32)
         contact_scores = self._predict_contact_scores(
             points_t=points_t,
             condition_feature=prediction.condition_feature,
@@ -299,6 +313,37 @@ def _data_normalizer_from_checkpoint(checkpoint: dict[str, Any]) -> GraspDataNor
             **{key: value for key, value in config.items() if key in allowed}
         )
     return GraspDataNormalizer()
+
+
+def _point_translation_normalization_from_checkpoint(checkpoint: dict[str, Any]) -> str:
+    args = checkpoint.get("args", {})
+    if isinstance(args, dict):
+        value = args.get("point_translation_normalization")
+        if value in {"none", "object_partial_bbox"}:
+            return str(value)
+    return "none"
+
+
+def _resolve_runtime_object_center(
+    *,
+    object_center: np.ndarray | None,
+    contract: str,
+) -> np.ndarray:
+    if contract == "none":
+        return np.zeros(3, dtype=np.float32)
+    if contract != "object_partial_bbox":
+        raise ValueError(f"unsupported point translation normalization: {contract}")
+    if object_center is None:
+        raise ValueError(
+            "runtime object_center is required for object_partial_bbox checkpoints"
+        )
+    return np.asarray(object_center, dtype=np.float32).reshape(3)
+
+
+def _translate_runtime_points(points: np.ndarray, center: np.ndarray) -> np.ndarray:
+    points = np.asarray(points, dtype=np.float32)
+    center = np.asarray(center, dtype=np.float32).reshape(3)
+    return (points - center[None, :]).astype(np.float32)
 
 
 def _mano_translation_for_wrist(

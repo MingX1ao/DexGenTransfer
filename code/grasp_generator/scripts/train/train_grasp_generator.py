@@ -50,6 +50,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--val-fraction", type=float, default=0.05)
+    parser.add_argument(
+        "--partial-points-source",
+        choices=("scene", "object"),
+        default="scene",
+        help=(
+            "Input source for the prior encoder. scene uses packed partial_points; "
+            "object uses v5/v6 object_partial_points_camera as an oracle clutter ablation."
+        ),
+    )
+    parser.add_argument(
+        "--point-translation-normalization",
+        choices=("none", "object_partial_bbox"),
+        default="none",
+        help=(
+            "Translate point clouds and wrist targets by an object-only partial-cloud center. "
+            "object_partial_bbox uses the bbox center of object_partial_points_camera, matching runtime segmentation output."
+        ),
+    )
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument(
@@ -90,7 +108,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Scale applied to wrist translation only in diffusion target space. "
-            "Defaults to dataset normalization for packed v4 and 0.3m for raw-meter v5."
+            "Defaults to dataset normalization for packed v4 and 0.3m for raw-meter v5/v6."
         ),
     )
     parser.add_argument(
@@ -99,7 +117,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Scale applied to MANO global orient and hand pose only in diffusion target space. "
-            "Defaults to dataset normalization for packed v4 and pi for raw-radian v5."
+            "Defaults to dataset normalization for packed v4 and pi for raw-radian v5/v6."
         ),
     )
     parser.add_argument(
@@ -372,6 +390,8 @@ def train_one_epoch(
     stats = MetricAccumulator()
     for batch in tqdm(loader, desc="train", leave=False):
         batch = move_tensor_batch(batch, device)
+        apply_partial_points_source(batch, args=args)
+        apply_point_translation_normalization(batch, args=args)
         batch_size = int(batch["partial_points"].shape[0])
         optimizer.zero_grad(set_to_none=True)
         with _autocast_context(device=device, dtype=amp_dtype, enabled=use_amp):
@@ -454,6 +474,8 @@ def evaluate(
     with torch.inference_mode():
         for batch in tqdm(loader, desc="val", leave=False):
             batch = move_tensor_batch(batch, device)
+            apply_partial_points_source(batch, args=args)
+            apply_point_translation_normalization(batch, args=args)
             batch_size = int(batch["partial_points"].shape[0])
             with _autocast_context(device=device, dtype=amp_dtype, enabled=use_amp):
                 noisy_target, diffusion_noise, timesteps = make_decoder_input(
@@ -622,12 +644,72 @@ def make_decoder_input(
     return noisy_target, noise, timesteps
 
 
+def apply_partial_points_source(batch: dict[str, Any], *, args: argparse.Namespace) -> None:
+    source = str(args.partial_points_source)
+    if source == "scene":
+        return
+    if source != "object":
+        raise ValueError(f"unsupported partial points source: {source}")
+    object_points = batch.get("object_partial_points_camera")
+    if not isinstance(object_points, torch.Tensor):
+        raise KeyError(
+            "--partial-points-source object requires object_partial_points_camera "
+            "in the packed dataset"
+        )
+    batch["partial_points"] = object_points
+
+
+def apply_point_translation_normalization(batch: dict[str, Any], *, args: argparse.Namespace) -> None:
+    mode = str(args.point_translation_normalization)
+    if mode == "none":
+        return
+    if mode != "object_partial_bbox":
+        raise ValueError(f"unsupported point translation normalization: {mode}")
+    center = _object_partial_center(batch)
+    batch["object_center_camera"] = center
+    for key in ("partial_points", "full_points", "object_partial_points_camera"):
+        value = batch.get(key)
+        if isinstance(value, torch.Tensor):
+            batch[key] = value - center.unsqueeze(1)
+    for key in ("wrist_translation",):
+        value = batch.get(key)
+        if isinstance(value, torch.Tensor):
+            batch[key] = value - center
+    for key in ("grasp_pose",):
+        value = batch.get(key)
+        if isinstance(value, torch.Tensor):
+            updated = value.clone()
+            updated[..., :3] = updated[..., :3] - center
+            batch[key] = updated
+    grasp_target = batch.get("grasp_target")
+    if isinstance(grasp_target, torch.Tensor):
+        updated = grasp_target.clone()
+        updated[..., :3] = updated[..., :3] - center
+        batch["grasp_target"] = updated
+
+
+def _object_partial_center(batch: dict[str, Any]) -> torch.Tensor:
+    stored = batch.get("object_partial_center_camera")
+    if isinstance(stored, torch.Tensor):
+        return stored
+    object_points = batch.get("object_partial_points_camera")
+    if not isinstance(object_points, torch.Tensor):
+        raise KeyError(
+            "object_partial_bbox normalization requires object_partial_points_camera "
+            "or object_partial_center_camera in the packed dataset"
+        )
+    mins = object_points.amin(dim=1)
+    maxs = object_points.amax(dim=1)
+    return (mins + maxs) * 0.5
+
+
 def build_training_dataset(
     args: argparse.Namespace,
 ) -> PackedDexGraspNetManoDataset:
     return PackedDexGraspNetManoDataset(
         args.packed_root,
         max_samples=args.max_samples,
+        include_debug_fields=_requires_debug_fields(args),
     )
 
 
@@ -640,11 +722,13 @@ def build_train_val_datasets(
             args.packed_root,
             max_samples=args.max_samples,
             split="train",
+            include_debug_fields=_requires_debug_fields(args),
         )
         val_dataset = PackedDexGraspNetManoDataset(
             args.packed_root,
             max_samples=args.max_samples,
             split="val",
+            include_debug_fields=_requires_debug_fields(args),
         )
         return train_dataset, val_dataset, train_dataset, "packed_split_id"
 
@@ -657,12 +741,22 @@ def build_train_val_datasets(
     return train_dataset, val_dataset, dataset, "random_val_fraction"
 
 
+def _requires_debug_fields(args: argparse.Namespace) -> bool:
+    return (
+        str(args.partial_points_source) == "object"
+        or str(args.point_translation_normalization) == "object_partial_bbox"
+    )
+
+
 def build_target_normalizer(
     args: argparse.Namespace,
     dataset: PackedDexGraspNetManoDataset,
 ) -> GraspTargetNormalizer:
     dataset_format = str(dataset.metadata.get("dataset_format", ""))
-    is_raw_meter_v5 = dataset_format == "grasp_generator_paired_mano_wrist_scene_contact_packed_v5"
+    is_raw_meter_v5 = dataset_format in {
+        "grasp_generator_paired_mano_wrist_scene_contact_packed_v5",
+        "grasp_generator_paired_mano_wrist_scene_contact_packed_v6",
+    }
     default_wrist_scale = 0.3 if is_raw_meter_v5 else dataset.normalizer.wrist_translation_scale_m
     default_pose_scale = float(np.pi) if is_raw_meter_v5 else dataset.normalizer.mano_pose_scale_rad
     wrist_scale = (

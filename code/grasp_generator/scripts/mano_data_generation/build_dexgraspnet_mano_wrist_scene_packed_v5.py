@@ -30,7 +30,11 @@ from grasp_generator.datasets.dexgraspnet import (
     write_json,
 )
 from grasp_generator.datasets.packed_mano_dataset import GraspDataNormalizer, SPLIT_NAMES
-from grasp_generator.datasets.view_sampling import invert_transform, transform_points
+from grasp_generator.datasets.view_sampling import (
+    invert_transform,
+    sample_visible_surface_points,
+    transform_points,
+)
 from grasp_generator.mano_data_generation.shadow_to_mano import (
     ShadowHandToManoRetargeter,
     ShadowToManoRetargetConfig,
@@ -38,9 +42,11 @@ from grasp_generator.mano_data_generation.shadow_to_mano import (
 from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
 
 
-CONTACT_V5_FORMAT = "grasp_generator_paired_mano_wrist_scene_contact_packed_v5"
+CONTACT_V5_FORMAT = "grasp_generator_paired_mano_wrist_scene_contact_packed_v6"
 POINT_SEMANTIC_OBJECT = 1
 POINT_SEMANTIC_TABLE = 2
+DEFAULT_SCENE_NUM_POINTS = 8192
+DEFAULT_OBJECT_NUM_POINTS = 2048
 
 FLOAT_KEYS_V5 = (
     "partial_points",
@@ -63,6 +69,8 @@ FLOAT_KEYS_V5 = (
     "camera_T_object",
     "object_T_wrist",
     "wrist_T_camera",
+    "object_partial_center_camera",
+    "full_object_center_camera",
     "camera_origin_object",
     "camera_forward_object",
     "plane_center_object",
@@ -75,29 +83,30 @@ FLOAT_KEYS_V5 = (
 INT_ARRAY_SHAPES = {
     "grasp_index": (),
     "split_id": (),
-    "point_semantic": ("num_points",),
+    "point_semantic": ("scene_num_points",),
 }
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Build packed v5 wrist-camera scene MANO/contact data from DexGraspNet."
+        description="Build packed v6 wrist-camera scene MANO/contact data from DexGraspNet."
     )
     parser.add_argument("--dexgraspnet-root", type=Path, default=Path("data/githubRepo/DexGraspNet"))
     parser.add_argument("--output-root", type=Path, default=None)
-    parser.add_argument(
-        "--source-packed-v4",
-        type=Path,
-        default=None,
-        help="Optional packed v4 root. When set, v5 reuses v4 MANO retarget results instead of retargeting again.",
-    )
     parser.add_argument("--mano-asset-root", type=Path, default=Path("data/HandsAndObejects/mano"))
     parser.add_argument("--mano-side", choices=("right", "left"), default="right")
-    parser.add_argument("--num-points", type=int, default=2048)
+    parser.add_argument(
+        "--num-points",
+        type=int,
+        default=None,
+        help="Deprecated alias for --scene-num-points and --object-num-points when those are unset.",
+    )
+    parser.add_argument("--scene-num-points", type=int, default=DEFAULT_SCENE_NUM_POINTS)
+    parser.add_argument("--object-num-points", type=int, default=DEFAULT_OBJECT_NUM_POINTS)
     parser.add_argument("--full-num-points", type=int, default=2048)
     parser.add_argument("--visibility-candidate-multiplier", type=int, default=32)
     parser.add_argument("--visibility-image-resolution", type=int, default=192)
-    parser.add_argument("--wrist-axis", choices=("x", "y", "z"), default="x")
+    parser.add_argument("--wrist-axis", choices=("x", "y", "z"), default="z")
     parser.add_argument(
         "--wrist-camera-p",
         type=float,
@@ -116,8 +125,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--camera-offset-max-m", type=float, default=0.22)
     parser.add_argument("--camera-position-jitter-m", type=float, default=0.02)
-    parser.add_argument("--view-jitter-deg", type=float, default=25.0)
-    parser.add_argument("--roll-jitter-deg", type=float, default=180.0)
+    parser.add_argument("--view-jitter-deg", type=float, default=5.0)
+    parser.add_argument("--roll-jitter-deg", type=float, default=5.0)
     parser.add_argument("--plane-size-min-m", type=float, default=0.25)
     parser.add_argument("--plane-size-max-m", type=float, default=0.35)
     parser.add_argument(
@@ -143,9 +152,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--landmark-fit-steps", type=int, default=100)
     parser.add_argument("--force-closure-steps", type=int, default=0)
     parser.add_argument("--skip-force-closure", action="store_true")
+    parser.add_argument(
+        "--mano-cache-packed-root",
+        type=Path,
+        default=None,
+        help=(
+            "Optional packed v4 root containing object-frame MANO arrays. "
+            "When set, skip Shadow-to-MANO retargeting and reuse cached MANO per sample_index."
+        ),
+    )
     parser.add_argument("--distance-chunk-size", type=int, default=8192)
     parser.add_argument("--smoke-test", action="store_true")
-    parser.add_argument("--smoke-objects", type=int, default=2)
+    parser.add_argument("--smoke-objects", type=int, default=8)
     parser.add_argument("--smoke-grasps-per-object", type=int, default=2)
     parser.add_argument("--smoke-num-points", type=int, default=2048)
     parser.add_argument("--smoke-landmark-fit-steps", type=int, default=100)
@@ -165,13 +183,15 @@ def main() -> None:
 def build_smoke_dataset(args: argparse.Namespace) -> dict[str, Any]:
     smoke_args = argparse.Namespace(**vars(args))
     smoke_args.output_root = (
-        Path("/tmp/grasp_generator_v5_wrist_scene_smoke")
+        Path("/tmp/grasp_generator_v6_wrist_scene_smoke")
         if args.output_root is None
         else Path(args.output_root)
     )
     smoke_args.max_objects = int(args.smoke_objects)
     smoke_args.max_grasps_per_object = int(args.smoke_grasps_per_object)
-    smoke_args.num_points = int(args.smoke_num_points)
+    smoke_args.num_points = None
+    smoke_args.scene_num_points = int(args.smoke_num_points)
+    smoke_args.object_num_points = int(args.smoke_num_points)
     smoke_args.full_num_points = int(args.smoke_num_points)
     smoke_args.surface_sample_count = max(128, int(args.smoke_num_points) * 2)
     smoke_args.num_workers = 1
@@ -207,8 +227,8 @@ class _BlankLineFilter:
 
 def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
     roots = DexGraspNetRoots(repo_root=args.dexgraspnet_root.resolve())
+    _resolve_point_count_args(args)
     _validate_args(args, roots)
-    source_v4 = _load_source_packed_v4(args.source_packed_v4)
     if args.output_root is None:
         raise ValueError("--output-root is required unless --smoke-test is set")
     output_root = args.output_root.resolve()
@@ -219,24 +239,15 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
     arrays_root = output_root / "arrays"
     arrays_root.mkdir(parents=True)
 
-    specs = (
-        _collect_specs_from_source_v4(
-            roots=roots,
-            source_v4=source_v4,
-            max_objects=args.max_objects,
-            max_grasps_per_object=args.max_grasps_per_object,
-            max_samples=args.max_samples,
-        )
-        if source_v4 is not None
-        else _collect_specs(
-            roots=roots,
-            max_objects=args.max_objects,
-            max_grasps_per_object=args.max_grasps_per_object,
-            max_samples=args.max_samples,
-        )
+    specs = _collect_specs(
+        roots=roots,
+        max_objects=args.max_objects,
+        max_grasps_per_object=args.max_grasps_per_object,
+        max_samples=args.max_samples,
     )
     if not specs:
         raise ValueError("no DexGraspNet samples selected")
+    _validate_mano_cache_coverage(args.mano_cache_packed_root, specs)
     split_by_object = _make_object_splits(
         specs,
         val_object_ratio=float(args.val_object_ratio),
@@ -245,7 +256,8 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
     _create_arrays(
         arrays_root=arrays_root,
         num_samples=len(specs),
-        num_points=int(args.num_points),
+        scene_num_points=int(args.scene_num_points),
+        object_num_points=int(args.object_num_points),
         full_num_points=int(args.full_num_points),
     )
     jobs = [
@@ -253,11 +265,11 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
             job_index=job_index,
             specs=specs[start : start + int(args.chunk_size)],
             roots=roots,
-            source_v4_root=None if source_v4 is None else Path(source_v4["root"]),
             output_root=output_root,
             mano_asset_root=args.mano_asset_root.resolve(),
             mano_side=str(args.mano_side),
-            num_points=int(args.num_points),
+            scene_num_points=int(args.scene_num_points),
+            object_num_points=int(args.object_num_points),
             full_num_points=int(args.full_num_points),
             visibility_candidate_multiplier=int(args.visibility_candidate_multiplier),
             visibility_image_resolution=int(args.visibility_image_resolution),
@@ -281,6 +293,9 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
             landmark_fit_steps=int(args.landmark_fit_steps),
             force_closure_steps=int(args.force_closure_steps),
             skip_force_closure=bool(args.skip_force_closure),
+            mano_cache_packed_root=None
+            if args.mano_cache_packed_root is None
+            else args.mano_cache_packed_root.resolve(),
             batch_size=int(args.batch_size),
         )
         for job_index, start in enumerate(range(0, len(specs), int(args.chunk_size)))
@@ -312,11 +327,14 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
         "dataset_format": CONTACT_V5_FORMAT,
         "storage": "npy_memmap",
         "target_schema": "wrist_camera_frame_mano_wrist_translation_plus_mano_orient_and_hand_pose_45d",
-        "point_frame": "virtual_wrist_camera",
-        "target_frame": "virtual_wrist_camera",
+        "point_frame": "virtual_wrist_camera_opencv",
+        "target_frame": "virtual_wrist_camera_opencv",
+        "camera_frame_convention": "opencv_x_right_y_down_z_forward",
         "stored_value_schema": "raw_camera_frame_meters_and_radians",
         "scene_sampling": {
             "mode": "area_uniform_visible_scene",
+            "scene_num_points": int(args.scene_num_points),
+            "object_num_points": int(args.object_num_points),
             "semantics": {
                 "object": POINT_SEMANTIC_OBJECT,
                 "table": POINT_SEMANTIC_TABLE,
@@ -327,8 +345,12 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
         },
         "view_sampling": {
             "camera_model": "virtual_shadow_hand_back_wrist_camera",
-            "mano_source": "packed_v4" if source_v4 is not None else "retargeted_from_raw_dexgraspnet",
-            "source_packed_v4": None if source_v4 is None else Path(source_v4["root"]).as_posix(),
+            "mano_source": "cached_object_frame_packed_v4"
+            if args.mano_cache_packed_root is not None
+            else "retargeted_from_raw_dexgraspnet",
+            "source_packed_v4": None
+            if args.mano_cache_packed_root is None
+            else args.mano_cache_packed_root.resolve().as_posix(),
             "wrist_axis": str(args.wrist_axis),
             "wrist_camera_p": list(float(v) for v in args.wrist_camera_p),
             "camera_offset_min_m": float(args.camera_offset_min_m),
@@ -341,7 +363,7 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
         },
         "contact_schema": {
             "target": "scene_point_to_gt_mano_full_mesh_surface_soft_heatmap_object_points_only",
-            "frame": "virtual_wrist_camera_raw_meters",
+            "frame": "virtual_wrist_camera_opencv_raw_meters",
             "background_semantics": "table/background points have zero contact target",
             "surface": "full_mano_mesh",
             "surface_sample_count": int(args.surface_sample_count),
@@ -354,7 +376,9 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
         "mano_asset_root": args.mano_asset_root.resolve().as_posix(),
         "mano_side": str(args.mano_side),
         "num_samples": len(specs),
-        "num_points": int(args.num_points),
+        "num_points": int(args.scene_num_points),
+        "scene_num_points": int(args.scene_num_points),
+        "object_num_points": int(args.object_num_points),
         "full_num_points": int(args.full_num_points),
         "normalization": normalizer.config(),
         "float_keys": list(FLOAT_KEYS_V5),
@@ -373,6 +397,9 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
             "landmark_fit_steps": int(args.landmark_fit_steps),
             "force_closure_steps": int(args.force_closure_steps),
             "skip_force_closure": bool(args.skip_force_closure),
+            "cache_packed_root": None
+            if args.mano_cache_packed_root is None
+            else args.mano_cache_packed_root.resolve().as_posix(),
         },
         "num_workers": int(args.num_workers),
         "gpu_ids": _parse_gpu_ids(args.gpu_ids),
@@ -391,7 +418,6 @@ class SampleSpec:
     grasp_index: int
     grasp_path: Path
     mesh_path: Path
-    source_v4_row_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -399,11 +425,11 @@ class BuildJob:
     job_index: int
     specs: list[SampleSpec]
     roots: DexGraspNetRoots
-    source_v4_root: Path | None
     output_root: Path
     mano_asset_root: Path
     mano_side: str
-    num_points: int
+    scene_num_points: int
+    object_num_points: int
     full_num_points: int
     visibility_candidate_multiplier: int
     visibility_image_resolution: int
@@ -427,6 +453,7 @@ class BuildJob:
     landmark_fit_steps: int
     force_closure_steps: int
     skip_force_closure: bool
+    mano_cache_packed_root: Path | None
     batch_size: int
 
 
@@ -436,13 +463,6 @@ class BuildResult:
     num_samples: int
     metadata_part_path: Path
     progress_path: Path
-
-
-@dataclass(frozen=True)
-class SourceV4Record:
-    row_index: int
-    metadata: dict[str, Any]
-    arrays: dict[str, np.ndarray]
 
 
 @dataclass(frozen=True)
@@ -474,10 +494,11 @@ class WristSceneView:
 
 
 _WORKER_ARRAYS_CACHE: dict[Path, dict[str, np.memmap]] = {}
-_WORKER_SOURCE_V4_CACHE: dict[Path, dict[str, Any]] = {}
 _WORKER_RETARGETER_CACHE: dict[tuple[Any, ...], ShadowHandToManoRetargeter] = {}
 _WORKER_MANO_MODEL_CACHE: dict[tuple[Any, ...], ManoModel] = {}
 _WORKER_SURFACE_SAMPLER_CACHE: dict[tuple[Any, ...], Any] = {}
+_WORKER_MANO_CACHE_ARRAYS: dict[Path, dict[str, np.ndarray]] = {}
+_WORKER_MANO_CACHE_INDEX: dict[tuple[Path, Path], dict[str, tuple[int, int]]] = {}
 
 
 def _collect_specs(
@@ -515,67 +536,16 @@ def _collect_specs(
     return specs
 
 
-def _collect_specs_from_source_v4(
-    *,
-    roots: DexGraspNetRoots,
-    source_v4: dict[str, Any],
-    max_objects: int | None,
-    max_grasps_per_object: int | None,
-    max_samples: int | None,
-) -> list[SampleSpec]:
-    rows = list(source_v4["metadata_rows"])
-    if max_objects is not None:
-        object_order = []
-        seen = set()
-        for row in rows:
-            object_code = str(row["object_code"])
-            if object_code not in seen:
-                object_order.append(object_code)
-                seen.add(object_code)
-            if len(object_order) >= int(max_objects):
-                break
-        allowed_objects = set(object_order)
-        rows = [row for row in rows if str(row["object_code"]) in allowed_objects]
-    if max_grasps_per_object is not None:
-        counts: dict[str, int] = {}
-        filtered = []
-        for row in rows:
-            object_code = str(row["object_code"])
-            count = counts.get(object_code, 0)
-            if count >= int(max_grasps_per_object):
-                continue
-            counts[object_code] = count + 1
-            filtered.append(row)
-        rows = filtered
-    if max_samples is not None:
-        rows = rows[: int(max_samples)]
-
-    specs: list[SampleSpec] = []
-    for sample_index, row in enumerate(rows):
-        object_code = str(row["object_code"])
-        grasp_index = int(row["grasp_index"])
-        specs.append(
-            SampleSpec(
-                sample_index=sample_index,
-                object_code=object_code,
-                grasp_index=grasp_index,
-                grasp_path=roots.grasp_root / f"{object_code}.npy",
-                mesh_path=mesh_path_for_object(roots.mesh_root, object_code),
-                source_v4_row_index=int(row["dataset_index"]),
-            )
-        )
-    return specs
-
-
 def _create_arrays(
     *,
     arrays_root: Path,
     num_samples: int,
-    num_points: int,
+    scene_num_points: int,
+    object_num_points: int,
     full_num_points: int,
 ) -> None:
     shapes = {
-        "partial_points": (num_samples, num_points, 3),
+        "partial_points": (num_samples, scene_num_points, 3),
         "full_points": (num_samples, full_num_points, 3),
         "wrist_translation": (num_samples, 3),
         "mano_orient": (num_samples, 3),
@@ -585,16 +555,18 @@ def _create_arrays(
         "grasp_target": (num_samples, 51),
         "hand_target": (num_samples, 22),
         "scale": (num_samples,),
-        "contact_target": (num_samples, num_points),
-        "contact_distance_m": (num_samples, num_points),
-        "contact_binary": (num_samples, num_points),
-        "scene_points_object": (num_samples, num_points, 3),
-        "object_partial_points_camera": (num_samples, num_points, 3),
+        "contact_target": (num_samples, scene_num_points),
+        "contact_distance_m": (num_samples, scene_num_points),
+        "contact_binary": (num_samples, scene_num_points),
+        "scene_points_object": (num_samples, scene_num_points, 3),
+        "object_partial_points_camera": (num_samples, object_num_points, 3),
         "full_points_object": (num_samples, full_num_points, 3),
         "object_T_camera": (num_samples, 4, 4),
         "camera_T_object": (num_samples, 4, 4),
         "object_T_wrist": (num_samples, 4, 4),
         "wrist_T_camera": (num_samples, 4, 4),
+        "object_partial_center_camera": (num_samples, 3),
+        "full_object_center_camera": (num_samples, 3),
         "camera_origin_object": (num_samples, 3),
         "camera_forward_object": (num_samples, 3),
         "plane_center_object": (num_samples, 3),
@@ -613,7 +585,7 @@ def _create_arrays(
         )
         array.flush()
     for key, shape in INT_ARRAY_SHAPES.items():
-        resolved = tuple(num_points if dim == "num_points" else dim for dim in shape)
+        resolved = tuple(scene_num_points if dim == "scene_num_points" else dim for dim in shape)
         array = open_memmap(
             arrays_root / f"{key}.npy",
             mode="w+",
@@ -808,10 +780,14 @@ def _build_job_impl(
         mano_pose_scale_rad=1.0,
         hand_joint_scale_rad=float(np.pi),
     )
-    source_v4 = _open_source_v4_for_worker(job.source_v4_root)
-    retargeter = None if source_v4 is not None else _get_worker_retargeter(job)
+    retargeter = None if job.mano_cache_packed_root is not None else _get_worker_retargeter(job)
     mano_model = _get_worker_mano_model(job)
     surface_sampler = _get_worker_surface_sampler(job, mano_model)
+    mano_cache_arrays = (
+        _get_worker_mano_cache_arrays(job.mano_cache_packed_root)
+        if job.mano_cache_packed_root is not None
+        else None
+    )
     _write_job_status(status_path, "running")
     mesh_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     entries_cache: dict[Path, np.ndarray] = {}
@@ -829,15 +805,15 @@ def _build_job_impl(
                 )
                 for spec in batch_specs
             ]
-            if source_v4 is None:
+            if mano_cache_arrays is None:
                 if retargeter is None:
                     raise RuntimeError("retargeter was not initialized")
                 _write_job_status(status_path, f"retargeting_mano {completed}/{len(job.specs)}")
                 mano_results = retargeter.retarget_samples([item["retarget_sample"] for item in prepared])
             else:
-                _write_job_status(status_path, f"loading_mano_from_v4 {completed}/{len(job.specs)}")
+                _write_job_status(status_path, f"loading_cached_mano {completed}/{len(job.specs)}")
                 mano_results = [
-                    _mano_result_from_source_v4(source_v4, item["spec"])
+                    _load_cached_mano_result(mano_cache_arrays, item["spec"], job)
                     for item in prepared
                 ]
             _write_job_status(status_path, f"writing {completed}/{len(job.specs)}")
@@ -924,6 +900,96 @@ def _get_worker_retargeter(job: BuildJob) -> ShadowHandToManoRetargeter:
     return cached
 
 
+def _get_worker_mano_cache_arrays(packed_root: Path) -> dict[str, np.ndarray]:
+    resolved = packed_root.resolve()
+    cached = _WORKER_MANO_CACHE_ARRAYS.get(resolved)
+    if cached is not None:
+        return cached
+    arrays_root = resolved / "arrays"
+    keys = (
+        "mano_global_orient_object",
+        "mano_pose_object",
+        "mano_betas",
+        "mano_root_translation_object",
+        "grasp_index",
+    )
+    arrays: dict[str, np.ndarray] = {}
+    for key in keys:
+        path = arrays_root / f"{key}.npy"
+        if not path.is_file():
+            raise FileNotFoundError(f"missing MANO cache array: {path}")
+        arrays[key] = np.load(path, mmap_mode="r")
+    _WORKER_MANO_CACHE_ARRAYS[resolved] = arrays
+    return arrays
+
+
+def _load_cached_mano_result(
+    arrays: dict[str, np.ndarray],
+    spec: SampleSpec,
+    job: BuildJob,
+) -> ManoCacheResult:
+    index = _resolve_cached_mano_row(spec, job=job, arrays=arrays)
+    cached_grasp_index = int(arrays["grasp_index"][index])
+    if cached_grasp_index != int(spec.grasp_index):
+        raise ValueError(
+            "MANO cache sample order mismatch: "
+            f"sample_index={index} object={spec.object_code} "
+            f"expected grasp_index={spec.grasp_index}, got {cached_grasp_index}"
+        )
+    mano_pose = np.asarray(arrays["mano_pose_object"][index], dtype=np.float32)
+    if mano_pose.shape != (48,):
+        raise ValueError(f"cached mano_pose_object must have shape (48,), got {mano_pose.shape}")
+    return ManoCacheResult(
+        mano_global_orient=np.asarray(arrays["mano_global_orient_object"][index], dtype=np.float32),
+        mano_hand_pose=mano_pose[3:].astype(np.float32, copy=True),
+        mano_betas=np.asarray(arrays["mano_betas"][index], dtype=np.float32),
+        mano_root_translation=np.asarray(arrays["mano_root_translation_object"][index], dtype=np.float32),
+        force_closure_error=None,
+        fit_error=None,
+        mano_mapping=None,
+    )
+
+
+def _resolve_cached_mano_row(
+    spec: SampleSpec,
+    *,
+    job: BuildJob,
+    arrays: dict[str, np.ndarray],
+) -> int:
+    candidate = int(spec.sample_index)
+    if candidate < int(arrays["grasp_index"].shape[0]):
+        if int(arrays["grasp_index"][candidate]) == int(spec.grasp_index):
+            row_object, _ = _cached_mano_index(job)[spec.object_code]
+            if row_object <= candidate:
+                return candidate
+    object_start, object_count = _cached_mano_index(job)[spec.object_code]
+    if int(spec.grasp_index) >= object_count:
+        raise ValueError(
+            "MANO cache does not contain requested grasp: "
+            f"object={spec.object_code} grasp_index={spec.grasp_index} "
+            f"available={object_count}"
+        )
+    return int(object_start + int(spec.grasp_index))
+
+
+def _cached_mano_index(job: BuildJob) -> dict[str, tuple[int, int]]:
+    if job.mano_cache_packed_root is None:
+        raise RuntimeError("MANO cache root is not configured")
+    key = (job.mano_cache_packed_root.resolve(), job.roots.repo_root.resolve())
+    cached = _WORKER_MANO_CACHE_INDEX.get(key)
+    if cached is not None:
+        return cached
+    index: dict[str, tuple[int, int]] = {}
+    offset = 0
+    for grasp_path in list_grasp_files(job.roots.grasp_root):
+        object_code = grasp_path.stem
+        count = int(len(load_grasp_entries(grasp_path)))
+        index[object_code] = (offset, count)
+        offset += count
+    _WORKER_MANO_CACHE_INDEX[key] = index
+    return index
+
+
 def _get_worker_mano_model(job: BuildJob) -> ManoModel:
     device = "cuda:0" if os.environ.get("CUDA_VISIBLE_DEVICES") else "cpu"
     key = (job.mano_asset_root.resolve(), job.mano_side, device)
@@ -999,11 +1065,19 @@ def _prepare_sample(
         faces=faces,
         scale=target.scale,
         view=view,
-        num_points=job.num_points,
+        num_points=job.scene_num_points,
         candidate_multiplier=job.visibility_candidate_multiplier,
         image_resolution=job.visibility_image_resolution,
         plane_size_m=view.plane_size_m,
         seed=stable_seed(job.seed, spec.object_code, spec.grasp_index, "scene"),
+    )
+    object_partial_points_object = sample_visible_surface_points(
+        vertices,
+        faces,
+        scale=target.scale,
+        view_origin_object=view.camera_origin_object,
+        num_points=job.object_num_points,
+        seed=stable_seed(job.seed, spec.object_code, spec.grasp_index, "object_partial"),
     )
     full_points_object = sample_surface_points(
         vertices,
@@ -1012,16 +1086,15 @@ def _prepare_sample(
         num_points=job.full_num_points,
         seed=stable_seed(job.seed, spec.object_code, spec.grasp_index, "full"),
     )
-    object_only_scene_points = _object_only_debug_points(scene, job.num_points)
     return {
         "spec": spec,
         "target": target,
         "view": view,
         "scene": scene,
-        "object_partial_points_object": object_only_scene_points,
+        "object_partial_points_object": object_partial_points_object,
         "full_points_object": full_points_object,
         "retarget_sample": {
-            "partial_points_object": object_only_scene_points,
+            "partial_points_object": object_partial_points_object,
             "wrist_translation": target.wrist_translation,
             "wrist_rotation_matrix": target.wrist_rotation_matrix,
             "hand_joint_positions": target.hand_joint_positions,
@@ -1059,6 +1132,8 @@ def _write_sample(
         camera_t_object,
         np.asarray(item["object_partial_points_object"], dtype=np.float32),
     )
+    object_partial_center_camera = _bbox_center(object_partial_points_camera)
+    full_object_center_camera = _bbox_center(full_points_camera)
 
     mano_global_orient_object = np.asarray(mano_result.mano_global_orient, dtype=np.float32).reshape(3)
     mano_hand_pose = np.asarray(mano_result.mano_hand_pose, dtype=np.float32).reshape(45)
@@ -1126,6 +1201,8 @@ def _write_sample(
     arrays["camera_T_object"][index] = view.camera_T_object
     arrays["object_T_wrist"][index] = view.object_T_wrist
     arrays["wrist_T_camera"][index] = view.wrist_T_camera
+    arrays["object_partial_center_camera"][index] = object_partial_center_camera
+    arrays["full_object_center_camera"][index] = full_object_center_camera
     arrays["camera_origin_object"][index] = view.camera_origin_object
     arrays["camera_forward_object"][index] = view.camera_forward_object
     arrays["plane_center_object"][index] = view.plane_center_object
@@ -1153,10 +1230,17 @@ def _write_sample(
         "roll_jitter_rad": float(view.roll_jitter_rad),
         "plane_size_m": float(view.plane_size_m),
         "object_point_ratio": object_ratio,
+        "object_partial_center_camera": object_partial_center_camera.astype(float).tolist(),
+        "full_object_center_camera": full_object_center_camera.astype(float).tolist(),
+        "center_contract": "training/runtime translation normalization uses object_partial_center_camera only",
         "contact_max": float(np.max(contact_target)) if contact_target.size else 0.0,
         "contact_mean": float(np.mean(contact_target)) if contact_target.size else 0.0,
-        "mano_source": "packed_v4" if spec.source_v4_row_index is not None else "retargeted_from_raw_dexgraspnet",
-        "source_v4_row_index": spec.source_v4_row_index,
+        "mano_source": "cached_object_frame_packed_v4"
+        if job.mano_cache_packed_root is not None
+        else "retargeted_from_raw_dexgraspnet",
+        "source_v4_row_index": int(spec.sample_index)
+        if job.mano_cache_packed_root is not None
+        else None,
         "force_closure_error": mano_result.force_closure_error,
         "fit_error": mano_result.fit_error,
         "mano_mapping": mano_result.mano_mapping,
@@ -1212,12 +1296,13 @@ def make_virtual_wrist_scene_view(
         + jitter_object
     ).astype(np.float32)
     forward = _normalize(object_center - camera_origin)
-    y_hint = wrist_rotation[:, 1].astype(np.float32)
-    if abs(float(np.dot(_normalize(y_hint), forward))) > 0.95:
-        y_hint = wrist_rotation[:, 2].astype(np.float32)
-    z_axis = _normalize(np.cross(forward, y_hint))
-    y_axis = _normalize(np.cross(z_axis, forward))
-    object_r_camera = np.stack([forward, y_axis, z_axis], axis=1).astype(np.float32)
+    up_hint = wrist_rotation[:, 1].astype(np.float32)
+    if abs(float(np.dot(_normalize(up_hint), forward))) > 0.95:
+        up_hint = wrist_rotation[:, 0].astype(np.float32)
+    right_axis = _normalize(np.cross(forward, up_hint))
+    up_axis = _normalize(np.cross(right_axis, forward))
+    # OpenCV camera convention: +x right, +y down, +z forward.
+    object_r_camera = np.stack([right_axis, -up_axis, forward], axis=1).astype(np.float32)
 
     view_jitter = rng.uniform(-view_jitter_rad, view_jitter_rad, size=3).astype(np.float32)
     if view_jitter_rad > 0.0:
@@ -1229,7 +1314,7 @@ def make_virtual_wrist_scene_view(
         object_r_camera = (
             object_r_camera @ Rotation.from_rotvec([roll, 0.0, 0.0]).as_matrix().astype(np.float32)
         ).astype(np.float32)
-    forward = object_r_camera[:, 0].astype(np.float32)
+    forward = object_r_camera[:, 2].astype(np.float32)
 
     object_t_camera = np.eye(4, dtype=np.float32)
     object_t_camera[:3, :3] = object_r_camera
@@ -1283,7 +1368,7 @@ def sample_visible_scene_points(
     plane_triangles = _make_plane_triangles(
         center=view.plane_center_object,
         normal=view.plane_normal_object,
-        y_hint=view.object_T_camera[:3, 1],
+        y_hint=-view.object_T_camera[:3, 1],
         size_m=float(plane_size_m),
     )
     triangles = np.concatenate([object_triangles, plane_triangles], axis=0).astype(np.float32)
@@ -1317,8 +1402,8 @@ def sample_visible_scene_points(
         candidate_points,
         candidate_semantics,
         view_origin=view.camera_origin_object,
-        forward=view.object_T_camera[:3, 0],
-        up=view.object_T_camera[:3, 2],
+        forward=view.object_T_camera[:3, 2],
+        up=-view.object_T_camera[:3, 1],
         image_resolution=int(image_resolution),
     )
     if visible_points.shape[0] == 0:
@@ -1332,21 +1417,6 @@ def sample_visible_scene_points(
         "points_object": visible_points[selected].astype(np.float32),
         "semantic": visible_semantics[selected].astype(np.int64),
     }
-
-
-def _object_only_debug_points(scene: dict[str, np.ndarray], num_points: int) -> np.ndarray:
-    points = np.asarray(scene["points_object"], dtype=np.float32)
-    semantic = np.asarray(scene["semantic"], dtype=np.int64)
-    object_points = points[semantic == POINT_SEMANTIC_OBJECT]
-    if object_points.shape[0] == 0:
-        return points
-    rng = np.random.default_rng(0)
-    selected = rng.choice(
-        object_points.shape[0],
-        size=int(num_points),
-        replace=object_points.shape[0] < int(num_points),
-    )
-    return object_points[selected].astype(np.float32)
 
 
 def _make_plane_triangles(
@@ -1422,6 +1492,13 @@ def _nearest_distances(points: np.ndarray, targets: np.ndarray, *, point_chunk_s
         diff = points[start:stop, None, :] - targets[None, :, :]
         nearest_sq[start:stop] = np.min(np.sum(diff * diff, axis=2), axis=1)
     return np.sqrt(nearest_sq).astype(np.float32)
+
+
+def _bbox_center(points: np.ndarray) -> np.ndarray:
+    points = np.asarray(points, dtype=np.float32)
+    if points.ndim != 2 or points.shape[1] != 3 or points.shape[0] == 0:
+        raise ValueError(f"points must have shape (N, 3), got {points.shape}")
+    return ((points.min(axis=0) + points.max(axis=0)) * np.float32(0.5)).astype(np.float32)
 
 
 def _mano_global_orient_in_camera_frame(
@@ -1567,114 +1644,6 @@ def _load_entries_cached(cache: dict[Path, np.ndarray], grasp_path: Path) -> np.
     return entries
 
 
-def _load_source_packed_v4(source_root: Path | None) -> dict[str, Any] | None:
-    if source_root is None:
-        return None
-    root = Path(source_root).resolve()
-    dataset_path = root / "dataset.json"
-    metadata_path = root / "metadata.jsonl"
-    arrays_root = root / "arrays"
-    if not dataset_path.is_file():
-        raise FileNotFoundError(f"missing source packed v4 dataset.json: {dataset_path}")
-    if not metadata_path.is_file():
-        raise FileNotFoundError(f"missing source packed v4 metadata.jsonl: {metadata_path}")
-    metadata = json.loads(dataset_path.read_text(encoding="utf-8"))
-    if str(metadata.get("dataset_format")) not in {
-        "grasp_generator_paired_mano_packed_v4",
-        "grasp_generator_paired_mano_contact_packed_v4",
-    }:
-        raise ValueError(f"--source-packed-v4 has unsupported format: {metadata.get('dataset_format')}")
-    required_arrays = (
-        "mano_global_orient_object",
-        "mano_pose_object",
-        "mano_betas",
-        "mano_root_translation_object",
-        "hand_target",
-    )
-    arrays = {}
-    for key in required_arrays:
-        path = arrays_root / f"{key}.npy"
-        if not path.is_file():
-            raise FileNotFoundError(f"missing source packed v4 array: {path}")
-        arrays[key] = np.load(path, mmap_mode="r")
-    rows = _read_metadata_jsonl(metadata_path)
-    if len(rows) != int(metadata["num_samples"]):
-        raise ValueError(
-            f"source packed v4 metadata rows {len(rows)} do not match num_samples {metadata['num_samples']}"
-        )
-    return {
-        "root": root,
-        "metadata": metadata,
-        "metadata_rows": rows,
-        "arrays": arrays,
-    }
-
-
-def _open_source_v4_for_worker(source_root: Path | None) -> dict[str, Any] | None:
-    if source_root is None:
-        return None
-    resolved = Path(source_root).resolve()
-    cached = _WORKER_SOURCE_V4_CACHE.get(resolved)
-    if cached is None:
-        cached = _load_source_packed_v4(resolved)
-        _WORKER_SOURCE_V4_CACHE[resolved] = cached
-    return cached
-
-
-def _mano_result_from_source_v4(source_v4: dict[str, Any], spec: SampleSpec) -> ManoCacheResult:
-    if spec.source_v4_row_index is None:
-        raise ValueError("source_v4 row index is required when using --source-packed-v4")
-    row_index = int(spec.source_v4_row_index)
-    row = source_v4["metadata_rows"][row_index]
-    if str(row["object_code"]) != spec.object_code or int(row["grasp_index"]) != int(spec.grasp_index):
-        raise ValueError(
-            "source packed v4 row does not match sample spec: "
-            f"row={row_index} {row['object_code']} grasp {row['grasp_index']}, "
-            f"spec={spec.object_code} grasp {spec.grasp_index}"
-        )
-    arrays = source_v4["arrays"]
-    mano_pose = np.asarray(arrays["mano_pose_object"][row_index], dtype=np.float32).reshape(48)
-    return ManoCacheResult(
-        mano_global_orient=np.asarray(arrays["mano_global_orient_object"][row_index], dtype=np.float32).reshape(3),
-        mano_hand_pose=mano_pose[3:].astype(np.float32, copy=False),
-        mano_betas=np.asarray(arrays["mano_betas"][row_index], dtype=np.float32).reshape(10),
-        mano_root_translation=np.asarray(arrays["mano_root_translation_object"][row_index], dtype=np.float32).reshape(3),
-        force_closure_error=_optional_float(row.get("force_closure_error")),
-        fit_error=_optional_float(row.get("fit_error")),
-        mano_mapping=row.get("mano_mapping") if isinstance(row.get("mano_mapping"), dict) else None,
-    )
-
-
-def _read_metadata_jsonl(path: Path) -> list[dict[str, Any]]:
-    rows = []
-    with path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            stripped = line.strip()
-            if stripped:
-                rows.append(json.loads(stripped))
-    return rows
-
-
-def _optional_float(value: Any) -> float | None:
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        return float(value)
-    if isinstance(value, (int, float, np.integer, np.floating)):
-        return float(value)
-    if isinstance(value, str):
-        stripped = value.strip()
-        if stripped == "":
-            return None
-        return float(stripped)
-    if isinstance(value, dict):
-        for key in ("error", "value", "mean", "loss"):
-            if key in value:
-                return _optional_float(value[key])
-        return None
-    return float(value)
-
-
 def _merge_metadata_parts(results: list[BuildResult], metadata_path: Path) -> None:
     metadata_path.parent.mkdir(parents=True, exist_ok=True)
     with metadata_path.open("w", encoding="utf-8") as output:
@@ -1716,7 +1685,8 @@ def _validate_args(args: argparse.Namespace, roots: DexGraspNetRoots) -> None:
     if not roots.grasp_root.is_dir() or not roots.mesh_root.is_dir():
         raise FileNotFoundError(f"invalid DexGraspNet root: {roots.repo_root}")
     for name in (
-        "num_points",
+        "scene_num_points",
+        "object_num_points",
         "full_num_points",
         "visibility_candidate_multiplier",
         "visibility_image_resolution",
@@ -1739,6 +1709,67 @@ def _validate_args(args: argparse.Namespace, roots: DexGraspNetRoots) -> None:
         raise ValueError("contact distance parameters must be positive")
     if not (0.0 < float(args.val_object_ratio) < 1.0):
         raise ValueError("--val-object-ratio must be in (0, 1)")
+    if args.mano_cache_packed_root is not None:
+        cache_root = Path(args.mano_cache_packed_root)
+        if not cache_root.is_dir():
+            raise FileNotFoundError(f"--mano-cache-packed-root does not exist: {cache_root}")
+        arrays_root = cache_root / "arrays"
+        for key in (
+            "mano_global_orient_object",
+            "mano_pose_object",
+            "mano_betas",
+            "mano_root_translation_object",
+            "grasp_index",
+        ):
+            path = arrays_root / f"{key}.npy"
+            if not path.is_file():
+                raise FileNotFoundError(f"missing MANO cache array: {path}")
+
+
+def _validate_mano_cache_coverage(
+    cache_root: Path | None,
+    specs: list[SampleSpec],
+) -> None:
+    if cache_root is None:
+        return
+    grasp_index = np.load(Path(cache_root) / "arrays" / "grasp_index.npy", mmap_mode="r")
+    object_ranges: dict[str, tuple[int, int]] = {}
+    offset = 0
+    for grasp_path in list_grasp_files(specs[0].grasp_path.parent):
+        count = int(len(load_grasp_entries(grasp_path)))
+        object_ranges[grasp_path.stem] = (offset, count)
+        offset += count
+    if grasp_index.shape[0] < offset:
+        raise ValueError(
+            "--mano-cache-packed-root has too few rows for DexGraspNet root: "
+            f"{grasp_index.shape[0]} rows, expected at least {offset}"
+        )
+    for spec in (specs[0], specs[-1]):
+        if spec.object_code not in object_ranges:
+            raise ValueError(f"MANO cache coverage could not resolve object: {spec.object_code}")
+        object_start, object_count = object_ranges[spec.object_code]
+        if int(spec.grasp_index) >= object_count:
+            raise ValueError(
+                "MANO cache does not contain requested grasp: "
+                f"object={spec.object_code} grasp_index={spec.grasp_index} available={object_count}"
+            )
+        row_index = object_start + int(spec.grasp_index)
+        cached = int(grasp_index[row_index])
+        if cached != int(spec.grasp_index):
+            raise ValueError(
+                "MANO cache sample order mismatch: "
+                f"cache_row={row_index} expected grasp_index={spec.grasp_index}, "
+                f"got {cached}"
+            )
+
+
+def _resolve_point_count_args(args: argparse.Namespace) -> None:
+    alias = args.num_points
+    if alias is not None:
+        if args.scene_num_points == DEFAULT_SCENE_NUM_POINTS:
+            args.scene_num_points = int(alias)
+        if args.object_num_points == DEFAULT_OBJECT_NUM_POINTS:
+            args.object_num_points = int(alias)
 
 
 def _validate_smoke_output(output_root: Path) -> dict[str, Any]:
@@ -1747,27 +1778,53 @@ def _validate_smoke_output(output_root: Path) -> dict[str, Any]:
     point_scale_m = float(dataset_meta["normalization"]["point_scale_m"])
     arrays_root = output_root / "arrays"
     partial = np.load(arrays_root / "partial_points.npy", mmap_mode="r")
+    object_partial = np.load(arrays_root / "object_partial_points_camera.npy", mmap_mode="r")
+    full = np.load(arrays_root / "full_points.npy", mmap_mode="r")
     contact = np.load(arrays_root / "contact_target.npy", mmap_mode="r")
     semantic = np.load(arrays_root / "point_semantic.npy", mmap_mode="r")
     if partial.ndim != 3 or partial.shape[-1] != 3:
         raise ValueError(f"partial_points shape is invalid: {partial.shape}")
+    if object_partial.ndim != 3 or object_partial.shape[-1] != 3:
+        raise ValueError(f"object_partial_points_camera shape is invalid: {object_partial.shape}")
+    if full.ndim != 3 or full.shape[-1] != 3:
+        raise ValueError(f"full_points shape is invalid: {full.shape}")
     if contact.shape != partial.shape[:2]:
         raise ValueError("contact_target shape does not match partial_points")
     if semantic.shape != partial.shape[:2]:
         raise ValueError("point_semantic shape does not match partial_points")
     raw = np.asarray(partial[:]) * np.float32(point_scale_m)
+    object_raw = np.asarray(object_partial[:]) * np.float32(point_scale_m)
+    full_raw = np.asarray(full[:]) * np.float32(point_scale_m)
     norms = np.linalg.norm(raw.reshape(-1, 3), axis=1)
+    object_norms = np.linalg.norm(object_raw.reshape(-1, 3), axis=1)
+    full_norms = np.linalg.norm(full_raw.reshape(-1, 3), axis=1)
     object_ratio = np.mean(np.asarray(semantic[:]) == POINT_SEMANTIC_OBJECT, axis=1)
+    object_unique_ratio = np.asarray(
+        [
+            np.unique(np.round(points, decimals=6), axis=0).shape[0] / max(points.shape[0], 1)
+            for points in object_raw
+        ],
+        dtype=np.float32,
+    )
     summary = {
         "sample_count": int(partial.shape[0]),
         "partial_shape": list(partial.shape),
+        "object_partial_shape": list(object_partial.shape),
+        "full_shape": list(full.shape),
         "raw_norm_mean_m": float(norms.mean()),
         "raw_norm_max_m": float(norms.max()),
+        "object_partial_raw_norm_mean_m": float(object_norms.mean()),
+        "object_partial_raw_norm_max_m": float(object_norms.max()),
+        "full_raw_norm_mean_m": float(full_norms.mean()),
+        "full_raw_norm_max_m": float(full_norms.max()),
         "contact_max": float(np.max(contact[:])),
         "contact_mean": float(np.mean(contact[:])),
         "object_ratio_mean": float(object_ratio.mean()),
         "object_ratio_min": float(object_ratio.min()),
         "object_ratio_max": float(object_ratio.max()),
+        "object_partial_unique_ratio_mean": float(object_unique_ratio.mean()),
+        "object_partial_unique_ratio_min": float(object_unique_ratio.min()),
+        "object_partial_unique_ratio_max": float(object_unique_ratio.max()),
     }
     write_json(Path(output_root) / "smoke_validation.json", summary)
     return summary

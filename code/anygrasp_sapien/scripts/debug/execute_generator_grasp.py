@@ -206,7 +206,11 @@ def main() -> None:
         )
         pointcloud_stats = _pointcloud_stats(pointcloud.raw_points)
         normalized_pointcloud_stats = _pointcloud_stats(pointcloud.normalized_points)
-        generated = runtime.run(pointcloud.normalized_points)
+        object_center_generator = _bbox_center(pointcloud.raw_points)
+        generated = runtime.run(
+            pointcloud.normalized_points,
+            object_center=object_center_generator,
+        )
         if generated.contact_scores is None:
             raise RuntimeError("contact checkpoint did not produce contact scores")
         robot_spec = hand_adapter.create_spec(args.hand_assets_root)
@@ -272,6 +276,10 @@ def main() -> None:
             "point_count": int(pointcloud.raw_points.shape[0]),
             "pointcloud_raw_stats": pointcloud_stats,
             "pointcloud_normalized_stats": normalized_pointcloud_stats,
+            "object_center_generator_raw": object_center_generator.astype(float).tolist(),
+            "object_center_generator_normalized": runtime.normalizer.normalize_points(
+                object_center_generator
+            ).astype(float).tolist(),
             "runtime": generated.metadata,
             "mano": {
                 "wrist_translation": generated.wrist_translation.astype(float).tolist(),
@@ -364,6 +372,13 @@ def _world_point_to_camera_cv(extrinsic_cv: np.ndarray, point_world: np.ndarray)
     extrinsic_cv = np.asarray(extrinsic_cv, dtype=np.float32).reshape(3, 4)
     point_world = np.asarray(point_world, dtype=np.float32).reshape(3)
     return (extrinsic_cv[:3, :3] @ point_world + extrinsic_cv[:3, 3]).astype(np.float32)
+
+
+def _bbox_center(points: np.ndarray) -> np.ndarray:
+    points = np.asarray(points, dtype=np.float32)
+    if points.ndim != 2 or points.shape[1] != 3 or points.shape[0] == 0:
+        raise ValueError(f"points must have shape (N, 3), got {points.shape}")
+    return ((points.min(axis=0) + points.max(axis=0)) * np.float32(0.5)).astype(np.float32)
 
 
 def _wrist_from_camera_transform(env, frame) -> np.ndarray:

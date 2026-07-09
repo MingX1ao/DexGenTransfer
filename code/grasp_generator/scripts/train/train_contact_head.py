@@ -17,6 +17,10 @@ from tqdm import tqdm
 
 from grasp_generator.datasets import PackedDexGraspNetManoDataset
 from grasp_generator.models import ContactMapHead, GraspGeneratorModel
+from grasp_generator.scripts.train.train_grasp_generator import (
+    apply_partial_points_source,
+    apply_point_translation_normalization,
+)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -80,6 +84,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("auto", "target_film", "full_feature_only"),
         default="auto",
     )
+    parser.add_argument(
+        "--point-translation-normalization",
+        choices=("auto", "none", "object_partial_bbox"),
+        default="auto",
+        help="Point translation contract. auto follows the backbone checkpoint.",
+    )
+    parser.add_argument(
+        "--partial-points-source",
+        choices=("auto", "scene", "object"),
+        default="auto",
+        help="Partial point source contract. auto follows the backbone checkpoint.",
+    )
     parser.add_argument("--no-progress", action="store_true")
     return parser
 
@@ -117,16 +133,31 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
     np.random.seed(int(args.seed) + rank)
     _configure_torch_runtime(device)
 
+    checkpoint = torch.load(args.backbone_checkpoint, map_location=device, weights_only=False)
+    point_translation_normalization = _resolve_point_translation_normalization(
+        checkpoint,
+        requested=str(args.point_translation_normalization),
+    )
+    partial_points_source = _resolve_partial_points_source(
+        checkpoint,
+        requested=str(args.partial_points_source),
+    )
+    include_debug_fields = (
+        point_translation_normalization == "object_partial_bbox"
+        or partial_points_source == "object"
+    )
     train_dataset = PackedDexGraspNetManoDataset(
         args.packed_root,
         max_samples=args.max_samples,
         include_contact_fields=True,
+        include_debug_fields=include_debug_fields,
         split="train",
     )
     val_dataset = PackedDexGraspNetManoDataset(
         args.packed_root,
         max_samples=args.max_samples,
         include_contact_fields=True,
+        include_debug_fields=include_debug_fields,
         split="val",
     )
     train_sampler = None
@@ -170,7 +201,6 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
         **loader_kwargs,
     )
 
-    checkpoint = torch.load(args.backbone_checkpoint, map_location=device, weights_only=False)
     posterior_conditioning = _resolve_posterior_conditioning(
         checkpoint,
         requested=str(args.posterior_conditioning),
@@ -208,6 +238,8 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
             {
                 **vars(args),
                 "normalization": train_dataset.normalizer.config(),
+                "partial_points_source": partial_points_source,
+                "point_translation_normalization": point_translation_normalization,
                 "distributed": distributed,
                 "rank": rank,
                 "world_size": world_size,
@@ -239,6 +271,8 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
             distributed=distributed,
             no_progress=bool(args.no_progress) or rank != 0,
             desc="train",
+            partial_points_source=partial_points_source,
+            point_translation_normalization=point_translation_normalization,
         )
         _barrier(device)
         val_metrics = _run_epoch(
@@ -256,6 +290,8 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
             distributed=distributed,
             no_progress=bool(args.no_progress) or rank != 0,
             desc="val",
+            partial_points_source=partial_points_source,
+            point_translation_normalization=point_translation_normalization,
         )
         metrics = {
             "epoch": int(epoch),
@@ -276,6 +312,8 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
                 normalization=train_dataset.metadata["normalization"],
                 target_normalization=checkpoint.get("target_normalization"),
                 posterior_conditioning=posterior_conditioning,
+                partial_points_source=partial_points_source,
+                point_translation_normalization=point_translation_normalization,
             )
             torch.save(checkpoint_payload, latest_path)
             selection = float(metrics["val_heatmap_correlation"]) + float(metrics["val_topk_recall"])
@@ -324,6 +362,8 @@ def _run_epoch(
     distributed: bool,
     no_progress: bool,
     desc: str,
+    partial_points_source: str,
+    point_translation_normalization: str,
 ) -> dict[str, float]:
     head.train(train)
     stats = MetricAccumulator()
@@ -331,6 +371,17 @@ def _run_epoch(
     context = torch.enable_grad() if train else torch.no_grad()
     with context:
         for batch in iterator:
+            apply_partial_points_source(
+                batch,
+                args=argparse.Namespace(partial_points_source=partial_points_source),
+            )
+            if point_translation_normalization != "none":
+                apply_point_translation_normalization(
+                    batch,
+                    args=argparse.Namespace(
+                        point_translation_normalization=point_translation_normalization,
+                    ),
+                )
             partial_points = batch["partial_points"].to(device, non_blocking=True)
             target = batch["contact_target"].to(device, non_blocking=True)
             distance = batch.get("contact_distance_m")
@@ -438,6 +489,36 @@ def _resolve_posterior_conditioning(checkpoint: dict[str, Any], *, requested: st
     return "target_film"
 
 
+def _resolve_point_translation_normalization(checkpoint: dict[str, Any], *, requested: str) -> str:
+    allowed = {"none", "object_partial_bbox"}
+    if requested != "auto":
+        if requested not in allowed:
+            raise ValueError(
+                "point_translation_normalization must be auto, none, or object_partial_bbox"
+            )
+        return requested
+    args = checkpoint.get("args", {})
+    if isinstance(args, dict):
+        value = args.get("point_translation_normalization")
+        if value in allowed:
+            return str(value)
+    return "none"
+
+
+def _resolve_partial_points_source(checkpoint: dict[str, Any], *, requested: str) -> str:
+    allowed = {"scene", "object"}
+    if requested != "auto":
+        if requested not in allowed:
+            raise ValueError("partial_points_source must be auto, scene, or object")
+        return requested
+    args = checkpoint.get("args", {})
+    if isinstance(args, dict):
+        value = args.get("partial_points_source")
+        if value in allowed:
+            return str(value)
+    return "scene"
+
+
 def _make_checkpoint(
     *,
     head: ContactMapHead,
@@ -448,11 +529,16 @@ def _make_checkpoint(
     normalization: dict[str, float],
     target_normalization: dict[str, Any] | None,
     posterior_conditioning: str,
+    partial_points_source: str,
+    point_translation_normalization: str,
 ) -> dict[str, Any]:
+    stored_args = dict(vars(args))
+    stored_args["partial_points_source"] = str(partial_points_source)
+    stored_args["point_translation_normalization"] = str(point_translation_normalization)
     payload = {
         "contact_head_state_dict": head.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
-        "args": vars(args),
+        "args": stored_args,
         "normalization": normalization,
         "epoch": epoch,
         "metrics": metrics,
@@ -460,6 +546,8 @@ def _make_checkpoint(
         "backbone_checkpoint": args.backbone_checkpoint.as_posix(),
         "backbone_class": "grasp_generator.models.GraspGeneratorModel",
         "posterior_conditioning": posterior_conditioning,
+        "partial_points_source": str(partial_points_source),
+        "point_translation_normalization": str(point_translation_normalization),
         "contact_head_config": {
             "hidden_dim": int(args.hidden_dim),
             "num_layers": int(args.num_layers),

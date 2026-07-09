@@ -23,6 +23,7 @@ FLOAT_KEYS = (
 )
 INT_KEYS = ("grasp_index",)
 SPLIT_NAMES = ("train", "val")
+SEMANTIC_INT_KEYS = ("point_semantic",)
 CONTACT_FLOAT_KEYS = (
     "contact_target",
     "contact_distance_m",
@@ -30,12 +31,22 @@ CONTACT_FLOAT_KEYS = (
 )
 DEBUG_FLOAT_KEYS = (
     "partial_points_object",
+    "object_partial_points_camera",
     "full_points_object",
     "object_T_gripper",
     "gripper_T_wrist",
     "object_T_wrist",
+    "object_T_camera",
+    "camera_T_object",
+    "wrist_T_camera",
+    "object_partial_center_camera",
+    "full_object_center_camera",
     "view_origin_object",
+    "camera_origin_object",
     "approach_direction_object",
+    "camera_forward_object",
+    "plane_center_object",
+    "plane_normal_object",
     "camera_offset_m",
     "view_jitter_rotvec",
     "mano_global_orient_object",
@@ -191,6 +202,7 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
         include_metadata: bool = False,
         include_debug_fields: bool = False,
         include_contact_fields: bool = False,
+        include_semantic_fields: bool = False,
         split: str | None = None,
     ) -> None:
         self.dataset_root = Path(dataset_root)
@@ -199,6 +211,7 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
             "grasp_generator_paired_mano_packed_v4",
             "grasp_generator_paired_mano_contact_packed_v4",
             "grasp_generator_paired_mano_wrist_scene_contact_packed_v5",
+            "grasp_generator_paired_mano_wrist_scene_contact_packed_v6",
         }
         if str(self.metadata["dataset_format"]) not in supported_formats:
             raise ValueError(f"unsupported packed dataset: {self.metadata['dataset_format']}")
@@ -224,9 +237,10 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
                 f"dataset split has no samples: root={self.dataset_root}, split={self.split}"
             )
         self._length = total
-        self.include_metadata = bool(include_metadata or include_debug_fields)
+        self.include_metadata = bool(include_metadata)
         self.include_debug_fields = bool(include_debug_fields)
         self.include_contact_fields = bool(include_contact_fields)
+        self.include_semantic_fields = bool(include_semantic_fields)
         self._arrays: dict[str, np.ndarray] | None = None
         self._rows: list[dict[str, Any]] | None = None
 
@@ -262,6 +276,13 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
             for key in CONTACT_FLOAT_KEYS:
                 if key in arrays:
                     sample[key] = _float_tensor(arrays[key][row_index])
+        if self.include_semantic_fields:
+            for key in SEMANTIC_INT_KEYS:
+                if key in arrays:
+                    sample[key] = torch.as_tensor(
+                        np.array(arrays[key][row_index], dtype=np.int64, copy=True),
+                        dtype=torch.long,
+                    )
         if self.include_metadata:
             row = self._load_metadata_rows()[row_index]
             sample.update(
@@ -328,6 +349,13 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
                     arrays[key] = np.load(path, mmap_mode="r")
                 elif key == "contact_target":
                     raise FileNotFoundError(f"missing contact packed array: {path}")
+        if self.include_semantic_fields:
+            for key in SEMANTIC_INT_KEYS:
+                path = arrays_root / f"{key}.npy"
+                if path.is_file():
+                    arrays[key] = np.load(path, mmap_mode="r")
+                else:
+                    raise FileNotFoundError(f"missing semantic packed array: {path}")
         if self.include_debug_fields:
             for key in DEBUG_FLOAT_KEYS:
                 path = arrays_root / f"{key}.npy"
