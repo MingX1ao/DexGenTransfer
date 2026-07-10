@@ -143,6 +143,29 @@ for a simple pre-grasp, descend, close, and lift sequence.
   --fps 20
 ```
 
+To use DexGraspNet meshes without modifying RoboDex source, select the external
+environment registered by this package:
+
+```bash
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/debug/execute_grasp.py \
+  --dataset dexgraspnet \
+  --obj-id 0 \
+  --seed 0 \
+  --output-dir outputs/anygrasp_sapien/execute_grasp_dexgraspnet_obj0 \
+  --max-attempts 1 \
+  --steps-per-phase 30 \
+  --fps 20
+```
+
+DexGraspNet `obj-id` is the index into the sorted directories under
+`data/githubRepo/DexGraspNet/meshdata`. The loader expects each object to have
+`coacd/decomposed.obj` for visual geometry and `coacd/coacd_convex_piece_*.obj`
+for collision geometry. Use `--dexgraspnet-mesh-root` to point at another
+compatible mesh root and `--dexgraspnet-mesh-scale` if the mesh scale needs
+adjustment. The default DexGraspNet scale is `0.1`, matching the scale range
+used by DexGraspNet's own grasp-generation code.
+
 Expected outputs:
 
 ```text
@@ -182,6 +205,12 @@ AnyGrasp, and execute the next candidate in the top-k list. The default sensor
 resolution is 640x480 for the wrist policy camera, top/base debug camera, and
 side debug camera. `side_camera` is parallel to the table and is only used for
 videos and overlay images, not as policy input.
+
+If the Panda TCP needs to execute lower than the AnyGrasp center, use a small
+negative world-z offset, for example `--grasp-world-z-offset-m -0.02`. For
+calibration along the predicted gripper approach axis instead, use
+`--grasp-approach-offset-m`; positive values move along the executed TCP local
+z/AnyGrasp approach direction.
 
 Retry behavior can be tuned with:
 

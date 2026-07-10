@@ -12,7 +12,7 @@ if str(PACKAGE_PARENT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_PARENT))
 
 from anygrasp_sapien.control.panda_execute import execute_anygrasp_pose_grasp
-from anygrasp_sapien.debug.export import save_rgb_image, save_rgbd_images, write_json
+from anygrasp_sapien.debug.export import save_pointcloud_debug, save_rgb_image, save_rgbd_images, write_json
 from anygrasp_sapien.debug.grasp_render import draw_grasp_overlay
 from anygrasp_sapien.debug.video import save_mp4
 from anygrasp_sapien.inference.anygrasp_runner import AnyGraspRunner
@@ -33,6 +33,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--robodex-root", default="data/githubRepo/RoboDex")
     parser.add_argument("--anygrasp-sdk-root", default="data/githubRepo/anygrasp_sdk/grasp_detection")
     parser.add_argument("--checkpoint-path", default="data/githubRepo/anygrasp_sdk/grasp_detection/log/checkpoint_detection.pth")
+    parser.add_argument("--dataset", choices=["ycb", "dexgraspnet"], default="ycb")
+    parser.add_argument("--dexgraspnet-mesh-root", default="data/githubRepo/DexGraspNet/meshdata")
+    parser.add_argument("--dexgraspnet-mesh-scale", type=float, default=0.1)
     parser.add_argument("--env-id", default="PickSpecificSingleYCB-v1")
     parser.add_argument("--robot-uid", default="panda_wristcam")
     parser.add_argument("--obj-id", type=int, default=2)
@@ -49,6 +52,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--workspace-radius-xy-m", type=float, default=0.18)
     parser.add_argument("--workspace-radius-z-m", type=float, default=0.25)
     parser.add_argument("--steps-per-phase", type=int, default=50)
+    parser.add_argument("--grasp-world-z-offset-m", type=float, default=-0.02)
+    parser.add_argument("--grasp-approach-offset-m", type=float, default=0.0)
     parser.add_argument("--max-attempts", type=int, default=1)
     parser.add_argument("--candidate-top-k", type=int, default=10)
     parser.add_argument("--fps", type=int, default=20)
@@ -62,10 +67,15 @@ def main() -> None:
     if args.candidate_top_k < 1:
         raise ValueError("--candidate-top-k must be >= 1.")
     robodex_root = add_robodex_to_path(args.robodex_root)
+    env_id = args.env_id
+    if args.dataset == "dexgraspnet" and env_id == "PickSpecificSingleYCB-v1":
+        env_id = "AnyGraspDexGraspNetPick-v1"
     env = make_grasping_env(
-        args.env_id,
+        env_id,
         args.obj_id,
         robot_uids=args.robot_uid,
+        dexgraspnet_mesh_root=args.dexgraspnet_mesh_root,
+        dexgraspnet_mesh_scale=args.dexgraspnet_mesh_scale,
         head_camera_eye=tuple(args.head_camera_eye),
         head_camera_target=tuple(args.head_camera_target),
         camera_width=args.camera_width,
@@ -129,6 +139,9 @@ def main() -> None:
                         "candidate_top_k": int(args.candidate_top_k),
                     }
                 )
+                if first_grasps is None:
+                    first_grasps = grasps[:]
+                final_object_center_world = object_center_world
                 break
             if first_grasps is None:
                 first_grasps = grasps[:]
@@ -157,6 +170,8 @@ def main() -> None:
                 list(args.video_cameras),
                 tcp_rotation_world=tcp_rotation_world,
                 steps_per_phase=args.steps_per_phase,
+                grasp_world_z_offset_m=args.grasp_world_z_offset_m,
+                grasp_approach_offset_m=args.grasp_approach_offset_m,
             )
             _extend_frames(frames_by_camera, result.frames_by_camera)
             success = bool(result.is_grasping_after_lift)
@@ -172,6 +187,12 @@ def main() -> None:
                     "top_grasp_width": float(top.width),
                     "grasp_center_cam": grasp_center_cam.astype(float).tolist(),
                     "grasp_center_world": grasp_center_world.astype(float).tolist(),
+                    "executed_grasp_center_world": _offset_grasp_center(
+                        grasp_center_world,
+                        tcp_rotation_world,
+                        args.grasp_world_z_offset_m,
+                        args.grasp_approach_offset_m,
+                    ).astype(float).tolist(),
                     "object_center_world": object_center_world.astype(float).tolist(),
                     "initial_object_height": result.initial_object_height,
                     "final_object_height": result.final_object_height,
@@ -201,12 +222,57 @@ def main() -> None:
 
         final_frame = extract_base_camera_rgbd(env.unwrapped.get_obs(), args.policy_camera)
         if final_result is None or final_top is None:
-            raise RuntimeError("AnyGrasp produced no executable grasp candidates.")
+            summary = {
+                "status": "no_grasp_candidates",
+                "task_success": False,
+                "dataset": args.dataset,
+                "env_id": env_id,
+                "robot_uid": args.robot_uid,
+                "obj_id": args.obj_id,
+                "seed": args.seed,
+                "policy_camera": args.policy_camera,
+                "video_cameras": list(args.video_cameras),
+                "camera_width": int(args.camera_width),
+                "camera_height": int(args.camera_height),
+                "robodex_root": str(robodex_root),
+                "dexgraspnet_mesh_root": str(Path(args.dexgraspnet_mesh_root).expanduser().resolve())
+                if args.dataset == "dexgraspnet"
+                else None,
+                "dexgraspnet_mesh_scale": float(args.dexgraspnet_mesh_scale)
+                if args.dataset == "dexgraspnet"
+                else None,
+                "object_model_id": str(env.unwrapped.available_model_ids[0]),
+                "object_center_world_initial": None
+                if final_object_center_world is None
+                else final_object_center_world.astype(float).tolist(),
+                "steps_per_phase": args.steps_per_phase,
+                "max_attempts": args.max_attempts,
+                "retry_mode": "reset",
+                "candidate_top_k": args.candidate_top_k,
+                "attempt_count": len(attempt_records),
+                "attempts": attempt_records,
+                "controller": "pd_ee_pose",
+                "execution_strategy": "anygrasp_reset_retry_next_candidate",
+                "grasp_world_z_offset_m": float(args.grasp_world_z_offset_m),
+                "grasp_approach_offset_m": float(args.grasp_approach_offset_m),
+            }
+            save_rgbd_images(final_frame, output_dir, summary)
+            if first_frame is not None and first_grasps is not None:
+                draw_grasp_overlay(first_frame, first_grasps, output_dir / "grasp_overlay_initial.png", max_grasps=10)
+            if initial_top_frame is not None:
+                save_rgb_image(initial_top_frame, output_dir / "rgb_top.png")
+            if initial_side_frame is not None:
+                save_rgb_image(initial_side_frame, output_dir / "rgb_side.png")
+            if "points_cam" in locals() and "colors" in locals():
+                save_pointcloud_debug(output_dir, points_cam, colors)
+            print(f"saved {output_dir}")
+            return
         task_success = bool(final_result.is_grasping_after_lift)
         summary = {
             "status": "success" if task_success else "failed_grasp",
             "task_success": task_success,
-            "env_id": args.env_id,
+            "dataset": args.dataset,
+            "env_id": env_id,
             "robot_uid": args.robot_uid,
             "obj_id": args.obj_id,
             "seed": args.seed,
@@ -215,11 +281,23 @@ def main() -> None:
             "camera_width": int(args.camera_width),
             "camera_height": int(args.camera_height),
             "robodex_root": str(robodex_root),
+            "dexgraspnet_mesh_root": str(Path(args.dexgraspnet_mesh_root).expanduser().resolve())
+            if args.dataset == "dexgraspnet"
+            else None,
+            "dexgraspnet_mesh_scale": float(args.dexgraspnet_mesh_scale)
+            if args.dataset == "dexgraspnet"
+            else None,
             "object_model_id": str(env.unwrapped.available_model_ids[0]),
             "top_grasp_score": float(final_top.score),
             "top_grasp_width": float(final_top.width),
             "grasp_center_cam": final_grasp_center_cam.astype(float).tolist(),
             "grasp_center_world": final_grasp_center_world.astype(float).tolist(),
+            "executed_grasp_center_world": _offset_grasp_center(
+                final_grasp_center_world,
+                final_tcp_rotation_world,
+                args.grasp_world_z_offset_m,
+                args.grasp_approach_offset_m,
+            ).astype(float).tolist(),
             "grasp_rotation_world": final_grasp_rotation_world.astype(float).tolist(),
             "tcp_rotation_world": final_tcp_rotation_world.astype(float).tolist(),
             "used_anygrasp_orientation_for_control": True,
@@ -240,6 +318,8 @@ def main() -> None:
             "attempts": attempt_records,
             "controller": "pd_ee_pose",
             "execution_strategy": "anygrasp_reset_retry_next_candidate",
+            "grasp_world_z_offset_m": float(args.grasp_world_z_offset_m),
+            "grasp_approach_offset_m": float(args.grasp_approach_offset_m),
         }
 
         save_rgbd_images(final_frame, output_dir, summary)
@@ -270,6 +350,17 @@ def _extend_frames(
 ) -> None:
     for camera_name, frames in source.items():
         target.setdefault(camera_name, []).extend(frames)
+
+
+def _offset_grasp_center(
+    grasp_center_world: np.ndarray,
+    tcp_rotation_world: np.ndarray,
+    world_z_offset_m: float,
+    approach_offset_m: float,
+) -> np.ndarray:
+    offset = np.array([0.0, 0.0, world_z_offset_m], dtype=np.float32)
+    offset += tcp_rotation_world[:, 2].astype(np.float32) * np.float32(approach_offset_m)
+    return grasp_center_world.astype(np.float32) + offset
 
 
 if __name__ == "__main__":

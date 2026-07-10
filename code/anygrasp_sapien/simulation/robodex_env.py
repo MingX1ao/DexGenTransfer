@@ -18,6 +18,8 @@ def make_grasping_env(
     env_id: str,
     obj_id: int,
     robot_uids: str = "panda_wristcam",
+    dexgraspnet_mesh_root: str | Path | None = None,
+    dexgraspnet_mesh_scale: float = 0.1,
     head_camera_eye: tuple[float, float, float] | None = None,
     head_camera_target: tuple[float, float, float] | None = None,
     camera_width: int | None = None,
@@ -34,6 +36,15 @@ def make_grasping_env(
     from mani_skill.sensors.camera import CameraConfig
     from mani_skill.utils import sapien_utils
     import numpy as np
+
+    env_kwargs = {}
+    if str(env_id) == "AnyGraspDexGraspNetPick-v1":
+        from anygrasp_sapien.simulation.dexgraspnet_env import register_dexgraspnet_env
+
+        register_dexgraspnet_env()
+        if dexgraspnet_mesh_root is not None:
+            env_kwargs["dexgraspnet_mesh_root"] = str(dexgraspnet_mesh_root)
+        env_kwargs["dexgraspnet_mesh_scale"] = float(dexgraspnet_mesh_scale)
 
     if dexhand_arm_init_qpos is not None:
         _override_single_dexhand_arm_init_qpos(robot_uids, dexhand_arm_init_qpos)
@@ -97,6 +108,7 @@ def make_grasping_env(
         render_mode=render_mode,
         obj_id=obj_id,
         robot_uids=robot_uids,
+        **env_kwargs,
     )
 
 
