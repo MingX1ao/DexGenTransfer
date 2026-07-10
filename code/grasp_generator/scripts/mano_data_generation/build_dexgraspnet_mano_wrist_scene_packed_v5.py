@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 import numpy as np
 from numpy.lib.format import open_memmap
+from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 from tqdm import tqdm
 
@@ -498,7 +499,7 @@ _WORKER_RETARGETER_CACHE: dict[tuple[Any, ...], ShadowHandToManoRetargeter] = {}
 _WORKER_MANO_MODEL_CACHE: dict[tuple[Any, ...], ManoModel] = {}
 _WORKER_SURFACE_SAMPLER_CACHE: dict[tuple[Any, ...], Any] = {}
 _WORKER_MANO_CACHE_ARRAYS: dict[Path, dict[str, np.ndarray]] = {}
-_WORKER_MANO_CACHE_INDEX: dict[tuple[Path, Path], dict[str, tuple[int, int]]] = {}
+_WORKER_MANO_CACHE_INDEX: dict[Path, dict[tuple[str, int], int]] = {}
 
 
 def _collect_specs(
@@ -959,34 +960,33 @@ def _resolve_cached_mano_row(
     candidate = int(spec.sample_index)
     if candidate < int(arrays["grasp_index"].shape[0]):
         if int(arrays["grasp_index"][candidate]) == int(spec.grasp_index):
-            row_object, _ = _cached_mano_index(job)[spec.object_code]
-            if row_object <= candidate:
-                return candidate
-    object_start, object_count = _cached_mano_index(job)[spec.object_code]
-    if int(spec.grasp_index) >= object_count:
+            return candidate
+    key = (spec.object_code, int(spec.grasp_index))
+    row = _cached_mano_index(job).get(key)
+    if row is None:
         raise ValueError(
             "MANO cache does not contain requested grasp: "
-            f"object={spec.object_code} grasp_index={spec.grasp_index} "
-            f"available={object_count}"
+            f"object={spec.object_code} grasp_index={spec.grasp_index}"
         )
-    return int(object_start + int(spec.grasp_index))
+    return int(row)
 
 
-def _cached_mano_index(job: BuildJob) -> dict[str, tuple[int, int]]:
+def _cached_mano_index(job: BuildJob) -> dict[tuple[str, int], int]:
     if job.mano_cache_packed_root is None:
         raise RuntimeError("MANO cache root is not configured")
-    key = (job.mano_cache_packed_root.resolve(), job.roots.repo_root.resolve())
-    cached = _WORKER_MANO_CACHE_INDEX.get(key)
+    cache_root = job.mano_cache_packed_root.resolve()
+    cached = _WORKER_MANO_CACHE_INDEX.get(cache_root)
     if cached is not None:
         return cached
-    index: dict[str, tuple[int, int]] = {}
+    index: dict[tuple[str, int], int] = {}
     offset = 0
     for grasp_path in list_grasp_files(job.roots.grasp_root):
         object_code = grasp_path.stem
         count = int(len(load_grasp_entries(grasp_path)))
-        index[object_code] = (offset, count)
+        for grasp_index in range(count):
+            index[(object_code, grasp_index)] = offset + grasp_index
         offset += count
-    _WORKER_MANO_CACHE_INDEX[key] = index
+    _WORKER_MANO_CACHE_INDEX[cache_root] = index
     return index
 
 
@@ -1484,14 +1484,15 @@ def _deterministic_face_counts(areas: np.ndarray, sample_count: int) -> np.ndarr
 
 
 def _nearest_distances(points: np.ndarray, targets: np.ndarray, *, point_chunk_size: int) -> np.ndarray:
+    del point_chunk_size
     points = np.asarray(points, dtype=np.float32)
     targets = np.asarray(targets, dtype=np.float32)
-    nearest_sq = np.full((points.shape[0],), np.inf, dtype=np.float32)
-    for start in range(0, points.shape[0], point_chunk_size):
-        stop = min(start + point_chunk_size, points.shape[0])
-        diff = points[start:stop, None, :] - targets[None, :, :]
-        nearest_sq[start:stop] = np.min(np.sum(diff * diff, axis=2), axis=1)
-    return np.sqrt(nearest_sq).astype(np.float32)
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError(f"points must have shape (N, 3), got {points.shape}")
+    if targets.ndim != 2 or targets.shape[1] != 3 or targets.shape[0] == 0:
+        raise ValueError(f"targets must have shape (M, 3) with M > 0, got {targets.shape}")
+    distances, _ = cKDTree(targets).query(points, k=1, workers=1)
+    return np.asarray(distances, dtype=np.float32)
 
 
 def _bbox_center(points: np.ndarray) -> np.ndarray:
@@ -1732,37 +1733,14 @@ def _validate_mano_cache_coverage(
 ) -> None:
     if cache_root is None:
         return
-    grasp_index = np.load(Path(cache_root) / "arrays" / "grasp_index.npy", mmap_mode="r")
-    object_ranges: dict[str, tuple[int, int]] = {}
-    offset = 0
-    for grasp_path in list_grasp_files(specs[0].grasp_path.parent):
-        count = int(len(load_grasp_entries(grasp_path)))
-        object_ranges[grasp_path.stem] = (offset, count)
-        offset += count
-    if grasp_index.shape[0] < offset:
+    cache_root = Path(cache_root)
+    grasp_index_array = np.load(cache_root / "arrays" / "grasp_index.npy", mmap_mode="r")
+    max_sample_index = max(int(spec.sample_index) for spec in specs)
+    if max_sample_index >= int(grasp_index_array.shape[0]):
         raise ValueError(
-            "--mano-cache-packed-root has too few rows for DexGraspNet root: "
-            f"{grasp_index.shape[0]} rows, expected at least {offset}"
+            "--mano-cache-packed-root has too few rows for selected samples: "
+            f"rows={grasp_index_array.shape[0]}, max_sample_index={max_sample_index}"
         )
-    for spec in (specs[0], specs[-1]):
-        if spec.object_code not in object_ranges:
-            raise ValueError(f"MANO cache coverage could not resolve object: {spec.object_code}")
-        object_start, object_count = object_ranges[spec.object_code]
-        if int(spec.grasp_index) >= object_count:
-            raise ValueError(
-                "MANO cache does not contain requested grasp: "
-                f"object={spec.object_code} grasp_index={spec.grasp_index} available={object_count}"
-            )
-        row_index = object_start + int(spec.grasp_index)
-        cached = int(grasp_index[row_index])
-        if cached != int(spec.grasp_index):
-            raise ValueError(
-                "MANO cache sample order mismatch: "
-                f"cache_row={row_index} expected grasp_index={spec.grasp_index}, "
-                f"got {cached}"
-            )
-
-
 def _resolve_point_count_args(args: argparse.Namespace) -> None:
     alias = args.num_points
     if alias is not None:

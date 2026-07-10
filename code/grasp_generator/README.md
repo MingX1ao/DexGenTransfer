@@ -108,6 +108,9 @@ wrist-camera setup is `--wrist-axis z`. V6 can either retarget MANO from raw
 DexGraspNet or reuse object-frame MANO arrays from a packed v4 cache with
 `--mano-cache-packed-root`; wrist-camera scene sampling, dense object partial
 sampling, full object sampling, and contact labels are still regenerated.
+The cache path skips the slow Shadow-to-MANO fitting, but full builds can still
+be dominated by visible-scene sampling and point-to-MANO contact distance
+computation.
 `point_semantic.npy` is saved for segmentation/debug supervision; the raw scene
 input remains the unsegmented `partial_points` cloud. The builder stores raw
 camera-frame coordinates. Runtime-like training applies translation
