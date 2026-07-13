@@ -203,6 +203,7 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
         include_debug_fields: bool = False,
         include_contact_fields: bool = False,
         include_semantic_fields: bool = False,
+        segmentation_cache_root: str | Path | None = None,
         split: str | None = None,
     ) -> None:
         self.dataset_root = Path(dataset_root)
@@ -241,7 +242,12 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
         self.include_debug_fields = bool(include_debug_fields)
         self.include_contact_fields = bool(include_contact_fields)
         self.include_semantic_fields = bool(include_semantic_fields)
+        self.segmentation_cache_root = (
+            Path(segmentation_cache_root) if segmentation_cache_root is not None else None
+        )
+        self._segmentation_cache_metadata = self._validate_segmentation_cache(total_rows)
         self._arrays: dict[str, np.ndarray] | None = None
+        self._segmentation_cache_arrays: dict[str, np.ndarray] | None = None
         self._rows: list[dict[str, Any]] | None = None
 
     def __len__(self) -> int:
@@ -254,9 +260,18 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
             raise IndexError(index)
         row_index = int(self._indices[index])
         arrays = self._load_arrays()
+        if self.segmentation_cache_root is None:
+            partial_points = _float_tensor(arrays["partial_points"][row_index])
+            segmentation_object_center = None
+        else:
+            cache_arrays = self._load_segmentation_cache_arrays()
+            partial_points = _float_tensor(cache_arrays["object_points"][row_index])
+            segmentation_object_center = _float_tensor(
+                cache_arrays["object_center"][row_index]
+            )
         sample = {
             "dataset_index": row_index,
-            "partial_points": _float_tensor(arrays["partial_points"][row_index]),
+            "partial_points": partial_points,
             "full_points": _float_tensor(arrays["full_points"][row_index]),
             "wrist_translation": _float_tensor(arrays["wrist_translation"][row_index]),
             "mano_orient": _float_tensor(arrays["mano_orient"][row_index]),
@@ -268,6 +283,8 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
             "scale": _float_tensor(arrays["scale"][row_index]),
             "grasp_index": int(arrays["grasp_index"][row_index]),
         }
+        if segmentation_object_center is not None:
+            sample["segmentation_object_center"] = segmentation_object_center
         if "split_id" in arrays:
             split_id = int(arrays["split_id"][row_index])
             sample["split"] = SPLIT_NAMES[split_id]
@@ -399,6 +416,53 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
             )
         self._rows = rows
         return rows
+
+    def _validate_segmentation_cache(self, total_rows: int) -> dict[str, Any] | None:
+        if self.segmentation_cache_root is None:
+            return None
+        metadata = _read_json(self.segmentation_cache_root / "cache.json")
+        if metadata.get("cache_format") != "grasp_generator_point_segmentation_cache_v1":
+            raise ValueError(f"unsupported segmentation cache: {self.segmentation_cache_root}")
+        if metadata.get("status") != "complete":
+            raise ValueError(f"segmentation cache is not complete: {self.segmentation_cache_root}")
+        cached_packed_root = Path(str(metadata.get("packed_root", "")))
+        if cached_packed_root.resolve() != self.dataset_root.resolve():
+            raise ValueError(
+                "segmentation cache was generated for a different packed dataset: "
+                f"{cached_packed_root} != {self.dataset_root.resolve()}"
+            )
+        if int(metadata.get("num_samples", -1)) != total_rows:
+            raise ValueError("segmentation cache sample count does not match packed dataset")
+        cache_scale = float(metadata.get("point_scale_m", float("nan")))
+        if not np.isclose(cache_scale, self.normalizer.point_scale_m):
+            raise ValueError(
+                "segmentation cache point_scale_m does not match packed dataset: "
+                f"{cache_scale} != {self.normalizer.point_scale_m}"
+            )
+        return metadata
+
+    def _load_segmentation_cache_arrays(self) -> dict[str, np.ndarray]:
+        if self._segmentation_cache_arrays is not None:
+            return self._segmentation_cache_arrays
+        if self.segmentation_cache_root is None or self._segmentation_cache_metadata is None:
+            raise RuntimeError("segmentation cache is not configured")
+        point_count = int(self._segmentation_cache_metadata["point_count"])
+        num_samples = int(self._segmentation_cache_metadata["num_samples"])
+        object_points = np.load(
+            self.segmentation_cache_root / "object_points.npy", mmap_mode="r"
+        )
+        object_center = np.load(
+            self.segmentation_cache_root / "object_center.npy", mmap_mode="r"
+        )
+        if object_points.shape != (num_samples, point_count, 3):
+            raise ValueError(f"invalid cached object_points shape: {object_points.shape}")
+        if object_center.shape != (num_samples, 3):
+            raise ValueError(f"invalid cached object_center shape: {object_center.shape}")
+        self._segmentation_cache_arrays = {
+            "object_points": object_points,
+            "object_center": object_center,
+        }
+        return self._segmentation_cache_arrays
 
 
 def _normalize_split(split: str | None) -> str | None:

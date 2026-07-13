@@ -256,23 +256,13 @@ cd /data/home/wjh/Gripper-Hand-Adapter
 OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   -m grasp_generator.scripts.train.train_grasp_generator \
   --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_wrist_scene_packed_v6 \
+  --segmentation-cache-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v6 \
   --output-root outputs/grasp_generator/train_grasp_generator_packed \
   --batch-size 128 \
   --num-workers 8 \
-  --prefetch-factor 8 \
-  --epochs 50 \
-  --partial-points-source object \
+  --epochs 200 \
+  --partial-points-source segmentation_cache \
   --point-translation-normalization object_partial_bbox \
-  --learning-rate 1e-4 \
-  --weight-decay 1e-4 \
-  --kl-weight 1.0 \
-  --latent-alignment-weight 5.0 \
-  --latent-logvar-alignment-weight 0.1 \
-  --prior-denoise-weight 0.5 \
-  --val-prior-sample-steps 100 \
-  --val-prior-sample-batches 4 \
-  --amp-dtype bf16 \
-  --save-every 10 \
   --seed 0
 ```
 
@@ -450,16 +440,11 @@ record the intended MANO backbone.
 
 ## Visual Checks
 
-Export model predictions for validation. Each sample directory contains:
-
-- `object_partial_points_gripper.ply`
-- `object_full_points_gripper.ply`
-- `mano_gt_gripper.ply`
-- `mano_prior_gripper.ply`
-- `mano_posterior_gripper.ply`
-- optional `sharpa_prior_gripper.ply` when `--hand-type sharpa` is set
-- object-frame companion PLYs
-- `metadata.json`
+Export grasp and contact predictions for validation. Each sample directory contains the
+object-frame PLYs `contact_abs_error_object`, `contact_gt_object`,
+`contact_pred_object`, `mano_gt_object`, `mano_posterior_object`,
+`mano_prior_object`, and `object_partial_points_object`. Passing `--hand-type`
+also exports `<hand>_prior_object` and `refined_<hand>_prior_object`.
 
 Use checkpoints trained with the current 51D target schema
 `grasp_pose(6) + hand_pose(45)`, where `grasp_pose` is
@@ -471,6 +456,7 @@ cd /data/home/wjh/Gripper-Hand-Adapter
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.export_grasp_generator_predictions \
   --checkpoint outputs/grasp_generator/train_grasp_generator_packed/<run_id>/best.pt \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/<run_id>/best.pt \
   --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_wrist_scene_packed_v6 \
   --mano-asset-root data/HandsAndObejects/mano \
   --output-dir outputs/grasp_generator/prediction_debug_export \
@@ -481,7 +467,7 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --overwrite
 ```
 
-To also export the prior MANO prediction retargeted to Sharpa Wave, add:
+To also retarget and contact-refine the prior MANO prediction, add a registered hand:
 
 ```bash
 --hand-type sharpa

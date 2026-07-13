@@ -13,8 +13,12 @@ from tqdm import tqdm
 
 from grasp_generator.datasets import PackedDexGraspNetManoDataset
 from grasp_generator.datasets.packed_mano_dataset import GraspDataNormalizer, GraspTargetNormalizer
-from grasp_generator.datasets.ply import write_colored_mesh_ply, write_point_cloud_ply
-from grasp_generator.models import DDPMSchedule, GraspGeneratorModel
+from grasp_generator.datasets.ply import (
+    write_colored_mesh_ply,
+    write_colored_point_cloud_ply,
+    write_point_cloud_ply,
+)
+from grasp_generator.models import ContactMapHead, DDPMSchedule, GraspGeneratorModel
 from grasp_generator.retargeting import (
     RobotHandDebugExporter,
     RobotHandPrediction,
@@ -26,13 +30,18 @@ from grasp_generator.scripts.train.train_grasp_generator import (
     apply_partial_points_source,
     apply_point_translation_normalization,
 )
+from anygrasp_sapien.refinement.contact_refiner import (
+    ContactRefinementConfig,
+    ContactRefiner,
+)
 
 
 OBJECT_COLOR = (180, 180, 180)
 GT_MANO_COLOR = (80, 170, 255)
 PRED_MANO_COLOR = (255, 130, 80)
 POSTERIOR_MANO_COLOR = (120, 220, 120)
-PRED_SHARPA_COLOR = (230, 90, 45)
+PRED_HAND_COLOR = (230, 90, 45)
+REFINED_HAND_COLOR = (170, 70, 230)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -40,6 +49,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Export grasp-generator prediction PLYs for validation."
     )
     parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--contact-checkpoint", type=Path, required=True)
+    parser.add_argument(
+        "--contact-backbone-checkpoint",
+        type=Path,
+        default=None,
+        help="Override the contact backbone checkpoint stored in the contact checkpoint.",
+    )
     parser.add_argument("--packed-root", type=Path, required=True)
     parser.add_argument("--mano-asset-root", type=Path, default=Path("data/HandsAndObejects/mano"))
     parser.add_argument("--mano-side", choices=("right", "left"), default="right")
@@ -67,6 +83,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Use EMA checkpoint weights when available, or raw model weights.",
     )
     parser.add_argument(
+        "--contact-backbone-weights",
+        choices=("ema", "model"),
+        default=None,
+        help="Defaults to the weights recorded by contact-head training.",
+    )
+    parser.add_argument(
         "--posterior-conditioning",
         choices=("auto", "target_film", "full_feature_only"),
         default="auto",
@@ -81,6 +103,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Use 0 only for seed-mapping diagnostics."
         ),
     )
+    parser.add_argument("--refinement-steps", type=int, default=150)
+    parser.add_argument("--refinement-learning-rate", type=float, default=1e-2)
+    parser.add_argument("--refinement-top-contact-points", type=int, default=128)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
@@ -109,7 +134,8 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         args.packed_root,
         include_metadata=True,
         include_debug_fields=True,
-        split=args.split,
+        include_contact_fields=True,
+        split=None if args.split == "all" else args.split,
     )
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
     training_args = _training_args_from_checkpoint(checkpoint)
@@ -123,6 +149,47 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
     ).to(device)
     _load_checkpoint(model, checkpoint, weights=args.weights)
     model.eval()
+    contact_checkpoint = torch.load(
+        args.contact_checkpoint,
+        map_location=device,
+        weights_only=False,
+    )
+    contact_backbone_path = _resolve_contact_backbone_checkpoint_path(
+        args,
+        contact_checkpoint,
+    )
+    contact_backbone_checkpoint = torch.load(
+        contact_backbone_path,
+        map_location=device,
+        weights_only=False,
+    )
+    contact_posterior_conditioning = _resolve_contact_posterior_conditioning(
+        contact_checkpoint,
+        contact_backbone_checkpoint,
+    )
+    contact_backbone_weights = _resolve_contact_backbone_weights(args, contact_checkpoint)
+    contact_backbone = GraspGeneratorModel(
+        posterior_conditioning=contact_posterior_conditioning,
+    ).to(device)
+    _load_checkpoint(
+        contact_backbone,
+        contact_backbone_checkpoint,
+        weights=contact_backbone_weights,
+    )
+    contact_backbone.eval()
+    contact_head = _make_contact_head(contact_checkpoint).to(device)
+    contact_head.load_state_dict(contact_checkpoint["contact_head_state_dict"])
+    contact_head.eval()
+    contact_training_args = argparse.Namespace(
+        partial_points_source=_checkpoint_contract(
+            contact_checkpoint,
+            "partial_points_source",
+        ),
+        point_translation_normalization=_checkpoint_contract(
+            contact_checkpoint,
+            "point_translation_normalization",
+        ),
+    )
     diffusion_schedule = DDPMSchedule.create(num_steps=int(args.diffusion_steps), device=device)
     mano_model = ManoModel(
         ManoModelConfig(
@@ -136,6 +203,19 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         mano_side=args.mano_side,
         device=args.device,
         landmark_fit_steps=int(args.retarget_landmark_fit_steps),
+    )
+    contact_refiner = (
+        None
+        if hand_exporter is None
+        else ContactRefiner(
+            robot_spec=hand_exporter.robot_spec,
+            config=ContactRefinementConfig(
+                steps=int(args.refinement_steps),
+                learning_rate=float(args.refinement_learning_rate),
+                top_contact_points=int(args.refinement_top_contact_points),
+                device=str(args.device),
+            ),
+        )
     )
 
     selected = _select_indices(
@@ -152,18 +232,26 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
                 sample=sample,
                 sample_index=index,
                 model=model,
+                contact_backbone=contact_backbone,
+                contact_head=contact_head,
                 diffusion_schedule=diffusion_schedule,
                 mano_model=mano_model,
                 target_normalizer=target_normalizer,
                 training_args=training_args,
+                contact_training_args=contact_training_args,
                 output_dir=output_dir / _sample_dir_name(index, sample),
                 device=device,
                 hand_exporter=hand_exporter,
+                contact_refiner=contact_refiner,
             )
         )
 
     summary = {
         "checkpoint": args.checkpoint.resolve().as_posix(),
+        "contact_checkpoint": args.contact_checkpoint.resolve().as_posix(),
+        "contact_backbone_checkpoint": contact_backbone_path.resolve().as_posix(),
+        "contact_backbone_weights": contact_backbone_weights,
+        "contact_posterior_conditioning": contact_posterior_conditioning,
         "packed_root": args.packed_root.resolve().as_posix(),
         "split": args.split,
         "mano_asset_root": args.mano_asset_root.resolve().as_posix(),
@@ -179,6 +267,9 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         "partial_points_source": training_args.partial_points_source,
         "point_translation_normalization": training_args.point_translation_normalization,
         "retarget_landmark_fit_steps": int(args.retarget_landmark_fit_steps),
+        "refinement_steps": int(args.refinement_steps),
+        "refinement_learning_rate": float(args.refinement_learning_rate),
+        "refinement_top_contact_points": int(args.refinement_top_contact_points),
         "seed": int(args.seed),
         "records": records,
     }
@@ -191,13 +282,17 @@ def _export_one_sample(
     sample: dict[str, Any],
     sample_index: int,
     model: GraspGeneratorModel,
+    contact_backbone: GraspGeneratorModel,
+    contact_head: ContactMapHead,
     diffusion_schedule: DDPMSchedule,
     mano_model: ManoModel,
     target_normalizer: GraspTargetNormalizer,
     training_args: argparse.Namespace,
+    contact_training_args: argparse.Namespace,
     output_dir: Path,
     device: torch.device,
     hand_exporter: RobotHandDebugExporter | None = None,
+    contact_refiner: ContactRefiner | None = None,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True)
     batch = {
@@ -221,6 +316,13 @@ def _export_one_sample(
         normalized_grasp_target,
         diffusion_schedule=diffusion_schedule,
         sample_latent=False,
+    )
+    contact_scores, contact_logits = _predict_contact_scores(
+        sample=sample,
+        backbone=contact_backbone,
+        head=contact_head,
+        training_args=contact_training_args,
+        device=device,
     )
     prior_wrist_raw, prior_orient_raw, prior_hand_pose_raw = _denormalized_prediction(
         prior_prediction,
@@ -254,8 +356,9 @@ def _export_one_sample(
         sample["object_partial_points_camera"].detach().cpu().numpy().astype(np.float32)
     )
     partial_points_object = _transform_points(object_t_camera, partial_points_camera)
-    full_points_camera = sample["full_points_raw"].detach().cpu().numpy().astype(np.float32)
-    full_points_object = sample["full_points_object"].detach().cpu().numpy().astype(np.float32)
+    contact_points_camera = sample["partial_points_raw"].detach().cpu().numpy().astype(np.float32)
+    contact_points_object = _transform_points(object_t_camera, contact_points_camera)
+    contact_target = sample["contact_target"].detach().cpu().numpy().astype(np.float32)
 
     gt_global_orient = _mano_orient_camera_to_object(
         object_t_camera,
@@ -315,41 +418,30 @@ def _export_one_sample(
         betas=mano_betas,
         transl=posterior_translation,
     )
-    gt_vertices_camera = _transform_points(camera_t_object, gt_vertices)
-    prior_vertices_camera = _transform_points(camera_t_object, prior_vertices)
-    posterior_vertices_camera = _transform_points(camera_t_object, posterior_vertices)
-
-    partial_camera_path = output_dir / "object_partial_points_camera.ply"
-    full_camera_path = output_dir / "object_full_points_camera.ply"
     partial_object_path = output_dir / "object_partial_points_object.ply"
-    full_object_path = output_dir / "object_full_points_object.ply"
-    gt_camera_path = output_dir / "mano_gt_camera.ply"
-    prior_camera_path = output_dir / "mano_prior_camera.ply"
-    posterior_camera_path = output_dir / "mano_posterior_camera.ply"
     gt_object_path = output_dir / "mano_gt_object.ply"
     prior_object_path = output_dir / "mano_prior_object.ply"
     posterior_object_path = output_dir / "mano_posterior_object.ply"
-    write_point_cloud_ply(partial_camera_path, partial_points_camera, rgb=OBJECT_COLOR)
-    write_point_cloud_ply(full_camera_path, full_points_camera, rgb=OBJECT_COLOR)
+    contact_paths = {
+        "contact_gt_object": output_dir / "contact_gt_object.ply",
+        "contact_pred_object": output_dir / "contact_pred_object.ply",
+        "contact_abs_error_object": output_dir / "contact_abs_error_object.ply",
+    }
     write_point_cloud_ply(partial_object_path, partial_points_object, rgb=OBJECT_COLOR)
-    write_point_cloud_ply(full_object_path, full_points_object, rgb=OBJECT_COLOR)
-    write_colored_mesh_ply(
-        gt_camera_path,
-        gt_vertices_camera,
-        mano_model.faces,
-        _solid_colors(gt_vertices_camera.shape[0], GT_MANO_COLOR),
+    write_colored_point_cloud_ply(
+        contact_paths["contact_gt_object"],
+        contact_points_object,
+        _heatmap_colors(contact_target),
     )
-    write_colored_mesh_ply(
-        prior_camera_path,
-        prior_vertices_camera,
-        mano_model.faces,
-        _solid_colors(prior_vertices_camera.shape[0], PRED_MANO_COLOR),
+    write_colored_point_cloud_ply(
+        contact_paths["contact_pred_object"],
+        contact_points_object,
+        _heatmap_colors(contact_scores),
     )
-    write_colored_mesh_ply(
-        posterior_camera_path,
-        posterior_vertices_camera,
-        mano_model.faces,
-        _solid_colors(posterior_vertices_camera.shape[0], POSTERIOR_MANO_COLOR),
+    write_colored_point_cloud_ply(
+        contact_paths["contact_abs_error_object"],
+        contact_points_object,
+        _heatmap_colors(np.abs(contact_scores - contact_target)),
     )
     write_colored_mesh_ply(
         gt_object_path,
@@ -371,19 +463,57 @@ def _export_one_sample(
     )
     hand_metadata: dict[str, Any] = {}
     if hand_exporter is not None:
-        hand_metadata = hand_exporter.export_predictions(
-            output_dir=output_dir,
-            gripper_t_object=camera_t_object,
-            predictions={
-                "prior": RobotHandPrediction(
-                    global_orient=prior_global_orient,
-                    hand_pose=prior_hand_pose_raw,
-                    betas=mano_betas,
-                    transl=prior_translation,
-                    color=PRED_SHARPA_COLOR,
-                ),
-            },
+        prediction = RobotHandPrediction(
+            global_orient=prior_global_orient,
+            hand_pose=prior_hand_pose_raw,
+            betas=mano_betas,
+            transl=prior_translation,
+            color=PRED_HAND_COLOR,
         )
+        retargeted = hand_exporter.retarget_prediction(
+            prediction=prediction,
+            gripper_t_object=camera_t_object,
+        )
+        hand_metadata = {
+            "hand_type": hand_exporter.debug_spec.hand_type,
+            **hand_exporter.export_robot_pose(
+                output_dir=output_dir,
+                name="prior",
+                joint_names=retargeted.robot_joint_names,
+                joints=retargeted.robot_joints,
+                trans=retargeted.robot_trans,
+                global_orient=retargeted.robot_global_orient,
+                color=prediction.color,
+                export_gripper=False,
+            ),
+        }
+        if contact_refiner is None:
+            raise RuntimeError("contact_refiner is required when hand retargeting is enabled")
+        with torch.enable_grad():
+            refined = contact_refiner.refine(
+                object_points=contact_points_object,
+                contact_scores=contact_scores,
+                seed_trans=retargeted.robot_trans,
+                seed_global_orient=retargeted.robot_global_orient,
+                seed_joints=retargeted.robot_joints,
+            )
+        hand_metadata.update(
+            hand_exporter.export_robot_pose(
+                output_dir=output_dir,
+                name="refined_prior",
+                joint_names=retargeted.robot_joint_names,
+                joints=refined.robot_joints,
+                trans=refined.robot_trans,
+                global_orient=refined.robot_global_orient,
+                color=REFINED_HAND_COLOR,
+                export_gripper=False,
+            )
+        )
+        prefix = hand_exporter.debug_spec.metadata_prefix
+        hand_metadata[f"{prefix}_prior_fit_error"] = dict(retargeted.fit_error)
+        hand_metadata[f"{prefix}_refined_prior_history"] = refined.history
+        hand_metadata[f"{prefix}_refined_prior_metadata"] = refined.metadata
+        hand_metadata[f"{prefix}_joint_names"] = retargeted.robot_joint_names
 
     metadata = {
         "sample_index": int(sample_index),
@@ -398,16 +528,17 @@ def _export_one_sample(
             "the camera frame into the object frame."
         ),
         "object_partial_center_camera": object_center_camera.tolist(),
-        "object_partial_points_camera_ply": partial_camera_path.as_posix(),
-        "object_full_points_camera_ply": full_camera_path.as_posix(),
-        "mano_gt_camera_ply": gt_camera_path.as_posix(),
-        "mano_prior_camera_ply": prior_camera_path.as_posix(),
-        "mano_posterior_camera_ply": posterior_camera_path.as_posix(),
         "object_partial_points_object_ply": partial_object_path.as_posix(),
-        "object_full_points_object_ply": full_object_path.as_posix(),
         "mano_gt_object_ply": gt_object_path.as_posix(),
         "mano_prior_object_ply": prior_object_path.as_posix(),
         "mano_posterior_object_ply": posterior_object_path.as_posix(),
+        "contact_ply_files": {
+            key: path.as_posix() for key, path in sorted(contact_paths.items())
+        },
+        "contact_score_min": float(contact_scores.min()),
+        "contact_score_max": float(contact_scores.max()),
+        "contact_logit_min": float(contact_logits.min()),
+        "contact_logit_max": float(contact_logits.max()),
         **hand_metadata,
         "gt_wrist_translation_camera_raw": gt_wrist_raw.tolist(),
         "prior_wrist_translation_camera_raw": prior_wrist_raw.tolist(),
@@ -456,6 +587,117 @@ def _load_checkpoint(
         model.load_state_dict(state)
         return
     model.load_state_dict(checkpoint["model_state_dict"])
+
+
+def _predict_contact_scores(
+    *,
+    sample: dict[str, Any],
+    backbone: GraspGeneratorModel,
+    head: ContactMapHead,
+    training_args: argparse.Namespace,
+    device: torch.device,
+) -> tuple[np.ndarray, np.ndarray]:
+    batch = {
+        key: value.unsqueeze(0) if isinstance(value, torch.Tensor) else value
+        for key, value in sample.items()
+    }
+    contact_points = batch["partial_points"]
+    apply_partial_points_source(batch, args=training_args)
+    if str(training_args.point_translation_normalization) != "none":
+        apply_point_translation_normalization(batch, args=training_args)
+        contact_points = contact_points - batch["object_center_camera"].unsqueeze(1)
+    backbone_points = batch["partial_points"].to(device)
+    contact_points = contact_points.to(device)
+    encoded = backbone.encoder(backbone_points)
+    prior = backbone.prior_encoder(
+        partial_feature=encoded.latent_input,
+        sample_latent=False,
+    )
+    output = head(
+        points=contact_points,
+        condition_feature=encoded.latent_input,
+        prior_mu=prior.mu,
+    )
+    return (
+        output.scores[0].detach().cpu().numpy().astype(np.float32),
+        output.logits[0].detach().cpu().numpy().astype(np.float32),
+    )
+
+
+def _make_contact_head(checkpoint: dict[str, Any]) -> ContactMapHead:
+    config = dict(checkpoint.get("contact_head_config", {}))
+    allowed = {
+        "point_dim",
+        "condition_dim",
+        "latent_dim",
+        "hidden_dim",
+        "num_layers",
+        "dropout",
+    }
+    return ContactMapHead(**{key: value for key, value in config.items() if key in allowed})
+
+
+def _resolve_contact_backbone_checkpoint_path(
+    args: argparse.Namespace,
+    checkpoint: dict[str, Any],
+) -> Path:
+    if args.contact_backbone_checkpoint is not None:
+        path = Path(args.contact_backbone_checkpoint)
+    else:
+        stored = checkpoint.get("backbone_checkpoint")
+        checkpoint_args = checkpoint.get("args", {})
+        if not stored and isinstance(checkpoint_args, dict):
+            stored = checkpoint_args.get("backbone_checkpoint")
+        if not stored:
+            raise ValueError(
+                "contact checkpoint does not store its backbone checkpoint; "
+                "pass --contact-backbone-checkpoint"
+            )
+        path = Path(str(stored))
+    if not path.is_file():
+        raise FileNotFoundError(f"contact backbone checkpoint does not exist: {path}")
+    return path
+
+
+def _resolve_contact_backbone_weights(
+    args: argparse.Namespace,
+    checkpoint: dict[str, Any],
+) -> str:
+    if args.contact_backbone_weights is not None:
+        return str(args.contact_backbone_weights)
+    checkpoint_args = checkpoint.get("args", {})
+    if isinstance(checkpoint_args, dict) and checkpoint_args.get("weights") in (
+        "ema",
+        "model",
+    ):
+        return str(checkpoint_args["weights"])
+    return "ema"
+
+
+def _resolve_contact_posterior_conditioning(
+    contact_checkpoint: dict[str, Any],
+    backbone_checkpoint: dict[str, Any],
+) -> str:
+    value = contact_checkpoint.get("posterior_conditioning")
+    if value in ("target_film", "full_feature_only"):
+        return str(value)
+    for checkpoint in (contact_checkpoint, backbone_checkpoint):
+        checkpoint_args = checkpoint.get("args", {})
+        if isinstance(checkpoint_args, dict):
+            value = checkpoint_args.get("posterior_conditioning")
+            if value in ("target_film", "full_feature_only"):
+                return str(value)
+    return "target_film"
+
+
+def _checkpoint_contract(checkpoint: dict[str, Any], key: str) -> str:
+    value = checkpoint.get(key)
+    checkpoint_args = checkpoint.get("args", {})
+    if value is None and isinstance(checkpoint_args, dict):
+        value = checkpoint_args.get(key)
+    if value is None:
+        raise KeyError(f"contact checkpoint does not store {key}")
+    return str(value)
 
 
 def _resolve_posterior_conditioning(
@@ -645,6 +887,15 @@ def _solid_colors(count: int, color: tuple[int, int, int]) -> np.ndarray:
     return np.repeat(np.asarray(color, dtype=np.uint8)[None, :], int(count), axis=0)
 
 
+def _heatmap_colors(values: np.ndarray) -> np.ndarray:
+    values = np.clip(np.asarray(values, dtype=np.float32).reshape(-1), 0.0, 1.0)
+    colors = np.empty((values.shape[0], 3), dtype=np.uint8)
+    colors[:, 0] = np.rint(255.0 * values).astype(np.uint8)
+    colors[:, 1] = np.rint(90.0 * (1.0 - values)).astype(np.uint8)
+    colors[:, 2] = np.rint(255.0 * (1.0 - values)).astype(np.uint8)
+    return colors
+
+
 def _resolve_device(spec: str) -> torch.device:
     if spec == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -654,6 +905,10 @@ def _resolve_device(spec: str) -> torch.device:
 def _validate_args(args: argparse.Namespace) -> None:
     if not args.checkpoint.is_file():
         raise FileNotFoundError(f"--checkpoint does not exist: {args.checkpoint}")
+    if not args.contact_checkpoint.is_file():
+        raise FileNotFoundError(
+            f"--contact-checkpoint does not exist: {args.contact_checkpoint}"
+        )
     if not args.packed_root.is_dir():
         raise FileNotFoundError(f"--packed-root does not exist: {args.packed_root}")
     if not args.mano_asset_root.is_dir():
@@ -666,6 +921,12 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--diffusion-steps must be positive")
     if args.retarget_landmark_fit_steps < 0:
         raise ValueError("--retarget-landmark-fit-steps must be non-negative")
+    if args.refinement_steps < 0:
+        raise ValueError("--refinement-steps must be non-negative")
+    if args.refinement_learning_rate <= 0:
+        raise ValueError("--refinement-learning-rate must be positive")
+    if args.refinement_top_contact_points <= 0:
+        raise ValueError("--refinement-top-contact-points must be positive")
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:

@@ -65,6 +65,10 @@ class ManoToRobotRetargeter:
     def robot_joint_names(self) -> list[str]:
         return list(self._robot_model.joint_names)
 
+    @property
+    def robot_spec(self) -> RobotHandSpec:
+        return self._robot_model.spec
+
     def retarget_sample(
         self,
         *,

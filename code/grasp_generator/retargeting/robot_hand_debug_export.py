@@ -12,6 +12,7 @@ import torch
 from grasp_generator.datasets.ply import write_colored_mesh_ply
 from grasp_generator.retargeting.mano_to_robot import (
     ManoToRobotRetargetConfig,
+    ManoToRobotRetargetResult,
     ManoToRobotRetargeter,
 )
 from grasp_generator.retargeting.robot_hand_model import RobotHandSpec
@@ -80,6 +81,7 @@ def create_robot_hand_debug_exporter(
     )
     return RobotHandDebugExporter(
         debug_spec=debug_spec,
+        robot_spec=robot_spec,
         retargeter=retargeter,
         urdf_path=robot_spec.urdf_path,
     )
@@ -92,10 +94,84 @@ class RobotHandDebugExporter:
         debug_spec: RobotHandDebugSpec,
         retargeter: ManoToRobotRetargeter,
         urdf_path: Path,
+        robot_spec: RobotHandSpec | None = None,
     ) -> None:
         self.debug_spec = debug_spec
+        self.robot_spec = robot_spec or retargeter.robot_spec
         self.retargeter = retargeter
         self.mesh_exporter = UrdfVisualMeshExporter(urdf_path)
+
+    def retarget_prediction(
+        self,
+        *,
+        prediction: RobotHandPrediction,
+        gripper_t_object: np.ndarray,
+    ) -> ManoToRobotRetargetResult:
+        with torch.enable_grad():
+            return self.retargeter.retarget_sample(
+                mano_global_orient=prediction.global_orient,
+                mano_hand_pose=prediction.hand_pose,
+                mano_betas=prediction.betas,
+                mano_transl=prediction.transl,
+                init_robot_global_orient=self._init_global_orient(
+                    prediction=prediction,
+                    gripper_t_object=gripper_t_object,
+                ),
+            )
+
+    def export_robot_pose(
+        self,
+        *,
+        output_dir: Path,
+        name: str,
+        joint_names: list[str],
+        joints: np.ndarray,
+        trans: np.ndarray,
+        global_orient: np.ndarray,
+        color: tuple[int, int, int],
+        export_gripper: bool = True,
+        gripper_t_object: np.ndarray | None = None,
+    ) -> dict[str, Any]:
+        prefix = self.debug_spec.metadata_prefix
+        stem = (
+            f"refined_{prefix}_{name.removeprefix('refined_')}"
+            if name.startswith("refined_")
+            else f"{prefix}_{name}"
+        )
+        vertices_object, faces = self.mesh_exporter.mesh_for_pose(
+            joint_names=joint_names,
+            joints=joints,
+            trans=trans,
+            global_orient=global_orient,
+        )
+        object_path = output_dir / f"{stem}_object.ply"
+        write_colored_mesh_ply(
+            object_path,
+            vertices_object,
+            faces,
+            solid_colors(vertices_object.shape[0], color),
+        )
+        metadata: dict[str, Any] = {
+            f"{prefix}_{name}_object_ply": object_path.as_posix(),
+            f"{prefix}_{name}_robot_trans_object": np.asarray(trans).tolist(),
+            f"{prefix}_{name}_robot_global_orient_object": np.asarray(
+                global_orient
+            ).tolist(),
+            f"{prefix}_{name}_robot_joints": np.asarray(joints).tolist(),
+        }
+        if export_gripper:
+            if gripper_t_object is None:
+                raise ValueError("gripper_t_object is required when export_gripper is enabled")
+            vertices_gripper = transform_points(gripper_t_object, vertices_object)
+            gripper_path = output_dir / f"{prefix}_{name}_gripper.ply"
+            write_colored_mesh_ply(
+                gripper_path,
+                vertices_gripper,
+                faces,
+                solid_colors(vertices_gripper.shape[0], color),
+            )
+            metadata[f"{prefix}_{name}_gripper_ply"] = gripper_path.as_posix()
+        return metadata
 
     def export_predictions(
         self,
@@ -109,45 +185,22 @@ class RobotHandDebugExporter:
             "hand_type": self.debug_spec.hand_type,
         }
         for name, prediction in predictions.items():
-            with torch.enable_grad():
-                result = self.retargeter.retarget_sample(
-                    mano_global_orient=prediction.global_orient,
-                    mano_hand_pose=prediction.hand_pose,
-                    mano_betas=prediction.betas,
-                    mano_transl=prediction.transl,
-                    init_robot_global_orient=self._init_global_orient(
-                        prediction=prediction,
-                        gripper_t_object=gripper_t_object,
-                    ),
+            result = self.retarget_prediction(
+                prediction=prediction,
+                gripper_t_object=gripper_t_object,
+            )
+            metadata.update(
+                self.export_robot_pose(
+                    output_dir=output_dir,
+                    name=name,
+                    joint_names=result.robot_joint_names,
+                    joints=result.robot_joints,
+                    trans=result.robot_trans,
+                    global_orient=result.robot_global_orient,
+                    color=prediction.color,
+                    gripper_t_object=gripper_t_object,
                 )
-            vertices_object, faces = self.mesh_exporter.mesh_for_pose(
-                joint_names=result.robot_joint_names,
-                joints=result.robot_joints,
-                trans=result.robot_trans,
-                global_orient=result.robot_global_orient,
             )
-            vertices_gripper = transform_points(gripper_t_object, vertices_object)
-            object_path = output_dir / f"{prefix}_{name}_object.ply"
-            gripper_path = output_dir / f"{prefix}_{name}_gripper.ply"
-            write_colored_mesh_ply(
-                object_path,
-                vertices_object,
-                faces,
-                solid_colors(vertices_object.shape[0], prediction.color),
-            )
-            write_colored_mesh_ply(
-                gripper_path,
-                vertices_gripper,
-                faces,
-                solid_colors(vertices_gripper.shape[0], prediction.color),
-            )
-            metadata[f"{prefix}_{name}_object_ply"] = object_path.as_posix()
-            metadata[f"{prefix}_{name}_gripper_ply"] = gripper_path.as_posix()
-            metadata[f"{prefix}_{name}_robot_trans_object"] = result.robot_trans.tolist()
-            metadata[f"{prefix}_{name}_robot_global_orient_object"] = (
-                result.robot_global_orient.tolist()
-            )
-            metadata[f"{prefix}_{name}_robot_joints"] = result.robot_joints.tolist()
             metadata[f"{prefix}_{name}_fit_error"] = dict(result.fit_error)
         metadata[f"{prefix}_joint_names"] = list(self.retargeter.robot_joint_names)
         return metadata

@@ -20,7 +20,12 @@ from grasp_generator.datasets.packed_mano_dataset import (
     GraspTargetNormalizer,
     PackedDexGraspNetManoDataset,
 )
-from grasp_generator.models import DDPMSchedule, GraspGeneratorModel
+from grasp_generator.models import (
+    DDPMSchedule,
+    GraspGeneratorModel,
+    PointNetPlusPlusSegmentation,
+    resample_object_points,
+)
 from grasp_generator.training import ExponentialMovingAverage, compute_grasp_generator_loss
 
 
@@ -52,12 +57,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--val-fraction", type=float, default=0.05)
     parser.add_argument(
         "--partial-points-source",
-        choices=("scene", "object"),
+        choices=("scene", "object", "segmentation", "segmentation_cache"),
         default="scene",
         help=(
             "Input source for the prior encoder. scene uses packed partial_points; "
-            "object uses v5/v6 object_partial_points_camera as an oracle clutter ablation."
+            "object uses v5/v6 object_partial_points_camera as an oracle clutter ablation; "
+            "segmentation runs a frozen point-segmentation checkpoint online; "
+            "segmentation_cache reads offline predictions."
         ),
+    )
+    parser.add_argument(
+        "--segmentation-checkpoint",
+        type=Path,
+        default=None,
+        help="PointNet++ segmentation checkpoint required by --partial-points-source segmentation.",
+    )
+    parser.add_argument("--segmentation-threshold", type=float, default=0.5)
+    parser.add_argument("--segmentation-point-count", type=int, default=2048)
+    parser.add_argument(
+        "--segmentation-cache-root",
+        type=Path,
+        default=None,
+        help="Offline prediction cache required by --partial-points-source segmentation_cache.",
     )
     parser.add_argument(
         "--point-translation-normalization",
@@ -83,23 +104,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Relative weight for 45D MANO hand pose diffusion noise loss.",
     )
     parser.add_argument("--diffusion-weight", type=float, default=1.0)
-    parser.add_argument("--kl-weight", type=float, default=1.0)
+    parser.add_argument("--kl-weight", type=float, default=1.0e-2)
     parser.add_argument(
         "--latent-alignment-weight",
         type=float,
-        default=5.0,
+        default=1.0e-2,
         help="Weight for direct MSE alignment from prior mu to detached posterior mu.",
     )
     parser.add_argument(
         "--latent-logvar-alignment-weight",
         type=float,
-        default=0.1,
+        default=1.0e-2,
         help="Weight for direct MSE alignment from prior logvar to detached posterior logvar.",
     )
     parser.add_argument(
         "--prior-denoise-weight",
         type=float,
-        default=0.5,
+        default=1.0,
         help="Relative weight for denoising with prior latent during training.",
     )
     parser.add_argument(
@@ -130,7 +151,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "conditioning for ablation."
         ),
     )
-    parser.add_argument("--save-every", type=int, default=1)
+    parser.add_argument("--save-every", type=int, default=50)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument(
@@ -199,6 +220,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     train_dataset, val_dataset, base_dataset, split_source = build_train_val_datasets(args)
     target_normalizer = build_target_normalizer(args, base_dataset)
+    segmentation_model = load_segmentation_model(
+        args,
+        device=device,
+        point_scale_m=base_dataset.normalizer.point_scale_m,
+    )
 
     train_sampler = None
     val_sampler = None
@@ -309,6 +335,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             use_amp=use_amp,
             scaler=scaler,
             distributed=distributed,
+            segmentation_model=segmentation_model,
         )
         _barrier(device)
         with ema.apply_to(_unwrap_model(model)):
@@ -322,6 +349,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 amp_dtype=amp_dtype,
                 use_amp=use_amp,
                 distributed=distributed,
+                segmentation_model=segmentation_model,
             )
         row = {"epoch": epoch + 1, **train_metrics, **val_metrics}
         history.append(row)
@@ -385,12 +413,13 @@ def train_one_epoch(
     use_amp: bool,
     scaler: torch.cuda.amp.GradScaler | None,
     distributed: bool,
+    segmentation_model: PointNetPlusPlusSegmentation | None = None,
 ) -> dict[str, float]:
     model.train()
     stats = MetricAccumulator()
     for batch in tqdm(loader, desc="train", leave=False):
         batch = move_tensor_batch(batch, device)
-        apply_partial_points_source(batch, args=args)
+        apply_partial_points_source(batch, args=args, segmentation_model=segmentation_model)
         apply_point_translation_normalization(batch, args=args)
         batch_size = int(batch["partial_points"].shape[0])
         optimizer.zero_grad(set_to_none=True)
@@ -461,6 +490,7 @@ def evaluate(
     amp_dtype: torch.dtype | None,
     use_amp: bool,
     distributed: bool,
+    segmentation_model: PointNetPlusPlusSegmentation | None = None,
 ) -> dict[str, float]:
     model.eval()
     stats = MetricAccumulator()
@@ -474,7 +504,7 @@ def evaluate(
     with torch.inference_mode():
         for batch in tqdm(loader, desc="val", leave=False):
             batch = move_tensor_batch(batch, device)
-            apply_partial_points_source(batch, args=args)
+            apply_partial_points_source(batch, args=args, segmentation_model=segmentation_model)
             apply_point_translation_normalization(batch, args=args)
             batch_size = int(batch["partial_points"].shape[0])
             with _autocast_context(device=device, dtype=amp_dtype, enabled=use_amp):
@@ -644,9 +674,47 @@ def make_decoder_input(
     return noisy_target, noise, timesteps
 
 
-def apply_partial_points_source(batch: dict[str, Any], *, args: argparse.Namespace) -> None:
+def apply_partial_points_source(
+    batch: dict[str, Any],
+    *,
+    args: argparse.Namespace,
+    segmentation_model: PointNetPlusPlusSegmentation | None = None,
+) -> None:
     source = str(args.partial_points_source)
     if source == "scene":
+        return
+    if source == "segmentation":
+        if segmentation_model is None:
+            raise RuntimeError(
+                "segmentation model is required for partial-points-source segmentation"
+            )
+        scene_points = batch.get("partial_points")
+        if not isinstance(scene_points, torch.Tensor):
+            raise KeyError("segmentation input requires partial_points in the batch")
+        with torch.no_grad():
+            scores = segmentation_model(scene_points).scores
+            object_points = resample_object_points(
+                scene_points,
+                scores,
+                point_count=int(args.segmentation_point_count),
+                threshold=float(args.segmentation_threshold),
+            )
+        batch["partial_points"] = object_points
+        batch["object_partial_points_camera"] = object_points
+        batch["object_partial_center_camera"] = _bbox_center(object_points)
+        return
+    if source == "segmentation_cache":
+        object_points = batch.get("partial_points")
+        object_center = batch.get("segmentation_object_center")
+        if not isinstance(object_points, torch.Tensor) or not isinstance(
+            object_center, torch.Tensor
+        ):
+            raise KeyError(
+                "segmentation_cache input requires cached object points and centers"
+            )
+        batch["partial_points"] = object_points
+        batch["object_partial_points_camera"] = object_points
+        batch["object_partial_center_camera"] = object_center
         return
     if source != "object":
         raise ValueError(f"unsupported partial points source: {source}")
@@ -698,9 +766,49 @@ def _object_partial_center(batch: dict[str, Any]) -> torch.Tensor:
             "object_partial_bbox normalization requires object_partial_points_camera "
             "or object_partial_center_camera in the packed dataset"
         )
-    mins = object_points.amin(dim=1)
-    maxs = object_points.amax(dim=1)
-    return (mins + maxs) * 0.5
+    return _bbox_center(object_points)
+
+
+def _bbox_center(points: torch.Tensor) -> torch.Tensor:
+    return (points.amin(dim=1) + points.amax(dim=1)) * 0.5
+
+
+def load_segmentation_model(
+    args: argparse.Namespace,
+    *,
+    device: torch.device,
+    point_scale_m: float | None = None,
+) -> PointNetPlusPlusSegmentation | None:
+    if str(args.partial_points_source) != "segmentation":
+        return None
+    checkpoint = torch.load(
+        args.segmentation_checkpoint,
+        map_location=device,
+        weights_only=False,
+    )
+    checkpoint_normalization = checkpoint.get("normalization", {})
+    checkpoint_point_scale = checkpoint_normalization.get("point_scale_m")
+    if point_scale_m is not None and checkpoint_point_scale is not None:
+        if not np.isclose(float(checkpoint_point_scale), float(point_scale_m)):
+            raise ValueError(
+                "segmentation checkpoint point_scale_m does not match the training dataset: "
+                f"{checkpoint_point_scale} != {point_scale_m}"
+            )
+    config = dict(checkpoint.get("model_config", {}))
+    allowed = {
+        "point_dim",
+        "hidden_dim",
+        "first_center_count",
+        "second_center_count",
+        "dropout",
+    }
+    model = PointNetPlusPlusSegmentation(
+        **{key: value for key, value in config.items() if key in allowed}
+    ).to(device)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    model.eval()
+    model.requires_grad_(False)
+    return model
 
 
 def build_training_dataset(
@@ -710,6 +818,7 @@ def build_training_dataset(
         args.packed_root,
         max_samples=args.max_samples,
         include_debug_fields=_requires_debug_fields(args),
+        segmentation_cache_root=args.segmentation_cache_root,
     )
 
 
@@ -723,12 +832,14 @@ def build_train_val_datasets(
             max_samples=args.max_samples,
             split="train",
             include_debug_fields=_requires_debug_fields(args),
+            segmentation_cache_root=args.segmentation_cache_root,
         )
         val_dataset = PackedDexGraspNetManoDataset(
             args.packed_root,
             max_samples=args.max_samples,
             split="val",
             include_debug_fields=_requires_debug_fields(args),
+            segmentation_cache_root=args.segmentation_cache_root,
         )
         return train_dataset, val_dataset, train_dataset, "packed_split_id"
 
@@ -744,7 +855,10 @@ def build_train_val_datasets(
 def _requires_debug_fields(args: argparse.Namespace) -> bool:
     return (
         str(args.partial_points_source) == "object"
-        or str(args.point_translation_normalization) == "object_partial_bbox"
+        or (
+            str(args.point_translation_normalization) == "object_partial_bbox"
+            and str(args.partial_points_source) not in ("segmentation", "segmentation_cache")
+        )
     )
 
 
@@ -926,6 +1040,37 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--prior-denoise-weight must be non-negative")
     if args.posterior_conditioning not in ("target_film", "full_feature_only"):
         raise ValueError("--posterior-conditioning must be target_film or full_feature_only")
+    if args.partial_points_source == "segmentation":
+        if args.segmentation_checkpoint is None:
+            raise ValueError(
+                "--segmentation-checkpoint is required when --partial-points-source segmentation"
+            )
+        if not args.segmentation_checkpoint.is_file():
+            raise FileNotFoundError(
+                f"--segmentation-checkpoint does not exist: {args.segmentation_checkpoint}"
+            )
+    elif args.segmentation_checkpoint is not None:
+        raise ValueError(
+            "--segmentation-checkpoint requires --partial-points-source segmentation"
+        )
+    if args.partial_points_source == "segmentation_cache":
+        if args.segmentation_cache_root is None:
+            raise ValueError(
+                "--segmentation-cache-root is required when "
+                "--partial-points-source segmentation_cache"
+            )
+        if not args.segmentation_cache_root.is_dir():
+            raise FileNotFoundError(
+                f"--segmentation-cache-root does not exist: {args.segmentation_cache_root}"
+            )
+    elif args.segmentation_cache_root is not None:
+        raise ValueError(
+            "--segmentation-cache-root requires --partial-points-source segmentation_cache"
+        )
+    if not 0.0 <= args.segmentation_threshold <= 1.0:
+        raise ValueError("--segmentation-threshold must be in [0, 1]")
+    if args.segmentation_point_count <= 0:
+        raise ValueError("--segmentation-point-count must be positive")
     if args.save_every < 0:
         raise ValueError("--save-every must be non-negative")
     if args.prefetch_factor <= 0:

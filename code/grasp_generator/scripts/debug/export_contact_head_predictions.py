@@ -13,6 +13,10 @@ from tqdm import tqdm
 from grasp_generator.datasets import PackedDexGraspNetManoDataset
 from grasp_generator.datasets.ply import write_colored_point_cloud_ply
 from grasp_generator.models import ContactMapHead, GraspGeneratorModel
+from grasp_generator.scripts.train.train_grasp_generator import (
+    apply_partial_points_source,
+    apply_point_translation_normalization,
+)
 
 
 PARTIAL_COLOR = (80, 170, 255)
@@ -81,9 +85,15 @@ def export_contact_predictions(args: argparse.Namespace) -> dict[str, Any]:
         requested=str(args.posterior_conditioning),
     )
     backbone_weights = _resolve_backbone_weights(args, contact_checkpoint)
+    partial_points_source = _checkpoint_contract(contact_checkpoint, "partial_points_source")
+    point_translation_normalization = _checkpoint_contract(
+        contact_checkpoint,
+        "point_translation_normalization",
+    )
 
     dataset = PackedDexGraspNetManoDataset(
         args.packed_root,
+        include_metadata=True,
         include_debug_fields=True,
         include_contact_fields=True,
         split=None if args.split == "all" else str(args.split),
@@ -118,6 +128,8 @@ def export_contact_predictions(args: argparse.Namespace) -> dict[str, Any]:
                 head=head,
                 output_dir=output_dir / _sample_dir_name(index, sample),
                 device=device,
+                partial_points_source=partial_points_source,
+                point_translation_normalization=point_translation_normalization,
             )
         )
 
@@ -133,6 +145,8 @@ def export_contact_predictions(args: argparse.Namespace) -> dict[str, Any]:
         "device": str(device),
         "backbone_weights": backbone_weights,
         "posterior_conditioning": posterior_conditioning,
+        "partial_points_source": partial_points_source,
+        "point_translation_normalization": point_translation_normalization,
         "records": records,
     }
     _write_json(output_dir / "debug_manifest.json", manifest)
@@ -147,17 +161,37 @@ def _export_one_sample(
     head: ContactMapHead,
     output_dir: Path,
     device: torch.device,
+    partial_points_source: str,
+    point_translation_normalization: str,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True)
-    partial_points = sample["partial_points"].unsqueeze(0).to(device)
+    batch = {
+        key: value.unsqueeze(0) if isinstance(value, torch.Tensor) else value
+        for key, value in sample.items()
+    }
+    contact_points = batch["partial_points"]
+    apply_partial_points_source(
+        batch,
+        args=argparse.Namespace(partial_points_source=partial_points_source),
+    )
+    if point_translation_normalization != "none":
+        apply_point_translation_normalization(
+            batch,
+            args=argparse.Namespace(
+                point_translation_normalization=point_translation_normalization,
+            ),
+        )
+        contact_points = contact_points - batch["object_center_camera"].unsqueeze(1)
+    backbone_points = batch["partial_points"].to(device)
+    contact_points = contact_points.to(device)
     with torch.inference_mode():
-        encoded = backbone.encoder(partial_points)
+        encoded = backbone.encoder(backbone_points)
         prior = backbone.prior_encoder(
             partial_feature=encoded.latent_input,
             sample_latent=False,
         )
         output = head(
-            points=partial_points,
+            points=contact_points,
             condition_feature=encoded.latent_input,
             prior_mu=prior.mu,
         )
@@ -165,32 +199,33 @@ def _export_one_sample(
     logits = output.logits.squeeze(0).detach().cpu().numpy().astype(np.float32)
     target = sample["contact_target"].detach().cpu().numpy().astype(np.float32)
     distance = sample["contact_distance_m"].detach().cpu().numpy().astype(np.float32)
-    partial_gripper = sample["partial_points_raw"].detach().cpu().numpy().astype(np.float32)
-    full_gripper = sample["full_points_raw"].detach().cpu().numpy().astype(np.float32)
-    partial_object = sample["partial_points_object"].detach().cpu().numpy().astype(np.float32)
+    partial_camera = sample["partial_points_raw"].detach().cpu().numpy().astype(np.float32)
+    full_camera = sample["full_points_raw"].detach().cpu().numpy().astype(np.float32)
+    object_t_camera = sample["object_T_camera"].detach().cpu().numpy().astype(np.float32)
+    partial_object = _transform_points(object_t_camera, partial_camera)
     full_object = sample["full_points_object"].detach().cpu().numpy().astype(np.float32)
 
     paths = {
-        "partial_gripper": output_dir / "object_partial_points_gripper.ply",
-        "full_gripper": output_dir / "object_full_points_gripper.ply",
-        "partial_object": output_dir / "object_partial_points_object.ply",
+        "partial_camera": output_dir / "scene_partial_points_camera.ply",
+        "full_camera": output_dir / "object_full_points_camera.ply",
+        "partial_object": output_dir / "scene_partial_points_object.ply",
         "full_object": output_dir / "object_full_points_object.ply",
-        "gt_contact_gripper": output_dir / "contact_gt_gripper.ply",
+        "gt_contact_camera": output_dir / "contact_gt_camera.ply",
         "gt_contact_object": output_dir / "contact_gt_object.ply",
-        "pred_contact_gripper": output_dir / "contact_pred_gripper.ply",
+        "pred_contact_camera": output_dir / "contact_pred_camera.ply",
         "pred_contact_object": output_dir / "contact_pred_object.ply",
-        "abs_error_gripper": output_dir / "contact_abs_error_gripper.ply",
+        "abs_error_camera": output_dir / "contact_abs_error_camera.ply",
         "abs_error_object": output_dir / "contact_abs_error_object.ply",
     }
     write_colored_point_cloud_ply(
-        paths["partial_gripper"],
-        partial_gripper,
-        _solid_colors(partial_gripper.shape[0], PARTIAL_COLOR),
+        paths["partial_camera"],
+        partial_camera,
+        _solid_colors(partial_camera.shape[0], PARTIAL_COLOR),
     )
     write_colored_point_cloud_ply(
-        paths["full_gripper"],
-        full_gripper,
-        _solid_colors(full_gripper.shape[0], FULL_COLOR),
+        paths["full_camera"],
+        full_camera,
+        _solid_colors(full_camera.shape[0], FULL_COLOR),
     )
     write_colored_point_cloud_ply(
         paths["partial_object"],
@@ -202,12 +237,12 @@ def _export_one_sample(
         full_object,
         _solid_colors(full_object.shape[0], FULL_COLOR),
     )
-    write_colored_point_cloud_ply(paths["gt_contact_gripper"], partial_gripper, _heatmap_colors(target))
+    write_colored_point_cloud_ply(paths["gt_contact_camera"], partial_camera, _heatmap_colors(target))
     write_colored_point_cloud_ply(paths["gt_contact_object"], partial_object, _heatmap_colors(target))
-    write_colored_point_cloud_ply(paths["pred_contact_gripper"], partial_gripper, _heatmap_colors(scores))
+    write_colored_point_cloud_ply(paths["pred_contact_camera"], partial_camera, _heatmap_colors(scores))
     write_colored_point_cloud_ply(paths["pred_contact_object"], partial_object, _heatmap_colors(scores))
     abs_error = np.abs(scores - target)
-    write_colored_point_cloud_ply(paths["abs_error_gripper"], partial_gripper, _heatmap_colors(abs_error))
+    write_colored_point_cloud_ply(paths["abs_error_camera"], partial_camera, _heatmap_colors(abs_error))
     write_colored_point_cloud_ply(paths["abs_error_object"], partial_object, _heatmap_colors(abs_error))
 
     metrics = _contact_metrics(scores=scores, target=target, distance=distance)
@@ -216,6 +251,10 @@ def _export_one_sample(
         "dataset_index": int(sample.get("dataset_index", sample_index)),
         "object_code": str(sample.get("object_code", "")),
         "grasp_index": int(sample.get("grasp_index", -1)),
+        "partial_points_source": partial_points_source,
+        "point_translation_normalization": point_translation_normalization,
+        "backbone_point_count": int(backbone_points.shape[1]),
+        "contact_point_count": int(contact_points.shape[1]),
         "score_min": float(np.min(scores)) if scores.size else 0.0,
         "score_max": float(np.max(scores)) if scores.size else 0.0,
         "score_mean": float(np.mean(scores)) if scores.size else 0.0,
@@ -280,6 +319,17 @@ def _resolve_backbone_weights(
         if value in ("ema", "model"):
             return str(value)
     return "ema"
+
+
+def _checkpoint_contract(checkpoint: dict[str, Any], key: str) -> str:
+    value = checkpoint.get(key)
+    if value is None:
+        checkpoint_args = checkpoint.get("args", {})
+        if isinstance(checkpoint_args, dict):
+            value = checkpoint_args.get(key)
+    if value is None:
+        raise KeyError(f"contact checkpoint does not store {key}")
+    return str(value)
 
 
 def _resolve_posterior_conditioning(
@@ -364,6 +414,14 @@ def _heatmap_colors(values: np.ndarray) -> np.ndarray:
 
 def _solid_colors(count: int, color: tuple[int, int, int]) -> np.ndarray:
     return np.repeat(np.asarray(color, dtype=np.uint8)[None, :], count, axis=0)
+
+
+def _transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
+    transform = np.asarray(transform, dtype=np.float32).reshape(4, 4)
+    points = np.asarray(points, dtype=np.float32)
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError(f"points must have shape (N, 3), got {points.shape}")
+    return (points @ transform[:3, :3].T + transform[:3, 3]).astype(np.float32)
 
 
 def _sample_dir_name(index: int, sample: dict[str, Any]) -> str:

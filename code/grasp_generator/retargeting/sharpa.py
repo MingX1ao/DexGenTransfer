@@ -8,9 +8,12 @@ from scipy.spatial.transform import Rotation
 from grasp_generator.retargeting.mano_landmarks import MANO_LANDMARK_NAMES
 from grasp_generator.retargeting.robot_hand_model import RobotHandSpec
 
-SHARPA_WAVE_RIGHT_GRIPPER_ORIENT_CORRECTION = (
-    Rotation.from_euler("z", -90.0, degrees=True)
-    * Rotation.from_euler("y", -90.0, degrees=True)
+_SHARPA_WAVE_RIGHT_CORRECTION_AXIS = np.array([0.56, -0.67, -0.48])
+_SHARPA_WAVE_RIGHT_CORRECTION_AXIS /= np.linalg.norm(
+    _SHARPA_WAVE_RIGHT_CORRECTION_AXIS
+)
+SHARPA_WAVE_RIGHT_GRIPPER_ORIENT_CORRECTION = Rotation.from_rotvec(
+    np.deg2rad(120.0) * _SHARPA_WAVE_RIGHT_CORRECTION_AXIS
 )
 
 
@@ -79,7 +82,7 @@ def sharpa_wave_right_global_orient_from_gripper_mano(
     mano_global_orient_object: np.ndarray,
     gripper_t_object: np.ndarray,
 ) -> np.ndarray:
-    """Initialize Sharpa orientation by applying the observed gripper-frame offset."""
+    """Initialize Sharpa orientation with its local-frame offset from MANO."""
     orient = np.asarray(mano_global_orient_object, dtype=np.float32)
     if orient.ndim != 1 or orient.shape[0] != 3:
         raise ValueError(
@@ -87,12 +90,8 @@ def sharpa_wave_right_global_orient_from_gripper_mano(
             f"{orient.shape}"
         )
     gripper_t_object = np.asarray(gripper_t_object, dtype=np.float32).reshape(4, 4)
-    gripper_r_object = Rotation.from_matrix(gripper_t_object[:3, :3])
-    object_r_gripper = gripper_r_object.inv()
     object_r_mano = Rotation.from_rotvec(orient)
-    gripper_r_mano = gripper_r_object * object_r_mano
-    gripper_r_sharpa = SHARPA_WAVE_RIGHT_GRIPPER_ORIENT_CORRECTION * gripper_r_mano
-    object_r_sharpa = object_r_gripper * gripper_r_sharpa
+    object_r_sharpa = object_r_mano * SHARPA_WAVE_RIGHT_GRIPPER_ORIENT_CORRECTION
     return object_r_sharpa.as_rotvec().astype(np.float32)
 
 
