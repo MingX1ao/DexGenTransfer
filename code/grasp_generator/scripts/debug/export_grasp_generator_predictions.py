@@ -22,6 +22,10 @@ from grasp_generator.retargeting import (
     supported_robot_hand_debug_types,
 )
 from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
+from grasp_generator.scripts.train.train_grasp_generator import (
+    apply_partial_points_source,
+    apply_point_translation_normalization,
+)
 
 
 OBJECT_COLOR = (180, 180, 180)
@@ -103,10 +107,12 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
     device = _resolve_device(args.device)
     dataset = PackedDexGraspNetManoDataset(
         args.packed_root,
+        include_metadata=True,
         include_debug_fields=True,
         split=args.split,
     )
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    training_args = _training_args_from_checkpoint(checkpoint)
     target_normalizer = _target_normalizer_from_checkpoint(checkpoint)
     posterior_conditioning = _resolve_posterior_conditioning(
         checkpoint,
@@ -149,6 +155,7 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
                 diffusion_schedule=diffusion_schedule,
                 mano_model=mano_model,
                 target_normalizer=target_normalizer,
+                training_args=training_args,
                 output_dir=output_dir / _sample_dir_name(index, sample),
                 device=device,
                 hand_exporter=hand_exporter,
@@ -169,6 +176,8 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         "hand_type": str(args.hand_type),
         "weights": args.weights,
         "posterior_conditioning": posterior_conditioning,
+        "partial_points_source": training_args.partial_points_source,
+        "point_translation_normalization": training_args.point_translation_normalization,
         "retarget_landmark_fit_steps": int(args.retarget_landmark_fit_steps),
         "seed": int(args.seed),
         "records": records,
@@ -185,16 +194,27 @@ def _export_one_sample(
     diffusion_schedule: DDPMSchedule,
     mano_model: ManoModel,
     target_normalizer: GraspTargetNormalizer,
+    training_args: argparse.Namespace,
     output_dir: Path,
     device: torch.device,
     hand_exporter: RobotHandDebugExporter | None = None,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True)
-    partial_points = sample["partial_points"].unsqueeze(0).to(device)
-    full_points = sample["full_points"].unsqueeze(0).to(device)
-    grasp_target = sample["grasp_target"].unsqueeze(0).to(device)
+    batch = {
+        key: value.unsqueeze(0).to(device) if isinstance(value, torch.Tensor) else value
+        for key, value in sample.items()
+    }
+    apply_partial_points_source(batch, args=training_args)
+    apply_point_translation_normalization(batch, args=training_args)
+    partial_points = batch["partial_points"]
+    full_points = batch["full_points"]
+    grasp_target = batch["grasp_target"]
     normalized_grasp_target = target_normalizer.normalize_tensor(grasp_target)
-    prior_prediction = model.sample(partial_points, diffusion_schedule=diffusion_schedule)
+    prior_prediction = model.sample(
+        partial_points,
+        diffusion_schedule=diffusion_schedule,
+        sample_latent=False,
+    )
     posterior_prediction = model.sample_posterior(
         partial_points,
         full_points,
@@ -211,50 +231,64 @@ def _export_one_sample(
         target_normalizer=target_normalizer,
     )
 
+    object_center_camera = (
+        batch.get("object_center_camera", torch.zeros_like(batch["wrist_translation"]))[0]
+        .detach()
+        .cpu()
+        .numpy()
+        .astype(np.float32)
+    )
+    prior_wrist_raw += object_center_camera
+    posterior_wrist_raw += object_center_camera
+    gt_wrist_raw = (
+        batch["wrist_translation"][0].detach().cpu().numpy().astype(np.float32)
+        + object_center_camera
+    )
     gt_orient_raw = sample["mano_orient_raw"].detach().cpu().numpy().astype(np.float32)
     gt_hand_pose_raw = sample["hand_pose_raw"].detach().cpu().numpy().astype(np.float32)
-    gt_wrist_raw = sample["wrist_translation_raw"].detach().cpu().numpy().astype(np.float32)
     mano_betas = sample["mano_betas"].detach().cpu().numpy().astype(np.float32)
 
-    object_t_gripper = sample["object_T_gripper"].detach().cpu().numpy().astype(np.float32)
-    partial_points_object = sample["partial_points_object"].detach().cpu().numpy().astype(np.float32)
-    gripper_t_object = _invert_transform(object_t_gripper)
-    partial_points_gripper = sample["partial_points_raw"].detach().cpu().numpy().astype(np.float32)
-    full_points_gripper = sample["full_points_raw"].detach().cpu().numpy().astype(np.float32)
+    object_t_camera = sample["object_T_camera"].detach().cpu().numpy().astype(np.float32)
+    camera_t_object = _invert_transform(object_t_camera)
+    partial_points_camera = (
+        sample["object_partial_points_camera"].detach().cpu().numpy().astype(np.float32)
+    )
+    partial_points_object = _transform_points(object_t_camera, partial_points_camera)
+    full_points_camera = sample["full_points_raw"].detach().cpu().numpy().astype(np.float32)
     full_points_object = sample["full_points_object"].detach().cpu().numpy().astype(np.float32)
 
-    gt_global_orient = _mano_orient_gripper_to_object(
-        object_t_gripper,
+    gt_global_orient = _mano_orient_camera_to_object(
+        object_t_camera,
         gt_orient_raw,
     )
-    prior_global_orient = _mano_orient_gripper_to_object(
-        object_t_gripper,
+    prior_global_orient = _mano_orient_camera_to_object(
+        object_t_camera,
         prior_orient_raw,
     )
-    posterior_global_orient = _mano_orient_gripper_to_object(
-        object_t_gripper,
+    posterior_global_orient = _mano_orient_camera_to_object(
+        object_t_camera,
         posterior_orient_raw,
     )
-    gt_translation = _mano_translation_for_wrist_gripper(
+    gt_translation = _mano_translation_for_wrist_camera(
         mano_model=mano_model,
-        object_t_gripper=object_t_gripper,
-        wrist_translation_gripper=gt_wrist_raw,
+        object_t_camera=object_t_camera,
+        wrist_translation_camera=gt_wrist_raw,
         global_orient=gt_global_orient,
         hand_pose=gt_hand_pose_raw,
         betas=mano_betas,
     )
-    prior_translation = _mano_translation_for_wrist_gripper(
+    prior_translation = _mano_translation_for_wrist_camera(
         mano_model=mano_model,
-        object_t_gripper=object_t_gripper,
-        wrist_translation_gripper=prior_wrist_raw,
+        object_t_camera=object_t_camera,
+        wrist_translation_camera=prior_wrist_raw,
         global_orient=prior_global_orient,
         hand_pose=prior_hand_pose_raw,
         betas=mano_betas,
     )
-    posterior_translation = _mano_translation_for_wrist_gripper(
+    posterior_translation = _mano_translation_for_wrist_camera(
         mano_model=mano_model,
-        object_t_gripper=object_t_gripper,
-        wrist_translation_gripper=posterior_wrist_raw,
+        object_t_camera=object_t_camera,
+        wrist_translation_camera=posterior_wrist_raw,
         global_orient=posterior_global_orient,
         hand_pose=posterior_hand_pose_raw,
         betas=mano_betas,
@@ -281,41 +315,41 @@ def _export_one_sample(
         betas=mano_betas,
         transl=posterior_translation,
     )
-    gt_vertices_gripper = _transform_points(gripper_t_object, gt_vertices)
-    prior_vertices_gripper = _transform_points(gripper_t_object, prior_vertices)
-    posterior_vertices_gripper = _transform_points(gripper_t_object, posterior_vertices)
+    gt_vertices_camera = _transform_points(camera_t_object, gt_vertices)
+    prior_vertices_camera = _transform_points(camera_t_object, prior_vertices)
+    posterior_vertices_camera = _transform_points(camera_t_object, posterior_vertices)
 
-    partial_gripper_path = output_dir / "object_partial_points_gripper.ply"
-    full_gripper_path = output_dir / "object_full_points_gripper.ply"
+    partial_camera_path = output_dir / "object_partial_points_camera.ply"
+    full_camera_path = output_dir / "object_full_points_camera.ply"
     partial_object_path = output_dir / "object_partial_points_object.ply"
     full_object_path = output_dir / "object_full_points_object.ply"
-    gt_gripper_path = output_dir / "mano_gt_gripper.ply"
-    prior_gripper_path = output_dir / "mano_prior_gripper.ply"
-    posterior_gripper_path = output_dir / "mano_posterior_gripper.ply"
+    gt_camera_path = output_dir / "mano_gt_camera.ply"
+    prior_camera_path = output_dir / "mano_prior_camera.ply"
+    posterior_camera_path = output_dir / "mano_posterior_camera.ply"
     gt_object_path = output_dir / "mano_gt_object.ply"
     prior_object_path = output_dir / "mano_prior_object.ply"
     posterior_object_path = output_dir / "mano_posterior_object.ply"
-    write_point_cloud_ply(partial_gripper_path, partial_points_gripper, rgb=OBJECT_COLOR)
-    write_point_cloud_ply(full_gripper_path, full_points_gripper, rgb=OBJECT_COLOR)
+    write_point_cloud_ply(partial_camera_path, partial_points_camera, rgb=OBJECT_COLOR)
+    write_point_cloud_ply(full_camera_path, full_points_camera, rgb=OBJECT_COLOR)
     write_point_cloud_ply(partial_object_path, partial_points_object, rgb=OBJECT_COLOR)
     write_point_cloud_ply(full_object_path, full_points_object, rgb=OBJECT_COLOR)
     write_colored_mesh_ply(
-        gt_gripper_path,
-        gt_vertices_gripper,
+        gt_camera_path,
+        gt_vertices_camera,
         mano_model.faces,
-        _solid_colors(gt_vertices_gripper.shape[0], GT_MANO_COLOR),
+        _solid_colors(gt_vertices_camera.shape[0], GT_MANO_COLOR),
     )
     write_colored_mesh_ply(
-        prior_gripper_path,
-        prior_vertices_gripper,
+        prior_camera_path,
+        prior_vertices_camera,
         mano_model.faces,
-        _solid_colors(prior_vertices_gripper.shape[0], PRED_MANO_COLOR),
+        _solid_colors(prior_vertices_camera.shape[0], PRED_MANO_COLOR),
     )
     write_colored_mesh_ply(
-        posterior_gripper_path,
-        posterior_vertices_gripper,
+        posterior_camera_path,
+        posterior_vertices_camera,
         mano_model.faces,
-        _solid_colors(posterior_vertices_gripper.shape[0], POSTERIOR_MANO_COLOR),
+        _solid_colors(posterior_vertices_camera.shape[0], POSTERIOR_MANO_COLOR),
     )
     write_colored_mesh_ply(
         gt_object_path,
@@ -339,7 +373,7 @@ def _export_one_sample(
     if hand_exporter is not None:
         hand_metadata = hand_exporter.export_predictions(
             output_dir=output_dir,
-            gripper_t_object=gripper_t_object,
+            gripper_t_object=camera_t_object,
             predictions={
                 "prior": RobotHandPrediction(
                     global_orient=prior_global_orient,
@@ -358,35 +392,37 @@ def _export_one_sample(
         "object_code": str(sample["object_code"]),
         "grasp_index": int(sample["grasp_index"]),
         "frame_contract": (
-            "Training uses partial_points/full_points in the gripper frame. "
-            "v4 stores object-frame debug arrays and sampled object_T_gripper "
-            "inside the packed arrays."
+            "Training uses partial_points/full_points in the camera frame; "
+            "object_partial_center_camera is subtracted before inference and restored "
+            "on predicted wrist translations before export; object_T_camera then maps "
+            "the camera frame into the object frame."
         ),
-        "object_partial_points_gripper_ply": partial_gripper_path.as_posix(),
-        "object_full_points_gripper_ply": full_gripper_path.as_posix(),
-        "mano_gt_gripper_ply": gt_gripper_path.as_posix(),
-        "mano_prior_gripper_ply": prior_gripper_path.as_posix(),
-        "mano_posterior_gripper_ply": posterior_gripper_path.as_posix(),
+        "object_partial_center_camera": object_center_camera.tolist(),
+        "object_partial_points_camera_ply": partial_camera_path.as_posix(),
+        "object_full_points_camera_ply": full_camera_path.as_posix(),
+        "mano_gt_camera_ply": gt_camera_path.as_posix(),
+        "mano_prior_camera_ply": prior_camera_path.as_posix(),
+        "mano_posterior_camera_ply": posterior_camera_path.as_posix(),
         "object_partial_points_object_ply": partial_object_path.as_posix(),
         "object_full_points_object_ply": full_object_path.as_posix(),
         "mano_gt_object_ply": gt_object_path.as_posix(),
         "mano_prior_object_ply": prior_object_path.as_posix(),
         "mano_posterior_object_ply": posterior_object_path.as_posix(),
         **hand_metadata,
-        "gt_wrist_translation_gripper_raw": gt_wrist_raw.tolist(),
-        "prior_wrist_translation_gripper_raw": prior_wrist_raw.tolist(),
-        "posterior_wrist_translation_gripper_raw": posterior_wrist_raw.tolist(),
+        "gt_wrist_translation_camera_raw": gt_wrist_raw.tolist(),
+        "prior_wrist_translation_camera_raw": prior_wrist_raw.tolist(),
+        "posterior_wrist_translation_camera_raw": posterior_wrist_raw.tolist(),
         "gt_mano_global_orient_object": gt_global_orient.tolist(),
         "prior_mano_global_orient_object": prior_global_orient.tolist(),
         "posterior_mano_global_orient_object": posterior_global_orient.tolist(),
         "gt_mano_translation_object": gt_translation.tolist(),
         "prior_mano_translation_object": prior_translation.tolist(),
         "posterior_mano_translation_object": posterior_translation.tolist(),
-        "gt_mano_translation_gripper": gt_wrist_raw[:3].tolist(),
-        "prior_mano_translation_gripper": prior_wrist_raw[:3].tolist(),
-        "posterior_mano_translation_gripper": posterior_wrist_raw[:3].tolist(),
-        "camera_offset_m": float(sample["camera_offset_m"].detach().cpu().numpy()),
-        "view_jitter_rotvec": sample["view_jitter_rotvec"].detach().cpu().numpy().astype(float).tolist(),
+        "gt_mano_translation_camera": gt_wrist_raw[:3].tolist(),
+        "prior_mano_translation_camera": prior_wrist_raw[:3].tolist(),
+        "posterior_mano_translation_camera": posterior_wrist_raw[:3].tolist(),
+        "camera_offset_m": float(_sample_numpy(sample, "camera_offset_m")),
+        "view_jitter_rotvec": _sample_numpy(sample, "view_jitter_rotvec").astype(float).tolist(),
         "prior_metrics": _prediction_metrics(
             wrist_raw=prior_wrist_raw,
             mano_orient_raw=prior_orient_raw,
@@ -435,6 +471,17 @@ def _resolve_posterior_conditioning(
         if value in ("target_film", "full_feature_only"):
             return str(value)
     return "target_film"
+
+
+def _training_args_from_checkpoint(checkpoint: dict[str, Any]) -> argparse.Namespace:
+    checkpoint_args = checkpoint.get("args")
+    if not isinstance(checkpoint_args, dict):
+        raise KeyError("checkpoint does not contain training args")
+    required = ("partial_points_source", "point_translation_normalization")
+    missing = [key for key in required if key not in checkpoint_args]
+    if missing:
+        raise KeyError(f"checkpoint training args missing: {', '.join(missing)}")
+    return argparse.Namespace(**checkpoint_args)
 
 
 def _target_normalizer_from_checkpoint(checkpoint: dict[str, Any]) -> GraspTargetNormalizer:
@@ -491,18 +538,18 @@ def _prediction_metrics(
     }
 
 
-def _mano_translation_for_wrist_gripper(
+def _mano_translation_for_wrist_camera(
     *,
     mano_model: ManoModel,
-    object_t_gripper: np.ndarray,
-    wrist_translation_gripper: np.ndarray,
+    object_t_camera: np.ndarray,
+    wrist_translation_camera: np.ndarray,
     global_orient: np.ndarray,
     hand_pose: np.ndarray,
     betas: np.ndarray,
 ) -> np.ndarray:
     wrist_translation_object = _transform_points(
-        object_t_gripper,
-        np.asarray(wrist_translation_gripper, dtype=np.float32).reshape(1, 3),
+        object_t_camera,
+        np.asarray(wrist_translation_camera, dtype=np.float32).reshape(1, 3),
     ).reshape(3)
     zero_translation = np.zeros(3, dtype=np.float32)
     zero_output = mano_model.forward(
@@ -515,16 +562,16 @@ def _mano_translation_for_wrist_gripper(
     return (wrist_translation_object - wrist_at_zero).astype(np.float32)
 
 
-def _mano_orient_gripper_to_object(
-    object_t_gripper: np.ndarray,
-    mano_orient_gripper: np.ndarray,
+def _mano_orient_camera_to_object(
+    object_t_camera: np.ndarray,
+    mano_orient_camera: np.ndarray,
 ) -> np.ndarray:
-    object_t_gripper = np.asarray(object_t_gripper, dtype=np.float32).reshape(4, 4)
-    object_r_gripper = object_t_gripper[:3, :3]
-    gripper_r_mano = Rotation.from_rotvec(
-        np.asarray(mano_orient_gripper, dtype=np.float32).reshape(3)
+    object_t_camera = np.asarray(object_t_camera, dtype=np.float32).reshape(4, 4)
+    object_r_camera = object_t_camera[:3, :3]
+    camera_r_mano = Rotation.from_rotvec(
+        np.asarray(mano_orient_camera, dtype=np.float32).reshape(3)
     ).as_matrix()
-    object_r_mano = object_r_gripper @ gripper_r_mano
+    object_r_mano = object_r_camera @ camera_r_mano
     return Rotation.from_matrix(object_r_mano).as_rotvec().astype(np.float32)
 
 
@@ -581,6 +628,17 @@ def _sample_dir_name(sample_index: int, sample: dict[str, Any]) -> str:
     object_code = str(sample["object_code"])
     grasp_index = int(sample["grasp_index"])
     return f"sample_{sample_index:06d}_{object_code}_grasp_{grasp_index:06d}"
+
+
+def _sample_numpy(sample: dict[str, Any], key: str) -> np.ndarray:
+    value = sample.get(key)
+    if value is None:
+        value = sample.get("metadata", {}).get(key)
+    if value is None:
+        raise KeyError(f"packed sample does not provide required debug field: {key}")
+    if isinstance(value, torch.Tensor):
+        value = value.detach().cpu().numpy()
+    return np.asarray(value)
 
 
 def _solid_colors(count: int, color: tuple[int, int, int]) -> np.ndarray:

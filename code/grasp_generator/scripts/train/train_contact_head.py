@@ -94,7 +94,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--partial-points-source",
         choices=("auto", "scene", "object"),
         default="auto",
-        help="Partial point source contract. auto follows the backbone checkpoint.",
+        help=(
+            "Frozen-backbone input source. The contact head always predicts on the "
+            "packed scene partial_points so its output matches scene contact targets. "
+            "auto follows the backbone checkpoint."
+        ),
     )
     parser.add_argument("--no-progress", action="store_true")
     return parser
@@ -371,6 +375,7 @@ def _run_epoch(
     context = torch.enable_grad() if train else torch.no_grad()
     with context:
         for batch in iterator:
+            contact_points = batch["partial_points"]
             apply_partial_points_source(
                 batch,
                 args=argparse.Namespace(partial_points_source=partial_points_source),
@@ -382,21 +387,23 @@ def _run_epoch(
                         point_translation_normalization=point_translation_normalization,
                     ),
                 )
-            partial_points = batch["partial_points"].to(device, non_blocking=True)
+                contact_points = contact_points - batch["object_center_camera"].unsqueeze(1)
+            backbone_points = batch["partial_points"].to(device, non_blocking=True)
+            contact_points = contact_points.to(device, non_blocking=True)
             target = batch["contact_target"].to(device, non_blocking=True)
             distance = batch.get("contact_distance_m")
             if isinstance(distance, torch.Tensor):
                 distance = distance.to(device, non_blocking=True)
             with torch.no_grad():
                 with _autocast_context(device=device, dtype=amp_dtype, enabled=use_amp):
-                    encoded = backbone.encoder(partial_points)
+                    encoded = backbone.encoder(backbone_points)
                     prior = backbone.prior_encoder(
                         partial_feature=encoded.latent_input,
                         sample_latent=False,
                     )
             with _autocast_context(device=device, dtype=amp_dtype, enabled=use_amp):
                 output = head(
-                    points=partial_points,
+                    points=contact_points,
                     condition_feature=encoded.latent_input,
                     prior_mu=prior.mu,
                 )
@@ -419,7 +426,7 @@ def _run_epoch(
                 else:
                     loss.backward()
                     optimizer.step()
-            batch_size = int(partial_points.shape[0])
+            batch_size = int(contact_points.shape[0])
             stats.update("loss", loss, weight=batch_size)
             stats.update("bce", bce, weight=batch_size)
             stats.update("mse", mse, weight=batch_size)

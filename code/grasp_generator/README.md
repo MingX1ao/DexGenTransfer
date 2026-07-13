@@ -402,7 +402,7 @@ cd /data/home/wjh/Gripper-Hand-Adapter
 OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   -m grasp_generator.scripts.train.train_contact_head \
   --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_wrist_scene_packed_v6 \
-  --backbone-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260701_151722/best.pt \
+  --backbone-checkpoint outputs/grasp_generator/train_grasp_generator_packed/<run_id>/best.pt \
   --output-root outputs/grasp_generator/train_contact_head \
   --epochs 20 \
   --batch-size 64 \
