@@ -76,6 +76,15 @@ class RobotHandModel:
         target_device = device or self._device
         target_dtype = dtype or self._dtype
         self.chain = self.chain.to(device=target_device, dtype=target_dtype)
+        # pytorch_kinematics traverses these tensors from Python and repeatedly
+        # calls .item() on them.  Keeping static topology on CUDA therefore
+        # introduces a device synchronization for every visited frame/joint.
+        # They are indices/control-flow data, not differentiable model state.
+        self.chain.parents_indices = [
+            indices.cpu() for indices in self.chain.parents_indices
+        ]
+        self.chain.joint_indices = self.chain.joint_indices.cpu()
+        self.chain.joint_type_indices = self.chain.joint_type_indices.cpu()
         self.joint_limits = RobotJointLimits(
             joint_names=self.joint_limits.joint_names,
             lower=self.joint_limits.lower.to(device=target_device, dtype=target_dtype),
@@ -168,6 +177,7 @@ class RobotHandLandmarkFitConfig:
     joint_reg_weight: float = 1e-3
     trans_reg_weight: float = 1e-4
     orient_reg_weight: float = 1e-4
+    record_history: bool = False
 
 
 @dataclass(frozen=True)
@@ -270,7 +280,9 @@ class RobotHandLandmarkFitter:
             optimizer.step()
             with torch.no_grad():
                 joints.copy_(self.hand_model.clamp_joints(joints))
-            if step == 0 or step == self.config.steps - 1 or (step + 1) % 50 == 0:
+            if self.config.record_history and (
+                step == 0 or step == self.config.steps - 1 or (step + 1) % 50 == 0
+            ):
                 history.append(
                     {
                         "step": float(step + 1),

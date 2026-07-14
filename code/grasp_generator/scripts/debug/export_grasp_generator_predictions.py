@@ -57,6 +57,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Override the contact backbone checkpoint stored in the contact checkpoint.",
     )
     parser.add_argument("--packed-root", type=Path, required=True)
+    parser.add_argument(
+        "--segmentation-cache-root",
+        type=Path,
+        default=None,
+        help="Override the segmentation cache path stored in the grasp checkpoint.",
+    )
     parser.add_argument("--mano-asset-root", type=Path, default=Path("data/HandsAndObejects/mano"))
     parser.add_argument("--mano-side", choices=("right", "left"), default="right")
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -70,6 +76,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-samples", type=int, default=16)
     parser.add_argument("--diffusion-steps", type=int, default=100)
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument(
+        "--optimization-device",
+        type=str,
+        default="cpu",
+        help=(
+            "Device used by robot-hand retargeting and contact refinement. "
+            "Defaults to CPU because the current batch-1 FK workload is faster there."
+        ),
+    )
     parser.add_argument(
         "--hand-type",
         choices=("", *supported_robot_hand_debug_types()),
@@ -97,15 +112,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--retarget-landmark-fit-steps",
         type=int,
-        default=50,
+        default=75,
         help=(
             "Landmark fitting steps for optional robot-hand retargeting export. "
             "Use 0 only for seed-mapping diagnostics."
         ),
     )
-    parser.add_argument("--refinement-steps", type=int, default=150)
-    parser.add_argument("--refinement-learning-rate", type=float, default=1e-2)
+    parser.add_argument("--refinement-steps", type=int, default=20)
+    parser.add_argument("--refinement-learning-rate", type=float, default=1e-1)
     parser.add_argument("--refinement-top-contact-points", type=int, default=128)
+    parser.add_argument("--refinement-penetration-weight", type=float, default=100.0)
+    parser.add_argument("--refinement-penetration-margin-m", type=float, default=0.0)
+    parser.add_argument("--refinement-sdf-normal-neighbors", type=int, default=16)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
@@ -130,15 +148,27 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
     output_dir.mkdir(parents=True)
 
     device = _resolve_device(args.device)
+    checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    training_args = _training_args_from_checkpoint(checkpoint)
+    segmentation_cache_root = _resolve_segmentation_cache_root(args, training_args)
     dataset = PackedDexGraspNetManoDataset(
         args.packed_root,
         include_metadata=True,
         include_debug_fields=True,
         include_contact_fields=True,
+        segmentation_cache_root=segmentation_cache_root,
         split=None if args.split == "all" else args.split,
     )
-    checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
-    training_args = _training_args_from_checkpoint(checkpoint)
+    scene_dataset = (
+        PackedDexGraspNetManoDataset(
+            args.packed_root,
+            include_debug_fields=True,
+            include_contact_fields=True,
+            split=None if args.split == "all" else args.split,
+        )
+        if segmentation_cache_root is not None
+        else dataset
+    )
     target_normalizer = _target_normalizer_from_checkpoint(checkpoint)
     posterior_conditioning = _resolve_posterior_conditioning(
         checkpoint,
@@ -201,7 +231,7 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         hand_type=str(args.hand_type),
         mano_root=args.mano_asset_root.resolve(),
         mano_side=args.mano_side,
-        device=args.device,
+        device=args.optimization_device,
         landmark_fit_steps=int(args.retarget_landmark_fit_steps),
     )
     contact_refiner = (
@@ -213,7 +243,10 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
                 steps=int(args.refinement_steps),
                 learning_rate=float(args.refinement_learning_rate),
                 top_contact_points=int(args.refinement_top_contact_points),
-                device=str(args.device),
+                penetration_weight=float(args.refinement_penetration_weight),
+                penetration_margin_m=float(args.refinement_penetration_margin_m),
+                sdf_normal_neighbors=int(args.refinement_sdf_normal_neighbors),
+                device=str(args.optimization_device),
             ),
         )
     )
@@ -227,9 +260,11 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
     iterator = tqdm(selected, desc="prediction exports", unit="sample", disable=args.no_progress)
     for index in iterator:
         sample = dataset[index]
+        scene_sample = scene_dataset[index]
         records.append(
             _export_one_sample(
                 sample=sample,
+                scene_sample=scene_sample,
                 sample_index=index,
                 model=model,
                 contact_backbone=contact_backbone,
@@ -261,15 +296,24 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         "start_index_note": "Index is relative to the selected packed split.",
         "max_samples": int(args.max_samples),
         "diffusion_steps": int(args.diffusion_steps),
+        "optimization_device": str(args.optimization_device),
         "hand_type": str(args.hand_type),
         "weights": args.weights,
         "posterior_conditioning": posterior_conditioning,
         "partial_points_source": training_args.partial_points_source,
+        "segmentation_cache_root": (
+            segmentation_cache_root.resolve().as_posix()
+            if segmentation_cache_root is not None
+            else None
+        ),
         "point_translation_normalization": training_args.point_translation_normalization,
         "retarget_landmark_fit_steps": int(args.retarget_landmark_fit_steps),
         "refinement_steps": int(args.refinement_steps),
         "refinement_learning_rate": float(args.refinement_learning_rate),
         "refinement_top_contact_points": int(args.refinement_top_contact_points),
+        "refinement_penetration_weight": float(args.refinement_penetration_weight),
+        "refinement_penetration_margin_m": float(args.refinement_penetration_margin_m),
+        "refinement_sdf_normal_neighbors": int(args.refinement_sdf_normal_neighbors),
         "seed": int(args.seed),
         "records": records,
     }
@@ -280,6 +324,7 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
 def _export_one_sample(
     *,
     sample: dict[str, Any],
+    scene_sample: dict[str, Any],
     sample_index: int,
     model: GraspGeneratorModel,
     contact_backbone: GraspGeneratorModel,
@@ -318,7 +363,7 @@ def _export_one_sample(
         sample_latent=False,
     )
     contact_scores, contact_logits = _predict_contact_scores(
-        sample=sample,
+        sample=scene_sample,
         backbone=contact_backbone,
         head=contact_head,
         training_args=contact_training_args,
@@ -358,6 +403,7 @@ def _export_one_sample(
     partial_points_object = _transform_points(object_t_camera, partial_points_camera)
     contact_points_camera = sample["partial_points_raw"].detach().cpu().numpy().astype(np.float32)
     contact_points_object = _transform_points(object_t_camera, contact_points_camera)
+    sdf_points_object = sample["full_points_object"].detach().cpu().numpy().astype(np.float32)
     contact_target = sample["contact_target"].detach().cpu().numpy().astype(np.float32)
 
     gt_global_orient = _mano_orient_camera_to_object(
@@ -493,6 +539,7 @@ def _export_one_sample(
             refined = contact_refiner.refine(
                 object_points=contact_points_object,
                 contact_scores=contact_scores,
+                sdf_object_points=sdf_points_object,
                 seed_trans=retargeted.robot_trans,
                 seed_global_orient=retargeted.robot_global_orient,
                 seed_joints=retargeted.robot_joints,
@@ -511,7 +558,6 @@ def _export_one_sample(
         )
         prefix = hand_exporter.debug_spec.metadata_prefix
         hand_metadata[f"{prefix}_prior_fit_error"] = dict(retargeted.fit_error)
-        hand_metadata[f"{prefix}_refined_prior_history"] = refined.history
         hand_metadata[f"{prefix}_refined_prior_metadata"] = refined.metadata
         hand_metadata[f"{prefix}_joint_names"] = retargeted.robot_joint_names
 
@@ -726,6 +772,31 @@ def _training_args_from_checkpoint(checkpoint: dict[str, Any]) -> argparse.Names
     return argparse.Namespace(**checkpoint_args)
 
 
+def _resolve_segmentation_cache_root(
+    args: argparse.Namespace,
+    training_args: argparse.Namespace,
+) -> Path | None:
+    if str(training_args.partial_points_source) != "segmentation_cache":
+        if args.segmentation_cache_root is not None:
+            raise ValueError(
+                "--segmentation-cache-root can only be used with a segmentation_cache checkpoint"
+            )
+        return None
+    cache_root = args.segmentation_cache_root
+    if cache_root is None:
+        stored = getattr(training_args, "segmentation_cache_root", None)
+        if stored is not None:
+            cache_root = Path(stored)
+    if cache_root is None:
+        raise ValueError(
+            "segmentation_cache checkpoint does not store a cache path; "
+            "pass --segmentation-cache-root"
+        )
+    if not cache_root.is_dir():
+        raise FileNotFoundError(f"segmentation cache does not exist: {cache_root}")
+    return cache_root
+
+
 def _target_normalizer_from_checkpoint(checkpoint: dict[str, Any]) -> GraspTargetNormalizer:
     target_config = checkpoint.get("target_normalization")
     if isinstance(target_config, dict):
@@ -927,6 +998,12 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--refinement-learning-rate must be positive")
     if args.refinement_top_contact_points <= 0:
         raise ValueError("--refinement-top-contact-points must be positive")
+    if args.refinement_penetration_weight < 0:
+        raise ValueError("--refinement-penetration-weight must be non-negative")
+    if args.refinement_penetration_margin_m < 0:
+        raise ValueError("--refinement-penetration-margin-m must be non-negative")
+    if args.refinement_sdf_normal_neighbors < 3:
+        raise ValueError("--refinement-sdf-normal-neighbors must be at least 3")
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
