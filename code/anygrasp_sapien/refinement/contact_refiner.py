@@ -15,15 +15,17 @@ class ContactRefinementConfig:
     steps: int = 10
     learning_rate: float = 1e-2
     top_contact_points: int = 128
-    contact_weight: float = 25.0
+    contact_weight: float = 5.0
+    contact_normal_weight: float = 1e-3
     seed_weight: float = 1.0
     joint_limit_weight: float = 5.0
     wrist_weight: float = 2.0
-    penetration_weight: float = 100.0
-    penetration_margin_m: float = 0.0
+    penetration_weight: float = 200.0
+    penetration_margin_m: float = 4e-3
     sdf_normal_neighbors: int = 16
+    collision_surface_samples_per_geometry: int = 64
     max_wrist_translation_m: float = 0.04
-    max_wrist_rotvec_rad: float = 1.0
+    max_wrist_rotvec_rad: float = 0.35
     device: str = "auto"
     record_history: bool = False
 
@@ -49,10 +51,14 @@ class ContactRefiner:
             raise ValueError("steps must be non-negative")
         if self.config.penetration_weight < 0:
             raise ValueError("penetration_weight must be non-negative")
+        if self.config.contact_normal_weight < 0:
+            raise ValueError("contact_normal_weight must be non-negative")
         if self.config.penetration_margin_m < 0:
             raise ValueError("penetration_margin_m must be non-negative")
         if self.config.sdf_normal_neighbors < 3:
             raise ValueError("sdf_normal_neighbors must be at least 3")
+        if self.config.collision_surface_samples_per_geometry <= 0:
+            raise ValueError("collision_surface_samples_per_geometry must be positive")
         self.device = _resolve_device(self.config.device)
         self.hand_model = RobotHandModel(robot_spec).to(
             device=self.device,
@@ -64,12 +70,13 @@ class ContactRefiner:
         *,
         object_points: np.ndarray,
         contact_scores: np.ndarray,
+        object_camera_position: np.ndarray | None = None,
         sdf_object_points: np.ndarray | None = None,
         seed_trans: np.ndarray,
         seed_global_orient: np.ndarray,
         seed_joints: np.ndarray,
     ) -> ContactRefinementResult:
-        points_np, scores_np = _select_contact_points(
+        points_np, scores_np, selected_indices = _select_contact_points(
             object_points=object_points,
             contact_scores=contact_scores,
             count=int(self.config.top_contact_points),
@@ -77,6 +84,25 @@ class ContactRefiner:
         points = torch.as_tensor(points_np, dtype=torch.float32, device=self.device)
         scores = torch.as_tensor(scores_np, dtype=torch.float32, device=self.device)
         scores = scores / torch.clamp(scores.sum(), min=1e-6)
+        contact_surface_points_np = _validate_sdf_points(object_points)
+        contact_surface_points = torch.as_tensor(
+            contact_surface_points_np,
+            dtype=torch.float32,
+            device=self.device,
+        )
+        camera_position = _optional_point_tensor(
+            object_camera_position,
+            device=self.device,
+            name="object_camera_position",
+        )
+        contact_surface_normals = _estimate_outward_normals(
+            contact_surface_points,
+            neighbors=int(self.config.sdf_normal_neighbors),
+            camera_position=camera_position,
+        )
+        point_normals = contact_surface_normals[
+            torch.as_tensor(selected_indices, dtype=torch.long, device=self.device)
+        ]
         sdf_points_np = _validate_sdf_points(
             object_points if sdf_object_points is None else sdf_object_points
         )
@@ -85,10 +111,13 @@ class ContactRefiner:
             dtype=torch.float32,
             device=self.device,
         )
-        sdf_normals = _estimate_outward_normals(
-            sdf_points,
-            neighbors=int(self.config.sdf_normal_neighbors),
-        )
+        if sdf_object_points is None:
+            sdf_normals = contact_surface_normals
+        else:
+            sdf_normals = _estimate_outward_normals(
+                sdf_points,
+                neighbors=int(self.config.sdf_normal_neighbors),
+            )
         trans0 = torch.as_tensor(
             seed_trans,
             dtype=torch.float32,
@@ -118,13 +147,50 @@ class ContactRefiner:
         for step in range(int(self.config.steps)):
             optimizer.zero_grad(set_to_none=True)
             trans, orient = self._bounded_wrist(trans0, orient0, trans_delta, orient_delta)
-            landmarks = self.hand_model.landmarks(
+            if self.hand_model.spec.contact_links:
+                contact_hand_points, contact_hand_normals = (
+                    self.hand_model.collision_surface_samples(
+                    trans=trans,
+                    global_orient=orient,
+                    joints=joints,
+                    samples_per_geometry=int(
+                        self.config.collision_surface_samples_per_geometry
+                    ),
+                    link_names=self.hand_model.spec.contact_links,
+                    )
+                )
+                contact_hand_points = contact_hand_points[0]
+                contact_hand_normals = contact_hand_normals[0]
+            else:
+                contact_hand_points = self.hand_model.landmarks(
+                    trans=trans,
+                    global_orient=orient,
+                    joints=joints,
+                )[0]
+                contact_hand_normals = F.normalize(
+                    contact_hand_points - trans,
+                    dim=1,
+                )
+            contact_loss, contact_normal_loss = _weighted_contact_losses(
+                contact_hand_points,
+                contact_hand_normals,
+                points,
+                point_normals,
+                scores,
+            )
+            collision_points = self.hand_model.collision_surface_points(
                 trans=trans,
                 global_orient=orient,
                 joints=joints,
+                samples_per_geometry=int(
+                    self.config.collision_surface_samples_per_geometry
+                ),
             )[0]
-            contact_loss = _weighted_contact_loss(landmarks, points, scores)
-            signed_distances = _point_cloud_sdf(landmarks, sdf_points, sdf_normals)
+            signed_distances = _point_cloud_sdf(
+                collision_points,
+                sdf_points,
+                sdf_normals,
+            )
             penetration_loss = _penetration_loss(
                 signed_distances,
                 margin_m=float(self.config.penetration_margin_m),
@@ -147,6 +213,7 @@ class ContactRefiner:
             )
             total = (
                 float(self.config.contact_weight) * contact_loss
+                + float(self.config.contact_normal_weight) * contact_normal_loss
                 + float(self.config.seed_weight) * seed_loss
                 + float(self.config.wrist_weight) * wrist_loss
                 + float(self.config.joint_limit_weight) * joint_limit_loss
@@ -162,6 +229,7 @@ class ContactRefiner:
                         "step": float(step + 1),
                         "total": float(total.detach().cpu()),
                         "contact": float(contact_loss.detach().cpu()),
+                        "contact_normal": float(contact_normal_loss.detach().cpu()),
                         "seed": float(seed_loss.detach().cpu()),
                         "wrist": float(wrist_loss.detach().cpu()),
                         "joint_limit": float(joint_limit_loss.detach().cpu()),
@@ -173,13 +241,32 @@ class ContactRefiner:
         with torch.no_grad():
             trans, orient = self._bounded_wrist(trans0, orient0, trans_delta, orient_delta)
             final_joints = self.hand_model.clamp_joints(joints)
-            final_landmarks = self.hand_model.landmarks(
+            final_collision_points = self.hand_model.collision_surface_points(
                 trans=trans,
                 global_orient=orient,
                 joints=final_joints,
+                samples_per_geometry=int(
+                    self.config.collision_surface_samples_per_geometry
+                ),
             )[0]
+            if self.hand_model.spec.contact_links:
+                final_contact_hand_points = self.hand_model.collision_surface_points(
+                    trans=trans,
+                    global_orient=orient,
+                    joints=final_joints,
+                    samples_per_geometry=int(
+                        self.config.collision_surface_samples_per_geometry
+                    ),
+                    link_names=self.hand_model.spec.contact_links,
+                )[0]
+            else:
+                final_contact_hand_points = self.hand_model.landmarks(
+                    trans=trans,
+                    global_orient=orient,
+                    joints=final_joints,
+                )[0]
             final_signed_distances = _point_cloud_sdf(
-                final_landmarks,
+                final_collision_points,
                 sdf_points,
                 sdf_normals,
             )
@@ -193,9 +280,18 @@ class ContactRefiner:
             history=history,
             metadata={
                 "selected_contact_points": int(points_np.shape[0]),
+                "hand_contact_surface_samples": int(
+                    final_contact_hand_points.shape[0]
+                ),
+                "hand_contact_links": list(self.hand_model.spec.contact_links),
+                "contact_normal_orientation": (
+                    "object normals face the camera; matched hand outward normals "
+                    "are optimized toward the opposite direction"
+                ),
                 "contact_score_min": float(scores_np.min()) if scores_np.size else 0.0,
                 "contact_score_max": float(scores_np.max()) if scores_np.size else 0.0,
                 "sdf_object_points": int(sdf_points_np.shape[0]),
+                "collision_surface_samples": int(final_collision_points.shape[0]),
                 "sdf_type": "oriented_point_cloud_point_to_plane",
                 "sdf_note": (
                     "Approximate SDF from locally estimated point-cloud normals; "
@@ -226,7 +322,7 @@ def _select_contact_points(
     object_points: np.ndarray,
     contact_scores: np.ndarray,
     count: int,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     points = np.asarray(object_points, dtype=np.float32)
     scores = np.asarray(contact_scores, dtype=np.float32).reshape(-1)
     if points.ndim != 2 or points.shape[1] != 3:
@@ -237,17 +333,29 @@ def _select_contact_points(
         raise ValueError("top_contact_points must be positive")
     selected_count = min(int(count), points.shape[0])
     order = np.argsort(scores)[-selected_count:]
-    return points[order].astype(np.float32), scores[order].astype(np.float32)
+    return (
+        points[order].astype(np.float32),
+        scores[order].astype(np.float32),
+        order.astype(np.int64),
+    )
 
 
-def _weighted_contact_loss(
-    landmarks: torch.Tensor,
+def _weighted_contact_losses(
+    hand_points: torch.Tensor,
+    hand_normals: torch.Tensor,
     points: torch.Tensor,
+    point_normals: torch.Tensor,
     scores: torch.Tensor,
-) -> torch.Tensor:
-    distances = torch.cdist(points.unsqueeze(0), landmarks.unsqueeze(0), p=2)[0]
-    nearest = distances.min(dim=1).values
-    return torch.sum(scores * nearest.square())
+) -> tuple[torch.Tensor, torch.Tensor]:
+    distances = torch.cdist(points.unsqueeze(0), hand_points.unsqueeze(0), p=2)[0]
+    nearest, nearest_indices = distances.min(dim=1)
+    matched_hand_normals = hand_normals[nearest_indices]
+    normal_cosine = torch.sum(point_normals * matched_hand_normals, dim=1)
+    normal_error = 0.5 * (1.0 + torch.clamp(normal_cosine, min=-1.0, max=1.0))
+    return (
+        torch.sum(scores * nearest.square()),
+        torch.sum(scores * normal_error.square()),
+    )
 
 
 def _validate_sdf_points(object_points: np.ndarray) -> np.ndarray:
@@ -261,10 +369,25 @@ def _validate_sdf_points(object_points: np.ndarray) -> np.ndarray:
     return points
 
 
+def _optional_point_tensor(
+    point: np.ndarray | None,
+    *,
+    device: torch.device,
+    name: str,
+) -> torch.Tensor | None:
+    if point is None:
+        return None
+    point_np = np.asarray(point, dtype=np.float32)
+    if point_np.shape != (3,) or not np.all(np.isfinite(point_np)):
+        raise ValueError(f"{name} must contain three finite values, got {point_np}")
+    return torch.as_tensor(point_np, dtype=torch.float32, device=device)
+
+
 def _estimate_outward_normals(
     points: torch.Tensor,
     *,
     neighbors: int,
+    camera_position: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if neighbors < 3:
         raise ValueError("sdf_normal_neighbors must be at least 3")
@@ -275,13 +398,19 @@ def _estimate_outward_normals(
     centered = neighborhoods - neighborhoods.mean(dim=1, keepdim=True)
     covariance = centered.transpose(1, 2) @ centered / float(neighbor_count)
     normals = torch.linalg.eigh(covariance).eigenvectors[:, :, 0]
-    center = points.mean(dim=0, keepdim=True)
-    radial = points - center
-    radial_norm = torch.linalg.vector_norm(radial, dim=1, keepdim=True)
-    fallback = radial / torch.clamp(radial_norm, min=1e-8)
+    if camera_position is None:
+        orientation_reference = points - points.mean(dim=0, keepdim=True)
+    else:
+        orientation_reference = camera_position.reshape(1, 3) - points
+    reference_norm = torch.linalg.vector_norm(
+        orientation_reference,
+        dim=1,
+        keepdim=True,
+    )
+    fallback = orientation_reference / torch.clamp(reference_norm, min=1e-8)
     normal_norm = torch.linalg.vector_norm(normals, dim=1, keepdim=True)
     normals = torch.where(normal_norm > 1e-8, normals / normal_norm, fallback)
-    orientation = torch.sum(normals * radial, dim=1, keepdim=True)
+    orientation = torch.sum(normals * orientation_reference, dim=1, keepdim=True)
     normals = torch.where(orientation < 0.0, -normals, normals)
     return normals.detach()
 
@@ -315,7 +444,9 @@ def _penetration_loss(
 def _penetration_metrics(signed_distances: torch.Tensor) -> dict[str, float]:
     penetration_depth = F.relu(-signed_distances)
     metrics = {
-        "penetrating_landmark_count": float(torch.count_nonzero(penetration_depth > 0).cpu()),
+        "penetrating_collision_sample_count": float(
+            torch.count_nonzero(penetration_depth > 0).cpu()
+        ),
         "max_penetration_depth_m": float(penetration_depth.max().detach().cpu()),
         "mean_penetration_depth_m": float(penetration_depth.mean().detach().cpu()),
         "min_signed_distance_m": float(signed_distances.min().detach().cpu()),

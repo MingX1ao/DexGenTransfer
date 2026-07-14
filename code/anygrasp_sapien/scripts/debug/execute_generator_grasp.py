@@ -106,6 +106,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--diffusion-steps", type=int, default=50)
     parser.add_argument("--retarget-landmark-fit-steps", type=int, default=50)
     parser.add_argument("--refine-steps", type=int, default=50)
+    parser.add_argument("--refine-contact-normal-weight", type=float, default=1e-3)
     parser.add_argument("--num-points", type=int, default=2048)
     parser.add_argument("--min-depth-m", type=float, default=0.01)
     parser.add_argument("--max-depth-m", type=float, default=5.0)
@@ -218,12 +219,14 @@ def main() -> None:
             robot_spec=robot_spec,
             config=ContactRefinementConfig(
                 steps=args.refine_steps,
+                contact_normal_weight=args.refine_contact_normal_weight,
                 device=args.device,
             ),
         )
         refined = refiner.refine(
             object_points=pointcloud.raw_points,
             contact_scores=generated.contact_scores,
+            object_camera_position=np.zeros(3, dtype=np.float32),
             seed_trans=generated.robot_trans,
             seed_global_orient=generated.robot_global_orient,
             seed_joints=generated.robot_joints,

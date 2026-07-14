@@ -118,12 +118,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Use 0 only for seed-mapping diagnostics."
         ),
     )
-    parser.add_argument("--refinement-steps", type=int, default=20)
-    parser.add_argument("--refinement-learning-rate", type=float, default=1e-1)
-    parser.add_argument("--refinement-top-contact-points", type=int, default=128)
-    parser.add_argument("--refinement-penetration-weight", type=float, default=100.0)
-    parser.add_argument("--refinement-penetration-margin-m", type=float, default=0.0)
-    parser.add_argument("--refinement-sdf-normal-neighbors", type=int, default=16)
+    parser.add_argument("--refinement-steps", type=int, default=10)
+    parser.add_argument("--refinement-learning-rate", type=float, default=5e-3)
+    parser.add_argument("--refinement-contact-normal-weight", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
@@ -136,7 +133,6 @@ def main() -> None:
 
 @torch.no_grad()
 def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
-    _validate_args(args)
     torch.manual_seed(int(args.seed))
     np.random.seed(int(args.seed))
 
@@ -242,10 +238,7 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
             config=ContactRefinementConfig(
                 steps=int(args.refinement_steps),
                 learning_rate=float(args.refinement_learning_rate),
-                top_contact_points=int(args.refinement_top_contact_points),
-                penetration_weight=float(args.refinement_penetration_weight),
-                penetration_margin_m=float(args.refinement_penetration_margin_m),
-                sdf_normal_neighbors=int(args.refinement_sdf_normal_neighbors),
+                contact_normal_weight=float(args.refinement_contact_normal_weight),
                 device=str(args.optimization_device),
             ),
         )
@@ -310,10 +303,9 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         "retarget_landmark_fit_steps": int(args.retarget_landmark_fit_steps),
         "refinement_steps": int(args.refinement_steps),
         "refinement_learning_rate": float(args.refinement_learning_rate),
-        "refinement_top_contact_points": int(args.refinement_top_contact_points),
-        "refinement_penetration_weight": float(args.refinement_penetration_weight),
-        "refinement_penetration_margin_m": float(args.refinement_penetration_margin_m),
-        "refinement_sdf_normal_neighbors": int(args.refinement_sdf_normal_neighbors),
+        "refinement_contact_normal_weight": float(
+            args.refinement_contact_normal_weight
+        ),
         "seed": int(args.seed),
         "records": records,
     }
@@ -539,6 +531,7 @@ def _export_one_sample(
             refined = contact_refiner.refine(
                 object_points=contact_points_object,
                 contact_scores=contact_scores,
+                object_camera_position=object_t_camera[:3, 3],
                 sdf_object_points=sdf_points_object,
                 seed_trans=retargeted.robot_trans,
                 seed_global_orient=retargeted.robot_global_orient,
@@ -971,39 +964,6 @@ def _resolve_device(spec: str) -> torch.device:
     if spec == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(spec)
-
-
-def _validate_args(args: argparse.Namespace) -> None:
-    if not args.checkpoint.is_file():
-        raise FileNotFoundError(f"--checkpoint does not exist: {args.checkpoint}")
-    if not args.contact_checkpoint.is_file():
-        raise FileNotFoundError(
-            f"--contact-checkpoint does not exist: {args.contact_checkpoint}"
-        )
-    if not args.packed_root.is_dir():
-        raise FileNotFoundError(f"--packed-root does not exist: {args.packed_root}")
-    if not args.mano_asset_root.is_dir():
-        raise FileNotFoundError(f"--mano-asset-root does not exist: {args.mano_asset_root}")
-    if args.start_index < 0:
-        raise ValueError("--start-index must be non-negative")
-    if args.max_samples <= 0:
-        raise ValueError("--max-samples must be positive")
-    if args.diffusion_steps <= 0:
-        raise ValueError("--diffusion-steps must be positive")
-    if args.retarget_landmark_fit_steps < 0:
-        raise ValueError("--retarget-landmark-fit-steps must be non-negative")
-    if args.refinement_steps < 0:
-        raise ValueError("--refinement-steps must be non-negative")
-    if args.refinement_learning_rate <= 0:
-        raise ValueError("--refinement-learning-rate must be positive")
-    if args.refinement_top_contact_points <= 0:
-        raise ValueError("--refinement-top-contact-points must be positive")
-    if args.refinement_penetration_weight < 0:
-        raise ValueError("--refinement-penetration-weight must be non-negative")
-    if args.refinement_penetration_margin_m < 0:
-        raise ValueError("--refinement-penetration-margin-m must be non-negative")
-    if args.refinement_sdf_normal_neighbors < 3:
-        raise ValueError("--refinement-sdf-normal-neighbors must be at least 3")
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:

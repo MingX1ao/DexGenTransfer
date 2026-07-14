@@ -17,6 +17,7 @@ class RobotHandSpec:
     name: str
     urdf_path: Path
     landmark_links: dict[str, str]
+    contact_links: tuple[str, ...] = ()
     mano_to_joint_seed: Callable[[np.ndarray, list[str]], np.ndarray] | None = None
     mano_to_global_orient_seed: Callable[[np.ndarray], np.ndarray] | None = None
 
@@ -63,7 +64,17 @@ class RobotHandModel:
             raise ValueError(
                 f"Robot hand spec references unknown URDF links: {unknown_links}"
             )
+        unknown_contact_links = sorted(set(spec.contact_links).difference(self.link_names))
+        if unknown_contact_links:
+            raise ValueError(
+                "Robot hand spec references unknown contact links: "
+                f"{unknown_contact_links}"
+            )
         self.joint_limits = self._load_joint_limits()
+        self._collision_sample_cache: dict[
+            int,
+            list[tuple[str, torch.Tensor, torch.Tensor]],
+        ] = {}
         self._device = torch.device("cpu")
         self._dtype = torch.float32
 
@@ -90,6 +101,17 @@ class RobotHandModel:
             lower=self.joint_limits.lower.to(device=target_device, dtype=target_dtype),
             upper=self.joint_limits.upper.to(device=target_device, dtype=target_dtype),
         )
+        self._collision_sample_cache = {
+            count: [
+                (
+                    link_name,
+                    points.to(device=target_device, dtype=target_dtype),
+                    normals.to(device=target_device, dtype=target_dtype),
+                )
+                for link_name, points, normals in samples
+            ]
+            for count, samples in self._collision_sample_cache.items()
+        }
         self._device = target_device
         self._dtype = target_dtype
         return self
@@ -139,6 +161,143 @@ class RobotHandModel:
             points.append(torch.matmul(link_point.unsqueeze(1), rotation.transpose(1, 2))[:, 0, :] + trans)
         return torch.stack(points, dim=1)
 
+    def collision_surface_points(
+        self,
+        *,
+        trans: torch.Tensor,
+        global_orient: torch.Tensor,
+        joints: torch.Tensor,
+        samples_per_geometry: int,
+        link_names: tuple[str, ...] | None = None,
+    ) -> torch.Tensor:
+        points, _ = self.collision_surface_samples(
+            trans=trans,
+            global_orient=global_orient,
+            joints=joints,
+            samples_per_geometry=samples_per_geometry,
+            link_names=link_names,
+        )
+        return points
+
+    def collision_surface_samples(
+        self,
+        *,
+        trans: torch.Tensor,
+        global_orient: torch.Tensor,
+        joints: torch.Tensor,
+        samples_per_geometry: int,
+        link_names: tuple[str, ...] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Transform fixed collision-surface points and normals into the world frame."""
+        if samples_per_geometry <= 0:
+            raise ValueError("samples_per_geometry must be positive")
+        if trans.ndim != 2 or trans.shape[-1] != 3:
+            raise ValueError(f"trans must have shape (B, 3), got {tuple(trans.shape)}")
+        if global_orient.ndim != 2 or global_orient.shape[-1] != 3:
+            raise ValueError(
+                f"global_orient must have shape (B, 3), got {tuple(global_orient.shape)}"
+            )
+        if joints.ndim != 2 or joints.shape[-1] != self.num_joints:
+            raise ValueError(
+                f"joints must have shape (B, {self.num_joints}), got {tuple(joints.shape)}"
+            )
+        if (
+            trans.shape[0] != global_orient.shape[0]
+            or trans.shape[0] != joints.shape[0]
+        ):
+            raise ValueError("trans, global_orient, and joints must share batch size")
+
+        samples = self._collision_surface_samples(samples_per_geometry)
+        if link_names is not None:
+            selected_links = set(link_names)
+            samples = [sample for sample in samples if sample[0] in selected_links]
+            sampled_links = {link_name for link_name, _, _ in samples}
+            missing_links = sorted(selected_links.difference(sampled_links))
+            if missing_links:
+                raise RuntimeError(
+                    "Contact links do not provide collision mesh geometry: "
+                    f"{missing_links}"
+                )
+        rotation = self._axis_angle_to_matrix(global_orient)
+        fk_results = self.chain.forward_kinematics(joints)
+        points = []
+        normals = []
+        for link_name, local_points, local_normals in samples:
+            batch_points = local_points.unsqueeze(0).expand(trans.shape[0], -1, -1)
+            link_points = fk_results[link_name].transform_points(batch_points)
+            link_rotation = fk_results[link_name].get_matrix()[:, :3, :3]
+            batch_normals = local_normals.unsqueeze(0).expand(trans.shape[0], -1, -1)
+            link_normals = torch.matmul(batch_normals, link_rotation.transpose(1, 2))
+            points.append(
+                torch.matmul(link_points, rotation.transpose(1, 2))
+                + trans[:, None, :]
+            )
+            normals.append(torch.matmul(link_normals, rotation.transpose(1, 2)))
+        return torch.cat(points, dim=1), F.normalize(torch.cat(normals, dim=1), dim=2)
+
+    def _collision_surface_samples(
+        self,
+        samples_per_geometry: int,
+    ) -> list[tuple[str, torch.Tensor, torch.Tensor]]:
+        cached = self._collision_sample_cache.get(samples_per_geometry)
+        if cached is not None:
+            return cached
+
+        import trimesh
+
+        root = ET.parse(self.urdf_path).getroot()
+        samples: list[tuple[str, torch.Tensor, torch.Tensor]] = []
+        geometry_index = 0
+        for link_element in root.findall("link"):
+            link_name = str(link_element.attrib["name"])
+            for collision_element in link_element.findall("collision"):
+                mesh_element = collision_element.find("geometry/mesh")
+                if mesh_element is None:
+                    continue
+                filename = mesh_element.attrib.get("filename")
+                if not filename:
+                    continue
+                mesh_path = _resolve_urdf_mesh_path(self.urdf_path, filename)
+                mesh = trimesh.load_mesh(mesh_path, process=False)
+                if isinstance(mesh, trimesh.Scene):
+                    mesh = mesh.dump(concatenate=True)
+                vertices = np.asarray(mesh.vertices, dtype=np.float32)
+                scale_text = mesh_element.attrib.get("scale")
+                if scale_text:
+                    vertices = vertices * _parse_vector(scale_text, size=3).reshape(1, 3)
+                faces = np.asarray(mesh.faces, dtype=np.int64)
+                local_points, local_normals = _sample_mesh_surface(
+                    vertices,
+                    faces,
+                    count=samples_per_geometry,
+                    seed=geometry_index,
+                )
+                collision_origin = _origin_matrix(collision_element.find("origin"))
+                local_points = _transform_points(collision_origin, local_points)
+                local_normals = _transform_vectors(collision_origin, local_normals)
+                samples.append(
+                    (
+                        link_name,
+                        torch.as_tensor(
+                            local_points,
+                            dtype=self._dtype,
+                            device=self._device,
+                        ),
+                        torch.as_tensor(
+                            local_normals,
+                            dtype=self._dtype,
+                            device=self._device,
+                        ),
+                    )
+                )
+                geometry_index += 1
+        if not samples:
+            raise RuntimeError(
+                f"No collision mesh geometry found in URDF: {self.urdf_path}"
+            )
+        self._collision_sample_cache[samples_per_geometry] = samples
+        return samples
+
     def _load_joint_limits(self) -> RobotJointLimits:
         tree = ET.parse(self.urdf_path)
         root = tree.getroot()
@@ -165,6 +324,99 @@ class RobotHandModel:
             dtype=torch.float32,
         )
         return RobotJointLimits(joint_names=list(self.joint_names), lower=lower, upper=upper)
+
+
+def _sample_mesh_surface(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    *,
+    count: int,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    if vertices.ndim != 2 or vertices.shape[1] != 3:
+        raise ValueError(
+            "collision mesh vertices must have shape (N, 3), "
+            f"got {vertices.shape}"
+        )
+    if faces.ndim != 2 or faces.shape[1] != 3 or faces.shape[0] == 0:
+        raise ValueError(
+            f"collision mesh faces must have shape (F, 3), got {faces.shape}"
+        )
+    triangles = vertices[faces]
+    cross = np.cross(
+        triangles[:, 1] - triangles[:, 0],
+        triangles[:, 2] - triangles[:, 0],
+    )
+    areas = 0.5 * np.linalg.norm(cross, axis=1)
+    valid = np.isfinite(areas) & (areas > 0.0)
+    triangles = triangles[valid]
+    areas = areas[valid]
+    if triangles.shape[0] == 0:
+        raise ValueError("collision mesh contains no non-degenerate triangles")
+    rng = np.random.default_rng(seed)
+    face_indices = rng.choice(triangles.shape[0], size=count, p=areas / areas.sum())
+    selected = triangles[face_indices]
+    selected_normals = cross[valid][face_indices]
+    selected_normals /= np.linalg.norm(selected_normals, axis=1, keepdims=True)
+    uv = rng.random((count, 2), dtype=np.float32)
+    flip = uv.sum(axis=1) > 1.0
+    uv[flip] = 1.0 - uv[flip]
+    points = (
+        selected[:, 0]
+        + uv[:, :1] * (selected[:, 1] - selected[:, 0])
+        + uv[:, 1:] * (selected[:, 2] - selected[:, 0])
+    ).astype(np.float32)
+    outward = points - vertices.mean(axis=0, keepdims=True)
+    flip_normals = np.sum(selected_normals * outward, axis=1) < 0.0
+    selected_normals[flip_normals] *= -1.0
+    return points, selected_normals.astype(np.float32)
+
+
+def _resolve_urdf_mesh_path(urdf_path: Path, filename: str) -> Path:
+    if filename.startswith("package://"):
+        relative = filename.removeprefix("package://")
+        parts = Path(relative).parts
+        if len(parts) >= 2 and parts[0] == urdf_path.parent.name:
+            relative = str(Path(*parts[1:]))
+        return (urdf_path.parent / relative).resolve()
+    path = Path(filename)
+    return path if path.is_absolute() else (urdf_path.parent / path).resolve()
+
+
+def _parse_vector(text: str, *, size: int) -> np.ndarray:
+    values = np.asarray([float(value) for value in text.split()], dtype=np.float32)
+    if values.shape != (size,):
+        raise ValueError(f"expected {size} values, got {text!r}")
+    return values
+
+
+def _origin_matrix(origin_element: ET.Element | None) -> np.ndarray:
+    matrix = np.eye(4, dtype=np.float32)
+    if origin_element is None:
+        return matrix
+    xyz = _parse_vector(origin_element.attrib.get("xyz", "0 0 0"), size=3)
+    roll, pitch, yaw = _parse_vector(origin_element.attrib.get("rpy", "0 0 0"), size=3)
+    cx, cy, cz = np.cos([roll, pitch, yaw])
+    sx, sy, sz = np.sin([roll, pitch, yaw])
+    matrix[:3, :3] = np.asarray(
+        [
+            [cy * cz, sx * sy * cz - cx * sz, cx * sy * cz + sx * sz],
+            [cy * sz, sx * sy * sz + cx * cz, cx * sy * sz - sx * cz],
+            [-sy, sx * cy, cx * cy],
+        ],
+        dtype=np.float32,
+    )
+    matrix[:3, 3] = xyz
+    return matrix
+
+
+def _transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
+    return points @ transform[:3, :3].T + transform[:3, 3]
+
+
+def _transform_vectors(transform: np.ndarray, vectors: np.ndarray) -> np.ndarray:
+    transformed = vectors @ transform[:3, :3].T
+    return transformed / np.clip(np.linalg.norm(transformed, axis=1, keepdims=True), 1e-8, None)
 
 
 @dataclass(frozen=True)
