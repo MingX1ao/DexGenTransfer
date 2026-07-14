@@ -13,17 +13,28 @@ if str(PACKAGE_PARENT) not in sys.path:
 
 from anygrasp_sapien.debug.export import save_rgbd_images, write_json
 from anygrasp_sapien.debug.video import save_mp4
+from anygrasp_sapien.control.dexhand_execute import (
+    DexHandExecutionConfig,
+    execute_refined_dexhand_grasp,
+)
 from anygrasp_sapien.generator.hand_registry import get_hand_adapter, supported_hand_types
 from anygrasp_sapien.generator.runtime import GeneratorRuntime, GeneratorRuntimeConfig
-from anygrasp_sapien.perception.generator_points import build_generator_pointcloud
-from anygrasp_sapien.perception.rgbd import copy_rgbd_frame, extract_base_camera_rgbd, to_numpy
+from anygrasp_sapien.perception.generator_points import (
+    build_generator_pointcloud,
+    transform_points,
+)
+from anygrasp_sapien.perception.rgbd import copy_rgbd_frame, extract_base_camera_rgbd
 from anygrasp_sapien.refinement.contact_refiner import ContactRefinementConfig, ContactRefiner
 from anygrasp_sapien.simulation.robodex_env import (
     add_robodex_to_path,
     anygrasp_vertical_arm_qpos,
     make_grasping_env,
 )
-from grasp_generator.datasets.ply import write_colored_point_cloud_ply, write_point_cloud_ply
+from grasp_generator.datasets.ply import (
+    write_colored_mesh_ply,
+    write_colored_point_cloud_ply,
+    write_point_cloud_ply,
+)
 from grasp_generator.retargeting.robot_hand_debug_export import UrdfVisualMeshExporter
 
 
@@ -90,8 +101,15 @@ def parse_args() -> argparse.Namespace:
         nargs=3,
         default=(-0.05, 0.00, 0.08),
     )
+    parser.add_argument("--generator-checkpoint", type=Path, required=True)
     parser.add_argument("--contact-checkpoint", type=Path, required=True)
-    parser.add_argument("--backbone-weights", choices=("ema", "model"), default="ema")
+    parser.add_argument("--segmentation-checkpoint", type=Path, required=True)
+    parser.add_argument("--generator-weights", choices=("ema", "model"), default="ema")
+    parser.add_argument(
+        "--contact-backbone-weights",
+        choices=("auto", "ema", "model"),
+        default="auto",
+    )
     parser.add_argument(
         "--posterior-conditioning",
         choices=("auto", "target_film", "full_feature_only"),
@@ -103,43 +121,58 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=Path("data/HandsAndObejects/hands"),
     )
-    parser.add_argument("--diffusion-steps", type=int, default=50)
-    parser.add_argument("--retarget-landmark-fit-steps", type=int, default=50)
-    parser.add_argument("--refine-steps", type=int, default=50)
-    parser.add_argument("--refine-contact-normal-weight", type=float, default=1e-3)
+    parser.add_argument("--diffusion-steps", type=int, default=100)
+    parser.add_argument("--retarget-landmark-fit-steps", type=int, default=75)
+    parser.add_argument("--refine-steps", type=int, default=20)
+    parser.add_argument("--refine-contact-normal-weight", type=float, default=1e-2)
     parser.add_argument("--num-points", type=int, default=2048)
-    parser.add_argument("--min-depth-m", type=float, default=0.01)
-    parser.add_argument("--max-depth-m", type=float, default=5.0)
-    parser.add_argument("--workspace-radius-m", type=float, default=0.35)
+    parser.add_argument("--segmentation-threshold", type=float, default=0.5)
+    parser.add_argument("--segmentation-point-count", type=int, default=2048)
     parser.add_argument(
-        "--object-crop-half-extents-m",
+        "--min-depth-m",
         type=float,
-        nargs=3,
-        default=(0.16, 0.16, 0.22),
+        default=0.12,
+        help="Discard points closer than this to the camera, including finger occluders.",
     )
-    parser.add_argument("--table-height-world-m", type=float, default=0.0)
-    parser.add_argument("--table-clearance-m", type=float, default=0.003)
-    parser.add_argument("--robot-point-exclusion-radius-m", type=float, default=0.10)
+    parser.add_argument("--max-depth-m", type=float, default=5.0)
     parser.add_argument("--device", default="auto")
     parser.add_argument(
         "--output-dir",
         default="outputs/anygrasp_sapien/execute_generator_grasp_seed0_obj2",
     )
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--pregrasp-distance-m", type=float, default=0.12)
+    parser.add_argument("--lift-height-m", type=float, default=0.20)
+    parser.add_argument("--preshape-fraction", type=float, default=0.5)
+    parser.add_argument("--move-steps", type=int, default=50)
+    parser.add_argument("--preshape-steps", type=int, default=30)
+    parser.add_argument("--approach-steps", type=int, default=50)
+    parser.add_argument("--close-steps", type=int, default=40)
+    parser.add_argument("--settle-steps", type=int, default=20)
+    parser.add_argument("--lift-steps", type=int, default=50)
+    parser.add_argument(
+        "--max-episode-steps",
+        type=int,
+        default=None,
+        help="Execution horizon. Defaults to the sum of all phases plus 10 steps.",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    if args.execute:
-        raise NotImplementedError(
-            "--execute is intentionally disabled until dex-hand action layout is validated."
-        )
+    if args.num_points <= 0 or args.segmentation_point_count <= 0:
+        raise ValueError("point counts must be positive")
+    if not 0.0 <= args.segmentation_threshold <= 1.0:
+        raise ValueError("--segmentation-threshold must be between 0 and 1")
+    if args.min_depth_m < 0.0 or args.max_depth_m <= args.min_depth_m:
+        raise ValueError("depth limits must satisfy 0 <= min-depth-m < max-depth-m")
     hand_adapter = get_hand_adapter(args.hand_type)
     robot_uid = args.robot_uid or hand_adapter.robodex_robot_uid
     policy_camera = args.policy_camera or hand_adapter.default_policy_camera
     robodex_root = add_robodex_to_path(args.robodex_root)
     arm_init_qpos = _resolve_arm_init_qpos(args)
+    max_episode_steps = _resolve_max_episode_steps(args)
     env = make_grasping_env(
         args.env_id,
         args.obj_id,
@@ -157,6 +190,7 @@ def main() -> None:
         else None,
         dexhand_wrist_camera_fov_deg=args.wrist_camera_fov_deg,
         control_mode="pd_joint_pos",
+        max_episode_steps=max_episode_steps,
     )
     try:
         obs, _ = env.reset(seed=args.seed)
@@ -167,18 +201,19 @@ def main() -> None:
             camera_names=video_cameras,
             frame_count=args.video_static_frames,
         )
-        object_center_world = to_numpy(env.unwrapped.obj.pose.p)[0].astype(np.float32)
-        object_center_cam = _world_point_to_camera_cv(frame.extrinsic_cv, object_center_world)
-        wrist_t_policy_camera = _wrist_from_camera_transform(env, frame)
         world_t_policy_camera = _invert_rigid_transform(
             _as_homogeneous_extrinsic(frame.extrinsic_cv)
         )
-        robot_exclusion_centers = _robot_exclusion_centers_world(env)
         runtime = GeneratorRuntime(
             config=GeneratorRuntimeConfig(
+                generator_checkpoint=args.generator_checkpoint,
                 contact_checkpoint=args.contact_checkpoint,
-                backbone_weights=args.backbone_weights,
+                segmentation_checkpoint=args.segmentation_checkpoint,
+                generator_weights=args.generator_weights,
+                contact_backbone_weights=args.contact_backbone_weights,
                 posterior_conditioning=args.posterior_conditioning,
+                segmentation_threshold=args.segmentation_threshold,
+                segmentation_point_count=args.segmentation_point_count,
                 mano_root=args.mano_root,
                 hand_assets_root=args.hand_assets_root,
                 diffusion_steps=args.diffusion_steps,
@@ -190,30 +225,13 @@ def main() -> None:
         )
         pointcloud = build_generator_pointcloud(
             frame,
-            normalizer=runtime.normalizer,
             num_points=args.num_points,
             min_depth_m=args.min_depth_m,
             max_depth_m=args.max_depth_m,
-            center=object_center_cam,
-            radius_m=args.workspace_radius_m,
             world_from_source=world_t_policy_camera,
-            object_center_world=object_center_world,
-            object_crop_half_extents_m=tuple(args.object_crop_half_extents_m),
-            table_height_world_m=args.table_height_world_m,
-            table_clearance_m=args.table_clearance_m,
-            exclude_centers_world=robot_exclusion_centers,
-            exclude_radius_m=args.robot_point_exclusion_radius_m,
             seed=args.seed,
         )
-        pointcloud_stats = _pointcloud_stats(pointcloud.raw_points)
-        normalized_pointcloud_stats = _pointcloud_stats(pointcloud.normalized_points)
-        object_center_generator = _bbox_center(pointcloud.raw_points)
-        generated = runtime.run(
-            pointcloud.normalized_points,
-            object_center=object_center_generator,
-        )
-        if generated.contact_scores is None:
-            raise RuntimeError("contact checkpoint did not produce contact scores")
+        generated = runtime.run(pointcloud.raw_points)
         robot_spec = hand_adapter.create_spec(args.hand_assets_root)
         refiner = ContactRefiner(
             robot_spec=robot_spec,
@@ -224,27 +242,50 @@ def main() -> None:
             ),
         )
         refined = refiner.refine(
-            object_points=pointcloud.raw_points,
+            object_points=generated.contact_points,
             contact_scores=generated.contact_scores,
             object_camera_position=np.zeros(3, dtype=np.float32),
+            sdf_object_points=generated.object_points,
             seed_trans=generated.robot_trans,
             seed_global_orient=generated.robot_global_orient,
             seed_joints=generated.robot_joints,
         )
+        execution = None
+        if args.execute:
+            execution = execute_refined_dexhand_grasp(
+                env,
+                world_t_policy_camera=world_t_policy_camera,
+                refined_hand_trans=refined.robot_trans,
+                refined_hand_global_orient=refined.robot_global_orient,
+                refined_hand_joints=refined.robot_joints,
+                refined_hand_joint_names=generated.robot_joint_names,
+                object_center_camera=generated.object_center,
+                camera_names=video_cameras,
+                config=DexHandExecutionConfig(
+                    pregrasp_distance_m=args.pregrasp_distance_m,
+                    lift_height_m=args.lift_height_m,
+                    preshape_fraction=args.preshape_fraction,
+                    move_steps=args.move_steps,
+                    preshape_steps=args.preshape_steps,
+                    approach_steps=args.approach_steps,
+                    close_steps=args.close_steps,
+                    settle_steps=args.settle_steps,
+                    lift_steps=args.lift_steps,
+                ),
+            )
         output_dir = Path(args.output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         _export_debug(
             output_dir=output_dir,
-            frame=frame,
             pointcloud=pointcloud,
-            contact_scores=generated.contact_scores,
+            world_t_policy_camera=world_t_policy_camera,
             robot_spec=robot_spec,
             generated=generated,
             refined=refined,
         )
         summary = {
-            "status": "planned_not_executed",
-            "execute": False,
+            "status": _execution_status(execution),
+            "execute": bool(args.execute),
             "env_id": args.env_id,
             "robot_uid": robot_uid,
             "hand_type": args.hand_type,
@@ -265,29 +306,21 @@ def main() -> None:
             "obj_id": int(args.obj_id),
             "seed": int(args.seed),
             "robodex_root": str(robodex_root),
-            "object_center_world": object_center_world.astype(float).tolist(),
-            "object_center_policy_camera": object_center_cam.astype(float).tolist(),
             "generator_frame": f"{policy_camera}_cv_frame",
             "pointcloud_source_frame": f"{policy_camera}_cv_frame",
-            "wrist_T_policy_camera": wrist_t_policy_camera.astype(float).tolist(),
             "world_T_policy_camera": world_t_policy_camera.astype(float).tolist(),
-            "object_crop_half_extents_m": list(args.object_crop_half_extents_m),
-            "table_height_world_m": float(args.table_height_world_m),
-            "table_clearance_m": float(args.table_clearance_m),
-            "robot_point_exclusion_radius_m": float(args.robot_point_exclusion_radius_m),
-            "robot_exclusion_center_count": int(robot_exclusion_centers.shape[0]),
-            "point_count": int(pointcloud.raw_points.shape[0]),
-            "pointcloud_raw_stats": pointcloud_stats,
-            "pointcloud_normalized_stats": normalized_pointcloud_stats,
-            "object_center_generator_raw": object_center_generator.astype(float).tolist(),
-            "object_center_generator_normalized": runtime.normalizer.normalize_points(
-                object_center_generator
-            ).astype(float).tolist(),
+            "depth_filter_m": [float(args.min_depth_m), float(args.max_depth_m)],
+            "scene_point_stats": _pointcloud_stats(generated.scene_points),
+            "segmented_object_point_stats": _pointcloud_stats(generated.object_points),
+            "segmented_object_center_policy_camera": generated.object_center.astype(float).tolist(),
+            "segmentation_score_stats": _score_stats(generated.segmentation_scores),
+            "contact_score_stats": _score_stats(generated.contact_scores),
             "runtime": generated.metadata,
             "mano": {
                 "wrist_translation": generated.wrist_translation.astype(float).tolist(),
                 "mano_orient": generated.mano_orient.astype(float).tolist(),
                 "hand_pose": generated.mano_hand_pose.astype(float).tolist(),
+                "translation": generated.mano_translation.astype(float).tolist(),
             },
             "retarget_seed": {
                 "robot_trans": generated.robot_trans.astype(float).tolist(),
@@ -303,10 +336,19 @@ def main() -> None:
                 "history": refined.history,
                 "metadata": refined.metadata,
             },
-            "execution_note": (
-                "Dex-hand control is not executed by default; validate action layout "
-                "before enabling --execute."
-            ),
+            "execution": _execution_summary(execution),
+            "execution_config": {
+                "max_episode_steps": max_episode_steps,
+                "pregrasp_distance_m": float(args.pregrasp_distance_m),
+                "lift_height_m": float(args.lift_height_m),
+                "preshape_fraction": float(args.preshape_fraction),
+                "move_steps": int(args.move_steps),
+                "preshape_steps": int(args.preshape_steps),
+                "approach_steps": int(args.approach_steps),
+                "close_steps": int(args.close_steps),
+                "settle_steps": int(args.settle_steps),
+                "lift_steps": int(args.lift_steps),
+            },
         }
         save_rgbd_images(frame, output_dir, summary)
         for camera_name, frames in video_frames.items():
@@ -315,6 +357,14 @@ def main() -> None:
                 output_dir / f"planning_{camera_name}.mp4",
                 fps=args.fps,
             )
+        if execution is not None:
+            for camera_name, frames in execution.frames_by_camera.items():
+                if frames:
+                    save_mp4(
+                        np.stack(frames, axis=0),
+                        output_dir / f"execution_{camera_name}.mp4",
+                        fps=args.fps,
+                    )
         write_json(output_dir / "summary.json", summary)
         print(f"saved {output_dir}")
     finally:
@@ -324,23 +374,33 @@ def main() -> None:
 def _export_debug(
     *,
     output_dir: Path,
-    frame,
     pointcloud,
-    contact_scores: np.ndarray,
+    world_t_policy_camera: np.ndarray,
     robot_spec,
     generated,
     refined,
 ) -> None:
-    del frame
     write_point_cloud_ply(
-        output_dir / "generator_points_world.ply",
+        output_dir / "scene_points_world.ply",
         pointcloud.world_points,
         (180, 180, 180),
     )
+    write_point_cloud_ply(
+        output_dir / "segmented_object_points_world.ply",
+        transform_points(world_t_policy_camera, generated.object_points),
+        (80, 170, 255),
+    )
     write_colored_point_cloud_ply(
-        output_dir / "contact_scores_world.ply",
-        pointcloud.world_points,
-        _heatmap_colors(contact_scores),
+        output_dir / "scene_contact_scores_world.ply",
+        transform_points(world_t_policy_camera, generated.contact_points),
+        _heatmap_colors(generated.contact_scores),
+    )
+    mano_vertices = transform_points(world_t_policy_camera, generated.mano_vertices)
+    write_colored_mesh_ply(
+        output_dir / "mano_prior_world.ply",
+        mano_vertices,
+        generated.mano_faces,
+        _solid_colors(mano_vertices.shape[0], (120, 220, 120)),
     )
     mesh_exporter = UrdfVisualMeshExporter(robot_spec.urdf_path)
     seed_vertices, seed_faces = mesh_exporter.mesh_for_pose(
@@ -355,56 +415,20 @@ def _export_debug(
         trans=refined.robot_trans,
         global_orient=refined.robot_global_orient,
     )
-    from grasp_generator.datasets.ply import write_colored_mesh_ply
-
+    seed_vertices = transform_points(world_t_policy_camera, seed_vertices)
+    refined_vertices = transform_points(world_t_policy_camera, refined_vertices)
     write_colored_mesh_ply(
-        output_dir / "robot_seed_wrist.ply",
+        output_dir / "retargeted_hand_world.ply",
         seed_vertices,
         seed_faces,
         _solid_colors(seed_vertices.shape[0], (255, 130, 80)),
     )
     write_colored_mesh_ply(
-        output_dir / "robot_refined_wrist.ply",
+        output_dir / "refined_hand_world.ply",
         refined_vertices,
         refined_faces,
         _solid_colors(refined_vertices.shape[0], (80, 170, 255)),
     )
-
-
-def _world_point_to_camera_cv(extrinsic_cv: np.ndarray, point_world: np.ndarray) -> np.ndarray:
-    extrinsic_cv = np.asarray(extrinsic_cv, dtype=np.float32).reshape(3, 4)
-    point_world = np.asarray(point_world, dtype=np.float32).reshape(3)
-    return (extrinsic_cv[:3, :3] @ point_world + extrinsic_cv[:3, 3]).astype(np.float32)
-
-
-def _bbox_center(points: np.ndarray) -> np.ndarray:
-    points = np.asarray(points, dtype=np.float32)
-    if points.ndim != 2 or points.shape[1] != 3 or points.shape[0] == 0:
-        raise ValueError(f"points must have shape (N, 3), got {points.shape}")
-    return ((points.min(axis=0) + points.max(axis=0)) * np.float32(0.5)).astype(np.float32)
-
-
-def _wrist_from_camera_transform(env, frame) -> np.ndarray:
-    camera_t_world = _invert_rigid_transform(_as_homogeneous_extrinsic(frame.extrinsic_cv))
-    world_t_wrist = _invert_rigid_transform(
-        to_numpy(env.unwrapped.agent.tcp.pose.to_transformation_matrix())[0]
-    )
-    return (world_t_wrist @ camera_t_world).astype(np.float32)
-
-
-def _robot_exclusion_centers_world(env) -> np.ndarray:
-    agent = env.unwrapped.agent
-    links = []
-    palm_link = getattr(agent, "palm_link", None)
-    if palm_link is not None:
-        links.append(palm_link)
-    links.extend(list(getattr(agent, "tip_links", [])))
-    centers = []
-    for link in links:
-        centers.append(to_numpy(link.pose.p)[0].astype(np.float32))
-    if not centers:
-        return np.zeros((0, 3), dtype=np.float32)
-    return np.stack(centers, axis=0).astype(np.float32)
 
 
 def _as_homogeneous_extrinsic(extrinsic_cv: np.ndarray) -> np.ndarray:
@@ -445,6 +469,64 @@ def _pointcloud_stats(points: np.ndarray) -> dict[str, object]:
         "norm_min": float(norms.min()),
         "norm_max": float(norms.max()),
         "norm_mean": float(norms.mean()),
+    }
+
+
+def _score_stats(scores: np.ndarray) -> dict[str, float]:
+    scores = np.asarray(scores, dtype=np.float32).reshape(-1)
+    return {
+        "min": float(scores.min()),
+        "max": float(scores.max()),
+        "mean": float(scores.mean()),
+    }
+
+
+def _execution_status(execution) -> str:
+    if execution is None:
+        return "planned_from_rgbd_not_executed"
+    return "success" if execution.is_grasping_after_lift else "failed_grasp"
+
+
+def _resolve_max_episode_steps(args: argparse.Namespace) -> int | None:
+    if args.max_episode_steps is not None:
+        if args.max_episode_steps <= 0:
+            raise ValueError("--max-episode-steps must be positive")
+        return int(args.max_episode_steps)
+    if not args.execute:
+        return None
+    phase_steps = sum(
+        int(value)
+        for value in (
+            args.move_steps,
+            args.preshape_steps,
+            args.approach_steps,
+            args.close_steps,
+            args.settle_steps,
+            args.lift_steps,
+        )
+    )
+    return phase_steps + 10
+
+
+def _execution_summary(execution) -> dict[str, object] | None:
+    if execution is None:
+        return None
+    return {
+        "task_success": bool(execution.is_grasping_after_lift),
+        "controller": "pd_joint_pos_with_explicit_panda_ik",
+        "phase_records": execution.phase_records,
+        "pregrasp_arm_qpos": execution.pregrasp_arm_qpos.astype(float).tolist(),
+        "grasp_arm_qpos": execution.grasp_arm_qpos.astype(float).tolist(),
+        "lift_arm_qpos": execution.lift_arm_qpos.astype(float).tolist(),
+        "target_hand_qpos": execution.target_hand_qpos.astype(float).tolist(),
+        "initial_object_height": execution.initial_object_height,
+        "final_object_height": execution.final_object_height,
+        "max_object_height": execution.max_object_height,
+        "lift_delta": execution.final_object_height - execution.initial_object_height,
+        "max_lift_delta": execution.max_object_height - execution.initial_object_height,
+        "final_palm_world": execution.final_palm_world,
+        "is_grasping_after_close": execution.is_grasping_after_close,
+        "is_grasping_after_lift": execution.is_grasping_after_lift,
     }
 
 
@@ -495,6 +577,8 @@ def _heatmap_colors(values: np.ndarray) -> np.ndarray:
 
 def _solid_colors(count: int, color: tuple[int, int, int]) -> np.ndarray:
     return np.repeat(np.asarray(color, dtype=np.uint8)[None, :], int(count), axis=0)
+
+
 
 
 if __name__ == "__main__":

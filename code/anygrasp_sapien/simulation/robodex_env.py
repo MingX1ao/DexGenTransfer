@@ -31,6 +31,7 @@ def make_grasping_env(
     obs_mode: str = "rgbd",
     control_mode: str = "pd_joint_pos",
     render_mode: str = "rgb_array",
+    max_episode_steps: int | None = None,
 ):
     import task.grasping as grasping
     from mani_skill.sensors.camera import CameraConfig
@@ -100,8 +101,7 @@ def make_grasping_env(
 
         grasping.DexPickSingleYCBEnv._default_sensor_configs = _default_sensor_configs
 
-    return gym.make(
-        env_id,
+    make_kwargs = dict(
         num_envs=1,
         obs_mode=obs_mode,
         control_mode=control_mode,
@@ -110,6 +110,9 @@ def make_grasping_env(
         robot_uids=robot_uids,
         **env_kwargs,
     )
+    if max_episode_steps is not None:
+        make_kwargs["max_episode_steps"] = int(max_episode_steps)
+    return gym.make(env_id, **make_kwargs)
 
 
 def anygrasp_vertical_arm_qpos() -> tuple[float, ...]:

@@ -1,0 +1,429 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+import torch
+
+from anygrasp_sapien.perception.rgbd import extract_base_camera_rgbd, to_numpy
+
+
+@dataclass(frozen=True)
+class DexHandExecutionConfig:
+    pregrasp_distance_m: float = 0.12
+    lift_height_m: float = 0.20
+    preshape_fraction: float = 0.5
+    move_steps: int = 50
+    preshape_steps: int = 30
+    approach_steps: int = 50
+    close_steps: int = 40
+    settle_steps: int = 20
+    lift_steps: int = 50
+    palm_offset_from_hand_root_m: float = 0.029
+    lift_success_threshold_m: float = 0.025
+
+
+@dataclass(frozen=True)
+class DexHandExecutionResult:
+    frames_by_camera: dict[str, list[np.ndarray]]
+    phase_records: list[dict[str, Any]]
+    pregrasp_arm_qpos: np.ndarray
+    grasp_arm_qpos: np.ndarray
+    lift_arm_qpos: np.ndarray
+    target_hand_qpos: np.ndarray
+    initial_object_height: float
+    final_object_height: float
+    max_object_height: float
+    final_palm_world: list[float]
+    is_grasping_after_close: bool
+    is_grasping_after_lift: bool
+
+
+def execute_refined_dexhand_grasp(
+    env,
+    *,
+    world_t_policy_camera: np.ndarray,
+    refined_hand_trans: np.ndarray,
+    refined_hand_global_orient: np.ndarray,
+    refined_hand_joints: np.ndarray,
+    refined_hand_joint_names: list[str],
+    object_center_camera: np.ndarray,
+    camera_names: list[str],
+    config: DexHandExecutionConfig | None = None,
+) -> DexHandExecutionResult:
+    """Execute a camera-frame refined hand pose with Panda IK and joint PD control."""
+    config = DexHandExecutionConfig() if config is None else config
+    _validate_config(config)
+    agent = env.unwrapped.agent
+    controller = agent.controller
+    arm_controller, hand_controller, action_mapping = _controller_contract(controller)
+
+    world_t_hand_root = _transform_pose(
+        world_t_policy_camera,
+        refined_hand_trans,
+        refined_hand_global_orient,
+    )
+    hand_root_t_palm = np.eye(4, dtype=np.float32)
+    hand_root_t_palm[2, 3] = float(config.palm_offset_from_hand_root_m)
+    world_t_grasp_palm = (world_t_hand_root @ hand_root_t_palm).astype(np.float32)
+    object_center_world = _transform_point(world_t_policy_camera, object_center_camera)
+    approach = _normalize(object_center_world - world_t_grasp_palm[:3, 3])
+
+    world_t_pregrasp_palm = world_t_grasp_palm.copy()
+    world_t_pregrasp_palm[:3, 3] -= approach * np.float32(config.pregrasp_distance_m)
+    world_t_lift_palm = world_t_grasp_palm.copy()
+    world_t_lift_palm[2, 3] += np.float32(config.lift_height_m)
+
+    arm_qpos0, hand_qpos0, full_qpos0 = _current_joint_positions(
+        agent, arm_controller, hand_controller
+    )
+    target_hand_qpos, clamped_hand_joint_count = _map_and_clamp_hand_joints(
+        refined_hand_joints,
+        refined_hand_joint_names,
+        agent.hand_joint_names,
+        hand_controller,
+    )
+    preshape_hand_qpos = (
+        hand_qpos0
+        + np.float32(config.preshape_fraction) * (target_hand_qpos - hand_qpos0)
+    ).astype(np.float32)
+
+    ik = _make_kinematics(agent, arm_controller)
+    pregrasp_arm_qpos = _solve_ik(
+        ik, agent, arm_controller, world_t_pregrasp_palm, full_qpos0, "pregrasp"
+    )
+    grasp_seed = _replace_arm_qpos(full_qpos0, arm_controller, pregrasp_arm_qpos)
+    grasp_arm_qpos = _solve_ik(
+        ik, agent, arm_controller, world_t_grasp_palm, grasp_seed, "grasp"
+    )
+    lift_seed = _replace_arm_qpos(grasp_seed, arm_controller, grasp_arm_qpos)
+    lift_arm_qpos = _solve_ik(
+        ik, agent, arm_controller, world_t_lift_palm, lift_seed, "lift"
+    )
+
+    frames_by_camera = {name: [] for name in camera_names}
+    initial_object_height = _object_height(env)
+    object_heights = [initial_object_height]
+    phase_records: list[dict[str, Any]] = []
+    terminated = False
+
+    terminated = _run_phase(
+        env,
+        name="move_to_pregrasp",
+        start_arm=arm_qpos0,
+        target_arm=pregrasp_arm_qpos,
+        start_hand=hand_qpos0,
+        target_hand=hand_qpos0,
+        steps=config.move_steps,
+        action_mapping=action_mapping,
+        camera_names=camera_names,
+        frames_by_camera=frames_by_camera,
+        object_heights=object_heights,
+        phase_records=phase_records,
+    )
+    if not terminated:
+        terminated = _run_phase(
+            env,
+            name="preshape_hand",
+            start_arm=pregrasp_arm_qpos,
+            target_arm=pregrasp_arm_qpos,
+            start_hand=hand_qpos0,
+            target_hand=preshape_hand_qpos,
+            steps=config.preshape_steps,
+            action_mapping=action_mapping,
+            camera_names=camera_names,
+            frames_by_camera=frames_by_camera,
+            object_heights=object_heights,
+            phase_records=phase_records,
+        )
+    if not terminated:
+        terminated = _run_phase(
+            env,
+            name="approach_grasp",
+            start_arm=pregrasp_arm_qpos,
+            target_arm=grasp_arm_qpos,
+            start_hand=preshape_hand_qpos,
+            target_hand=preshape_hand_qpos,
+            steps=config.approach_steps,
+            action_mapping=action_mapping,
+            camera_names=camera_names,
+            frames_by_camera=frames_by_camera,
+            object_heights=object_heights,
+            phase_records=phase_records,
+        )
+    if not terminated:
+        terminated = _run_phase(
+            env,
+            name="close_hand",
+            start_arm=grasp_arm_qpos,
+            target_arm=grasp_arm_qpos,
+            start_hand=preshape_hand_qpos,
+            target_hand=target_hand_qpos,
+            steps=config.close_steps,
+            action_mapping=action_mapping,
+            camera_names=camera_names,
+            frames_by_camera=frames_by_camera,
+            object_heights=object_heights,
+            phase_records=phase_records,
+        )
+    is_grasping_after_close = _is_grasping(env)
+    if not terminated:
+        terminated = _run_phase(
+            env,
+            name="settle",
+            start_arm=grasp_arm_qpos,
+            target_arm=grasp_arm_qpos,
+            start_hand=target_hand_qpos,
+            target_hand=target_hand_qpos,
+            steps=config.settle_steps,
+            action_mapping=action_mapping,
+            camera_names=camera_names,
+            frames_by_camera=frames_by_camera,
+            object_heights=object_heights,
+            phase_records=phase_records,
+        )
+    if not terminated:
+        _run_phase(
+            env,
+            name="lift",
+            start_arm=grasp_arm_qpos,
+            target_arm=lift_arm_qpos,
+            start_hand=target_hand_qpos,
+            target_hand=target_hand_qpos,
+            steps=config.lift_steps,
+            action_mapping=action_mapping,
+            camera_names=camera_names,
+            frames_by_camera=frames_by_camera,
+            object_heights=object_heights,
+            phase_records=phase_records,
+        )
+    phase_records.insert(
+        0,
+        {
+            "name": "planning",
+            "approach_direction_world": approach.astype(float).tolist(),
+            "target_palm_world": world_t_grasp_palm.astype(float).tolist(),
+            "pregrasp_palm_world": world_t_pregrasp_palm.astype(float).tolist(),
+            "lift_palm_world": world_t_lift_palm.astype(float).tolist(),
+            "clamped_hand_joint_count": clamped_hand_joint_count,
+        },
+    )
+    is_grasping_after_lift = _is_grasping(env) and (
+        object_heights[-1] - initial_object_height
+        >= float(config.lift_success_threshold_m)
+    )
+    return DexHandExecutionResult(
+        frames_by_camera=frames_by_camera,
+        phase_records=phase_records,
+        pregrasp_arm_qpos=pregrasp_arm_qpos,
+        grasp_arm_qpos=grasp_arm_qpos,
+        lift_arm_qpos=lift_arm_qpos,
+        target_hand_qpos=target_hand_qpos,
+        initial_object_height=initial_object_height,
+        final_object_height=object_heights[-1],
+        max_object_height=max(object_heights),
+        final_palm_world=to_numpy(agent.palm_link.pose.p)[0].astype(float).tolist(),
+        is_grasping_after_close=is_grasping_after_close,
+        is_grasping_after_lift=is_grasping_after_lift,
+    )
+
+
+def _controller_contract(controller):
+    controllers = getattr(controller, "controllers", {})
+    if set(controllers) != {"arm", "hand"}:
+        raise RuntimeError(f"expected arm/hand controller, got {sorted(controllers)}")
+    mapping = getattr(controller, "action_mapping", None)
+    if not isinstance(mapping, dict) or set(mapping) != {"arm", "hand"}:
+        raise RuntimeError("controller does not expose arm/hand action_mapping")
+    return controllers["arm"], controllers["hand"], mapping
+
+
+def _make_kinematics(agent, arm_controller):
+    from mani_skill.agents.controllers.utils.kinematics import Kinematics
+
+    return Kinematics(
+        agent.urdf_path,
+        agent.ee_link_name,
+        agent.robot,
+        arm_controller.active_joint_indices,
+    )
+
+
+def _solve_ik(ik, agent, arm_controller, world_t_palm, seed_qpos, name: str) -> np.ndarray:
+    from mani_skill.utils.structs import Pose
+
+    root_t_world = _invert_transform(
+        to_numpy(agent.robot.pose.to_transformation_matrix())[0]
+    )
+    root_t_palm = root_t_world @ world_t_palm
+    quat_xyzw = Rotation.from_matrix(root_t_palm[:3, :3]).as_quat()
+    quat_wxyz = np.roll(quat_xyzw, 1).astype(np.float32)
+    target = Pose.create_from_pq(
+        p=root_t_palm[:3, 3].astype(np.float32),
+        q=quat_wxyz,
+        device=agent.robot.device,
+    )
+    q0 = torch.as_tensor(seed_qpos, dtype=torch.float32, device=agent.robot.device).unsqueeze(0)
+    result = ik.compute_ik(target, q0=q0)
+    if result is None:
+        raise RuntimeError(f"Panda IK failed for {name} pose")
+    arm_qpos = to_numpy(result)[0].astype(np.float32)
+    low = np.asarray(arm_controller.single_action_space.low, dtype=np.float32)
+    high = np.asarray(arm_controller.single_action_space.high, dtype=np.float32)
+    if not np.all(np.isfinite(arm_qpos)) or np.any(arm_qpos < low) or np.any(arm_qpos > high):
+        raise RuntimeError(f"Panda IK returned invalid joint positions for {name}")
+    return arm_qpos
+
+
+def _current_joint_positions(agent, arm_controller, hand_controller):
+    full = to_numpy(agent.robot.get_qpos())[0].astype(np.float32)
+    arm_indices = _indices_numpy(arm_controller.active_joint_indices)
+    hand_indices = _indices_numpy(hand_controller.active_joint_indices)
+    return full[arm_indices], full[hand_indices], full
+
+
+def _replace_arm_qpos(full_qpos, arm_controller, arm_qpos):
+    updated = np.asarray(full_qpos, dtype=np.float32).copy()
+    updated[_indices_numpy(arm_controller.active_joint_indices)] = arm_qpos
+    return updated
+
+
+def _map_and_clamp_hand_joints(
+    joints, source_names, target_names, hand_controller
+) -> tuple[np.ndarray, int]:
+    source = np.asarray(joints, dtype=np.float32).reshape(-1)
+    if source.shape[0] != len(source_names):
+        raise ValueError("refined hand joints and names have different lengths")
+    values = dict(zip(source_names, source, strict=True))
+    missing = [name for name in target_names if name not in values]
+    extra = [name for name in source_names if name not in set(target_names)]
+    if missing or extra:
+        raise ValueError(f"hand joint-name mismatch; missing={missing}, extra={extra}")
+    ordered = np.asarray([values[name] for name in target_names], dtype=np.float32)
+    low = np.asarray(hand_controller.single_action_space.low, dtype=np.float32)
+    high = np.asarray(hand_controller.single_action_space.high, dtype=np.float32)
+    clamped = np.clip(ordered, low, high)
+    return clamped.astype(np.float32), int(np.count_nonzero(clamped != ordered))
+
+
+def _run_phase(
+    env,
+    *,
+    name,
+    start_arm,
+    target_arm,
+    start_hand,
+    target_hand,
+    steps,
+    action_mapping,
+    camera_names,
+    frames_by_camera,
+    object_heights,
+    phase_records,
+) -> bool:
+    terminated_early = False
+    completed_steps = 0
+    for step in range(int(steps)):
+        alpha = np.float32((step + 1) / max(int(steps), 1))
+        arm = start_arm + alpha * (target_arm - start_arm)
+        hand = start_hand + alpha * (target_hand - start_hand)
+        action = _compose_action(action_mapping, arm, hand)
+        obs, _, terminated, truncated, _ = env.step(action)
+        for camera_name in camera_names:
+            frame = extract_base_camera_rgbd(obs, camera_name)
+            frames_by_camera[camera_name].append(
+                np.clip(frame.rgb * 255.0, 0, 255).astype(np.uint8)
+            )
+        object_heights.append(_object_height(env))
+        completed_steps += 1
+        if bool(np.asarray(terminated).item()) or bool(np.asarray(truncated).item()):
+            terminated_early = True
+            break
+    phase_records.append(
+        {"name": name, "requested_steps": int(steps), "completed_steps": completed_steps,
+         "terminated_early": terminated_early}
+    )
+    return terminated_early
+
+
+def _compose_action(mapping, arm, hand):
+    dimension = max(end for _, end in mapping.values())
+    action = np.zeros(dimension, dtype=np.float32)
+    arm_start, arm_end = mapping["arm"]
+    hand_start, hand_end = mapping["hand"]
+    if arm_end - arm_start != arm.size or hand_end - hand_start != hand.size:
+        raise RuntimeError("controller action mapping does not match arm/hand dimensions")
+    action[arm_start:arm_end] = arm
+    action[hand_start:hand_end] = hand
+    return action
+
+
+def _transform_pose(parent_t_frame, trans, rotvec):
+    frame_t_pose = np.eye(4, dtype=np.float32)
+    frame_t_pose[:3, :3] = Rotation.from_rotvec(
+        np.asarray(rotvec, dtype=np.float32).reshape(3)
+    ).as_matrix().astype(np.float32)
+    frame_t_pose[:3, 3] = np.asarray(trans, dtype=np.float32).reshape(3)
+    return (np.asarray(parent_t_frame, dtype=np.float32).reshape(4, 4) @ frame_t_pose).astype(
+        np.float32
+    )
+
+
+def _transform_point(transform, point):
+    transform = np.asarray(transform, dtype=np.float32).reshape(4, 4)
+    point = np.asarray(point, dtype=np.float32).reshape(3)
+    return (transform[:3, :3] @ point + transform[:3, 3]).astype(np.float32)
+
+
+def _invert_transform(transform):
+    transform = np.asarray(transform, dtype=np.float32).reshape(4, 4)
+    inverse = np.eye(4, dtype=np.float32)
+    inverse[:3, :3] = transform[:3, :3].T
+    inverse[:3, 3] = -inverse[:3, :3] @ transform[:3, 3]
+    return inverse
+
+
+def _normalize(vector):
+    vector = np.asarray(vector, dtype=np.float32).reshape(3)
+    norm = float(np.linalg.norm(vector))
+    if norm < 1e-8:
+        raise ValueError("cannot derive approach direction from coincident object and palm")
+    return (vector / norm).astype(np.float32)
+
+
+def _indices_numpy(indices):
+    return to_numpy(indices).astype(np.int64).reshape(-1)
+
+
+def _object_height(env):
+    return float(to_numpy(env.unwrapped.obj.pose.p)[0, 2])
+
+
+def _is_grasping(env):
+    agent = env.unwrapped.agent
+    obj = env.unwrapped.obj
+    try:
+        return bool(to_numpy(agent.is_grasping(obj)).reshape(-1)[0])
+    except NotImplementedError:
+        # Match RoboDex's loose-grasp milestone for dexterous hands.
+        object_position = to_numpy(obj.pose.p)[0].astype(np.float32)
+        tip_positions = np.stack(
+            [to_numpy(link.pose.p)[0].astype(np.float32) for link in agent.tip_links],
+            axis=0,
+        )
+        distances = np.linalg.norm(tip_positions - object_position[None, :], axis=1)
+        return bool(np.count_nonzero(distances < 0.07) >= 2 and distances.mean() < 0.09)
+
+
+def _validate_config(config):
+    if config.pregrasp_distance_m <= 0.0 or config.lift_height_m <= 0.0:
+        raise ValueError("pregrasp distance and lift height must be positive")
+    if config.lift_success_threshold_m <= 0.0:
+        raise ValueError("lift_success_threshold_m must be positive")
+    if not 0.0 <= config.preshape_fraction <= 1.0:
+        raise ValueError("preshape_fraction must be between 0 and 1")
+    for name in ("move_steps", "preshape_steps", "approach_steps", "close_steps", "settle_steps", "lift_steps"):
+        if int(getattr(config, name)) <= 0:
+            raise ValueError(f"{name} must be positive")

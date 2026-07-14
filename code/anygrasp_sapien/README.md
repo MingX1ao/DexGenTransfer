@@ -68,12 +68,12 @@ be run outside the restricted sandbox.
 
 ### Grasp Generator Dex-Hand Planning
 
-Runs the MANO grasp generator and contact head directly from the wrist-camera
-point cloud, retargets the MANO prior to a robot hand, then refines the robot
-hand seed against the predicted contact map. This path does not use AnyGrasp.
-The first implementation exports the planned seed/refined hand poses and debug
-PLYs; execution is intentionally disabled until the dex-hand action layout is
-validated per robot.
+Runs learned point segmentation, the MANO grasp generator, and the contact head
+from one wrist-camera RGB-D frame. It retargets the MANO prior to a robot hand,
+then refines the robot-hand seed against the predicted contact map. This path
+does not use AnyGrasp or the simulated object's ground-truth pose. By default it
+exports the planned seed/refined hand poses and debug PLYs. Pass `--execute` to
+run explicit Panda IK followed by staged arm and dex-hand joint-position control.
 
 ```bash
 /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
@@ -82,9 +82,36 @@ validated per robot.
   --hand-type sharpa_wave_right \
   --obj-id 2 \
   --seed 0 \
-  --contact-checkpoint outputs/grasp_generator/train_contact_head/<run_id>/best.pt \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260713_154756/best.pt \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260712_220345/best.pt \
+  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260710_161607/best.pt \
+  --generator-weights ema \
+  --contact-backbone-weights auto \
   --output-dir outputs/anygrasp_sapien/execute_generator_grasp_seed0_obj2
 ```
+
+`--min-depth-m` removes points too close to the wrist camera before learned
+segmentation and can be increased if fingers occlude the image. The generator,
+contact, and segmentation checkpoints are loaded independently so each stage
+uses the normalization and point-source contract stored by its own training
+run. Without `--execute`, the command above performs planning and export only.
+To execute the refined grasp, append:
+
+```text
+--execute \
+--pregrasp-distance-m 0.12 \
+--lift-height-m 0.20 \
+--preshape-fraction 0.5
+```
+
+Execution freezes the wrist-camera transform captured for perception, converts
+the refined hand-root pose to the RoboDex palm link, solves sequential Panda IK
+targets for pregrasp, grasp, and lift, and runs move, preshape, approach, close,
+settle, and lift phases. Simulator object state is only read for evaluation
+metrics before/after execution; it is not used to construct motion targets.
+In execution mode the episode horizon is automatically set to the sum of all
+phase steps plus 10, avoiding RoboDex's default 100-step Sharpa time limit.
+Override it explicitly with `--max-episode-steps` if needed.
 
 Expected outputs:
 
@@ -93,32 +120,30 @@ summary.json
 camera_params.json
 rgb.png
 depth_vis.png
-generator_points_world.ply
-contact_scores_world.ply
-robot_seed_wrist.ply
-robot_refined_wrist.ply
+scene_points_world.ply
+segmented_object_points_world.ply
+scene_contact_scores_world.ply
+mano_prior_world.ply
+retargeted_hand_world.ply
+refined_hand_world.ply
 planning_base_camera.mp4
 planning_side_camera.mp4
 planning_wrist_camera.mp4
+execution_base_camera.mp4        # with --execute
+execution_side_camera.mp4        # with --execute
+execution_wrist_camera.mp4       # with --execute
 ```
 
 The current hand registry defaults `sharpa_wave_right` to RoboDex robot
-`panda_sharpa_hand_right` and policy camera `base_camera`. RoboDex also exposes
-the Sharpa `wrist_camera`, but its current mounted pose is side-facing at reset
-and may not see the object. The debug script still exports `base_camera`,
-`side_camera`, and `wrist_camera` videos so the wrist-camera extrinsic can be
-calibrated before using it as the direct visual input. The generator debug
-script uses a raised, pulled-back `base_camera` default view so the robot
-installation is visible in `planning_base_camera.mp4`.
-
-The policy depth image is currently captured from `base_camera`, then cropped
-around the simulated object center with `--object-crop-half-extents-m` and
-transformed into the current robot TCP/wrist frame before normalization and
-generator inference. This object-only crop is a simulator debugging shortcut for
-testing the generator/contact/refinement flow before handling full-scene
-segmentation. Nearby robot palm/fingertip points are excluded with
-`--robot-point-exclusion-radius-m`, and the point-cloud debug exports are kept
-in world coordinates. For single dexterous-hand robots, the script defaults
+`panda_sharpa_hand_right` and policy camera `wrist_camera`. The scene cloud is
+constructed only from that camera's RGB-D data and depth limits, then passed to
+the learned PointNet++ segmentation model. The segmented object-cloud bbox
+center supplies the same `object_partial_bbox` translation used by offline
+validation; no simulated object center, table height, or robot-link positions
+are used for cropping. The debug script still exports `base_camera`,
+`side_camera`, and `wrist_camera` videos, while point-cloud and robot-mesh debug
+exports are written in world coordinates. For single dexterous-hand robots, the
+script defaults
 `--arm-init anygrasp_vertical`, which overrides only the first seven Panda arm
 joints to match the vertical AnyGrasp deployment reset posture; pass
 `--arm-init robot_rest` to use the robot class rest keyframe unchanged. Add

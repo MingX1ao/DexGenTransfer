@@ -9,16 +9,27 @@ import torch
 
 from anygrasp_sapien.generator.hand_registry import HandAdapter
 from grasp_generator.datasets.packed_mano_dataset import GraspDataNormalizer, GraspTargetNormalizer
-from grasp_generator.models import ContactMapHead, DDPMSchedule, GraspGeneratorModel
+from grasp_generator.models import (
+    ContactMapHead,
+    DDPMSchedule,
+    GraspGeneratorModel,
+    PointNetPlusPlusSegmentation,
+    resample_object_points,
+)
 from grasp_generator.retargeting import ManoToRobotRetargetConfig, ManoToRobotRetargeter
 from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
 
 
 @dataclass(frozen=True)
 class GeneratorRuntimeConfig:
+    generator_checkpoint: Path
     contact_checkpoint: Path
-    backbone_weights: str = "ema"
+    segmentation_checkpoint: Path
+    generator_weights: str = "ema"
+    contact_backbone_weights: str = "auto"
     posterior_conditioning: str = "auto"
+    segmentation_threshold: float = 0.5
+    segmentation_point_count: int = 2048
     mano_root: Path = Path("data/HandsAndObejects/mano")
     mano_side: str = "right"
     hand_assets_root: Path = Path("data/HandsAndObejects/hands")
@@ -30,10 +41,18 @@ class GeneratorRuntimeConfig:
 
 @dataclass(frozen=True)
 class GeneratorRuntimeOutput:
+    scene_points: np.ndarray
+    object_points: np.ndarray
+    segmentation_scores: np.ndarray
+    contact_points: np.ndarray
+    contact_scores: np.ndarray
+    object_center: np.ndarray
     wrist_translation: np.ndarray
     mano_orient: np.ndarray
     mano_hand_pose: np.ndarray
-    contact_scores: np.ndarray | None
+    mano_translation: np.ndarray
+    mano_vertices: np.ndarray
+    mano_faces: np.ndarray
     robot_trans: np.ndarray
     robot_global_orient: np.ndarray
     robot_joints: np.ndarray
@@ -43,49 +62,75 @@ class GeneratorRuntimeOutput:
 
 
 class GeneratorRuntime:
-    def __init__(
-        self,
-        *,
-        config: GeneratorRuntimeConfig,
-        hand_adapter: HandAdapter,
-    ) -> None:
+    """Online prior inference following the packed-dataset validation contracts."""
+
+    def __init__(self, *, config: GeneratorRuntimeConfig, hand_adapter: HandAdapter) -> None:
         self.config = config
         self.hand_adapter = hand_adapter
         self.device = _resolve_device(config.device)
         torch.manual_seed(int(config.seed))
+
+        generator_checkpoint = _load_checkpoint(config.generator_checkpoint, self.device)
         contact_checkpoint = _load_checkpoint(config.contact_checkpoint, self.device)
-        backbone_checkpoint_path = _resolve_backbone_checkpoint_path(contact_checkpoint)
-        backbone_checkpoint = _load_checkpoint(backbone_checkpoint_path, self.device)
-        self.normalizer = _data_normalizer_from_checkpoint(backbone_checkpoint)
-        self.target_normalizer = _target_normalizer_from_checkpoints(
-            backbone_checkpoint,
-            contact_checkpoint,
+        contact_backbone_path = _resolve_backbone_checkpoint_path(contact_checkpoint)
+        contact_backbone_checkpoint = _load_checkpoint(contact_backbone_path, self.device)
+        segmentation_checkpoint = _load_checkpoint(config.segmentation_checkpoint, self.device)
+
+        self.generator_normalizer = _data_normalizer_from_checkpoint(generator_checkpoint)
+        self.contact_normalizer = _data_normalizer_from_checkpoint(contact_backbone_checkpoint)
+        self.segmentation_normalizer = _data_normalizer_from_checkpoint(segmentation_checkpoint)
+        self.target_normalizer = _target_normalizer_from_checkpoint(generator_checkpoint)
+        self.generator_source = _partial_points_source(generator_checkpoint)
+        self.generator_translation = _point_translation_normalization(generator_checkpoint)
+        self.contact_source = _checkpoint_contract(contact_checkpoint, "partial_points_source")
+        self.contact_translation = _checkpoint_contract(
+            contact_checkpoint, "point_translation_normalization"
         )
-        posterior_conditioning = _resolve_posterior_conditioning(
-            backbone_checkpoint,
-            contact_checkpoint=contact_checkpoint,
+
+        generator_conditioning = _resolve_posterior_conditioning(
+            generator_checkpoint,
             requested=config.posterior_conditioning,
         )
-        self.backbone = GraspGeneratorModel(
-            posterior_conditioning=posterior_conditioning,
+        self.generator = GraspGeneratorModel(
+            posterior_conditioning=generator_conditioning,
         ).to(self.device)
-        _load_backbone_weights(
-            self.backbone,
-            backbone_checkpoint,
-            weights=config.backbone_weights,
+        _load_model_weights(
+            self.generator,
+            generator_checkpoint,
+            weights=config.generator_weights,
         )
-        self.backbone.eval()
+        self.generator.eval()
+
+        contact_conditioning = _resolve_posterior_conditioning(
+            contact_backbone_checkpoint,
+            requested="auto",
+            contract_checkpoint=contact_checkpoint,
+        )
+        self.contact_backbone = GraspGeneratorModel(
+            posterior_conditioning=contact_conditioning,
+        ).to(self.device)
+        contact_weights = _resolve_contact_weights(config, contact_checkpoint)
+        _load_model_weights(
+            self.contact_backbone,
+            contact_backbone_checkpoint,
+            weights=contact_weights,
+        )
+        self.contact_backbone.eval()
+        self.contact_head = _make_contact_head(contact_checkpoint).to(self.device)
+        self.contact_head.load_state_dict(contact_checkpoint["contact_head_state_dict"])
+        self.contact_head.eval()
+
+        self.segmentation = _make_segmentation_model(segmentation_checkpoint).to(self.device)
+        self.segmentation.load_state_dict(segmentation_checkpoint["model_state_dict"])
+        self.segmentation.eval()
+        self.segmentation.requires_grad_(False)
+
         self.diffusion_schedule = DDPMSchedule.create(
-            num_steps=int(config.diffusion_steps),
-            device=self.device,
+            num_steps=int(config.diffusion_steps), device=self.device
         )
         self.mano_model = ManoModel(
-            ManoModelConfig(
-                mano_root=Path(config.mano_root),
-                mano_side=str(config.mano_side),
-            )
+            ManoModelConfig(mano_root=Path(config.mano_root), mano_side=str(config.mano_side))
         )
-        self.contact_head = self._load_contact_head(contact_checkpoint)
         robot_spec = hand_adapter.create_spec(config.hand_assets_root)
         self.retargeter = ManoToRobotRetargeter(
             robot_spec=robot_spec,
@@ -97,52 +142,102 @@ class GeneratorRuntime:
             ),
         )
         self.metadata = {
-            "backbone_checkpoint": backbone_checkpoint_path.as_posix(),
+            "generator_checkpoint": Path(config.generator_checkpoint).as_posix(),
+            "generator_weights": config.generator_weights,
+            "generator_partial_points_source": self.generator_source,
+            "generator_point_translation_normalization": self.generator_translation,
             "contact_checkpoint": Path(config.contact_checkpoint).as_posix(),
-            "backbone_weights": config.backbone_weights,
-            "posterior_conditioning": posterior_conditioning,
-            "data_normalization": self.normalizer.config(),
+            "contact_backbone_checkpoint": contact_backbone_path.as_posix(),
+            "contact_backbone_weights": contact_weights,
+            "contact_partial_points_source": self.contact_source,
+            "contact_point_translation_normalization": self.contact_translation,
+            "segmentation_checkpoint": Path(config.segmentation_checkpoint).as_posix(),
+            "segmentation_threshold": float(config.segmentation_threshold),
+            "segmentation_point_count": int(config.segmentation_point_count),
+            "generator_normalization": self.generator_normalizer.config(),
+            "contact_normalization": self.contact_normalizer.config(),
+            "segmentation_normalization": self.segmentation_normalizer.config(),
             "target_normalization": self.target_normalizer.config(),
-            "point_translation_normalization": _point_translation_normalization_from_checkpoint(
-                backbone_checkpoint
-            ),
+            "generator_posterior_conditioning": generator_conditioning,
+            "contact_posterior_conditioning": contact_conditioning,
             "diffusion_steps": int(config.diffusion_steps),
+            "sample_latent": False,
             "seed": int(config.seed),
             "hand_type": hand_adapter.hand_type,
             "device": str(self.device),
+            "frame": "policy_camera_cv",
         }
 
     @torch.no_grad()
-    def run(
-        self,
-        points: np.ndarray,
-        *,
-        object_center: np.ndarray | None = None,
-    ) -> GeneratorRuntimeOutput:
-        center_raw = _resolve_runtime_object_center(
-            object_center=object_center,
-            contract=str(self.metadata.get("point_translation_normalization", "none")),
-        )
-        center_points = self.normalizer.normalize_points(center_raw)
-        points_t = torch.as_tensor(
-            _translate_runtime_points(points, center_points),
-            dtype=torch.float32,
-            device=self.device,
+    def run(self, scene_points: np.ndarray) -> GeneratorRuntimeOutput:
+        scene_raw = _validate_points(scene_points, "scene_points")
+        scene_segmentation = self.segmentation_normalizer.normalize_points(scene_raw)
+        scene_segmentation_t = torch.as_tensor(
+            scene_segmentation, dtype=torch.float32, device=self.device
         ).unsqueeze(0)
-        prediction = self.backbone.sample(
-            points_t,
+        segmentation_output = self.segmentation(scene_segmentation_t)
+        object_segmentation_t = resample_object_points(
+            scene_segmentation_t,
+            segmentation_output.scores,
+            point_count=int(self.config.segmentation_point_count),
+            threshold=float(self.config.segmentation_threshold),
+        )
+        object_raw = self.segmentation_normalizer.denormalize_points(
+            object_segmentation_t[0].detach().cpu().numpy()
+        ).astype(np.float32)
+        object_center = _bbox_center(object_raw)
+
+        generator_points = _prepare_backbone_points(
+            scene_points=scene_raw,
+            object_points=object_raw,
+            normalizer=self.generator_normalizer,
+            source=self.generator_source,
+            translation=self.generator_translation,
+            object_center=object_center,
+        )
+        generator_points_t = torch.as_tensor(
+            generator_points, dtype=torch.float32, device=self.device
+        ).unsqueeze(0)
+        prediction = self.generator.sample(
+            generator_points_t,
             diffusion_schedule=self.diffusion_schedule,
+            sample_latent=False,
         )
         wrist, mano_orient, mano_hand_pose = _denormalize_prediction(
-            prediction,
-            target_normalizer=self.target_normalizer,
+            prediction, target_normalizer=self.target_normalizer
         )
-        wrist = (wrist + center_raw).astype(np.float32)
-        contact_scores = self._predict_contact_scores(
-            points_t=points_t,
-            condition_feature=prediction.condition_feature,
-            prior_mu=prediction.prior_mu,
+        if self.generator_translation == "object_partial_bbox":
+            wrist = wrist + object_center
+
+        contact_backbone_points = _prepare_backbone_points(
+            scene_points=scene_raw,
+            object_points=object_raw,
+            normalizer=self.contact_normalizer,
+            source=self.contact_source,
+            translation=self.contact_translation,
+            object_center=object_center,
         )
+        contact_query_points = self.contact_normalizer.normalize_points(scene_raw)
+        if self.contact_translation == "object_partial_bbox":
+            contact_query_points = contact_query_points - self.contact_normalizer.normalize_points(
+                object_center
+            )[None, :]
+        contact_backbone_t = torch.as_tensor(
+            contact_backbone_points, dtype=torch.float32, device=self.device
+        ).unsqueeze(0)
+        contact_query_t = torch.as_tensor(
+            contact_query_points, dtype=torch.float32, device=self.device
+        ).unsqueeze(0)
+        encoded = self.contact_backbone.encoder(contact_backbone_t)
+        prior = self.contact_backbone.prior_encoder(
+            partial_feature=encoded.latent_input, sample_latent=False
+        )
+        contact_output = self.contact_head(
+            points=contact_query_t,
+            condition_feature=encoded.latent_input,
+            prior_mu=prior.mu,
+        )
+
         init_orient = None
         if self.hand_adapter.orient_seed_from_mano_frame is not None:
             init_orient = self.hand_adapter.orient_seed_from_mano_frame(mano_orient)
@@ -152,6 +247,12 @@ class GeneratorRuntime:
             global_orient=mano_orient,
             hand_pose=mano_hand_pose,
         )
+        mano_output = self.mano_model.forward(
+            global_orient=mano_orient,
+            hand_pose=mano_hand_pose,
+            betas=np.zeros(10, dtype=np.float32),
+            transl=mano_transl,
+        )
         with torch.enable_grad():
             robot = self.retargeter.retarget_sample(
                 mano_global_orient=mano_orient,
@@ -160,10 +261,20 @@ class GeneratorRuntime:
                 init_robot_global_orient=init_orient,
             )
         return GeneratorRuntimeOutput(
-            wrist_translation=wrist,
+            scene_points=scene_raw,
+            object_points=object_raw,
+            segmentation_scores=segmentation_output.scores[0]
+            .detach().cpu().numpy().astype(np.float32),
+            contact_points=scene_raw,
+            contact_scores=contact_output.scores[0]
+            .detach().cpu().numpy().astype(np.float32),
+            object_center=object_center,
+            wrist_translation=wrist.astype(np.float32),
             mano_orient=mano_orient,
             mano_hand_pose=mano_hand_pose,
-            contact_scores=contact_scores,
+            mano_translation=mano_transl,
+            mano_vertices=mano_output["vertices"][0],
+            mano_faces=self.mano_model.faces,
             robot_trans=robot.robot_trans,
             robot_global_orient=robot.robot_global_orient,
             robot_joints=robot.robot_joints,
@@ -172,27 +283,42 @@ class GeneratorRuntime:
             metadata=dict(self.metadata),
         )
 
-    def _predict_contact_scores(
-        self,
-        *,
-        points_t: torch.Tensor,
-        condition_feature: torch.Tensor,
-        prior_mu: torch.Tensor,
-    ) -> np.ndarray | None:
-        if self.contact_head is None:
-            return None
-        output = self.contact_head(
-            points=points_t,
-            condition_feature=condition_feature,
-            prior_mu=prior_mu,
-        )
-        return output.scores.squeeze(0).detach().cpu().numpy().astype(np.float32)
 
-    def _load_contact_head(self, checkpoint: dict[str, Any]) -> ContactMapHead:
-        head = _make_contact_head(checkpoint).to(self.device)
-        head.load_state_dict(checkpoint["contact_head_state_dict"])
-        head.eval()
-        return head
+def _prepare_backbone_points(
+    *,
+    scene_points: np.ndarray,
+    object_points: np.ndarray,
+    normalizer: GraspDataNormalizer,
+    source: str,
+    translation: str,
+    object_center: np.ndarray,
+) -> np.ndarray:
+    if source == "scene":
+        raw = scene_points
+    elif source in {"object", "segmentation", "segmentation_cache"}:
+        raw = object_points
+    else:
+        raise ValueError(f"unsupported partial points source at runtime: {source}")
+    points = normalizer.normalize_points(raw)
+    if translation == "object_partial_bbox":
+        points = points - normalizer.normalize_points(object_center)[None, :]
+    elif translation != "none":
+        raise ValueError(f"unsupported point translation normalization: {translation}")
+    return points.astype(np.float32)
+
+
+def _validate_points(points: np.ndarray, name: str) -> np.ndarray:
+    points = np.asarray(points, dtype=np.float32)
+    if points.ndim != 2 or points.shape[1] != 3 or points.shape[0] == 0:
+        raise ValueError(f"{name} must have shape (N, 3), got {points.shape}")
+    if not np.all(np.isfinite(points)):
+        raise ValueError(f"{name} contains non-finite values")
+    return points
+
+
+def _bbox_center(points: np.ndarray) -> np.ndarray:
+    points = _validate_points(points, "object_points")
+    return ((points.min(axis=0) + points.max(axis=0)) * np.float32(0.5)).astype(np.float32)
 
 
 def _load_checkpoint(path: Path, device: torch.device) -> dict[str, Any]:
@@ -202,148 +328,124 @@ def _load_checkpoint(path: Path, device: torch.device) -> dict[str, Any]:
     return torch.load(path, map_location=device, weights_only=False)
 
 
-def _load_backbone_weights(
-    model: GraspGeneratorModel,
-    checkpoint: dict[str, Any],
-    *,
-    weights: str,
+def _load_model_weights(
+    model: GraspGeneratorModel, checkpoint: dict[str, Any], *, weights: str
 ) -> None:
     if weights == "ema" and "ema_state_dict" in checkpoint:
         state = dict(checkpoint["model_state_dict"])
         state.update(dict(checkpoint["ema_state_dict"]["shadow"]))
         model.load_state_dict(state)
         return
-    if weights != "model" and weights != "ema":
-        raise ValueError("backbone_weights must be 'ema' or 'model'")
+    if weights not in {"model", "ema"}:
+        raise ValueError("weights must be 'ema' or 'model'")
     model.load_state_dict(checkpoint["model_state_dict"])
 
 
 def _resolve_backbone_checkpoint_path(contact_checkpoint: dict[str, Any]) -> Path:
     stored = contact_checkpoint.get("backbone_checkpoint")
-    if not stored:
-        args = contact_checkpoint.get("args", {})
-        if isinstance(args, dict):
-            stored = args.get("backbone_checkpoint")
+    if not stored and isinstance(contact_checkpoint.get("args"), dict):
+        stored = contact_checkpoint["args"].get("backbone_checkpoint")
     if not stored:
         raise ValueError("contact checkpoint does not store backbone_checkpoint")
     path = Path(str(stored))
     if not path.is_file():
-        raise FileNotFoundError(f"backbone checkpoint from contact checkpoint does not exist: {path}")
+        raise FileNotFoundError(f"contact backbone checkpoint does not exist: {path}")
     return path
 
 
+def _resolve_contact_weights(
+    config: GeneratorRuntimeConfig, checkpoint: dict[str, Any]
+) -> str:
+    if config.contact_backbone_weights != "auto":
+        return config.contact_backbone_weights
+    args = checkpoint.get("args", {})
+    if isinstance(args, dict) and args.get("weights") in {"ema", "model"}:
+        return str(args["weights"])
+    return "ema"
+
+
 def _resolve_posterior_conditioning(
-    backbone_checkpoint: dict[str, Any],
+    checkpoint: dict[str, Any],
     *,
-    contact_checkpoint: dict[str, Any],
     requested: str,
+    contract_checkpoint: dict[str, Any] | None = None,
 ) -> str:
     if requested != "auto":
         if requested not in {"target_film", "full_feature_only"}:
-            raise ValueError(
-                "posterior_conditioning must be auto, target_film, or full_feature_only"
-            )
+            raise ValueError("invalid posterior_conditioning")
         return requested
-    value = contact_checkpoint.get("posterior_conditioning")
-    if value in {"target_film", "full_feature_only"}:
-        return str(value)
-    for checkpoint in (contact_checkpoint, backbone_checkpoint):
-        args = checkpoint.get("args", {})
-        if isinstance(args, dict):
-            value = args.get("posterior_conditioning")
-            if value in {"target_film", "full_feature_only"}:
-                return str(value)
+    for candidate in (contract_checkpoint, checkpoint):
+        if not candidate:
+            continue
+        value = candidate.get("posterior_conditioning")
+        if value in {"target_film", "full_feature_only"}:
+            return str(value)
+        args = candidate.get("args", {})
+        if isinstance(args, dict) and args.get("posterior_conditioning") in {
+            "target_film", "full_feature_only"
+        }:
+            return str(args["posterior_conditioning"])
     return "target_film"
 
 
 def _make_contact_head(checkpoint: dict[str, Any]) -> ContactMapHead:
     config = dict(checkpoint.get("contact_head_config", {}))
-    allowed = {
-        "point_dim",
-        "condition_dim",
-        "latent_dim",
-        "hidden_dim",
-        "num_layers",
-        "dropout",
-    }
+    allowed = {"point_dim", "condition_dim", "latent_dim", "hidden_dim", "num_layers", "dropout"}
     return ContactMapHead(**{key: value for key, value in config.items() if key in allowed})
 
 
+def _make_segmentation_model(checkpoint: dict[str, Any]) -> PointNetPlusPlusSegmentation:
+    config = dict(checkpoint.get("model_config", {}))
+    allowed = {"point_dim", "hidden_dim", "first_center_count", "second_center_count", "dropout"}
+    return PointNetPlusPlusSegmentation(
+        **{key: value for key, value in config.items() if key in allowed}
+    )
+
+
 def _denormalize_prediction(
-    prediction: Any,
-    *,
-    target_normalizer: GraspTargetNormalizer,
+    prediction: Any, *, target_normalizer: GraspTargetNormalizer
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     wrist = prediction.wrist_translation[0].detach().cpu().numpy().astype(np.float32)
-    mano_orient = prediction.mano_orient[0].detach().cpu().numpy().astype(np.float32)
+    orient = prediction.mano_orient[0].detach().cpu().numpy().astype(np.float32)
     hand_pose = prediction.hand_pose[0].detach().cpu().numpy().astype(np.float32)
     return (
         target_normalizer.denormalize_wrist_translation(wrist),
-        target_normalizer.denormalize_mano_orient(mano_orient),
+        target_normalizer.denormalize_mano_orient(orient),
         target_normalizer.denormalize_hand_pose(hand_pose),
     )
 
 
-def _target_normalizer_from_checkpoints(
-    backbone_checkpoint: dict[str, Any],
-    contact_checkpoint: dict[str, Any],
-) -> GraspTargetNormalizer:
-    config = backbone_checkpoint.get("target_normalization")
+def _target_normalizer_from_checkpoint(checkpoint: dict[str, Any]) -> GraspTargetNormalizer:
+    config = checkpoint.get("target_normalization")
     if isinstance(config, dict):
         return GraspTargetNormalizer.from_config(config)
-    config = contact_checkpoint.get("target_normalization")
-    if isinstance(config, dict):
-        return GraspTargetNormalizer.from_config(config)
-    data_config = backbone_checkpoint.get("normalization")
-    if isinstance(data_config, dict):
-        return GraspTargetNormalizer.from_data_normalizer(GraspDataNormalizer(**data_config))
-    return GraspTargetNormalizer.from_data_normalizer(GraspDataNormalizer())
+    return GraspTargetNormalizer.from_data_normalizer(_data_normalizer_from_checkpoint(checkpoint))
 
 
 def _data_normalizer_from_checkpoint(checkpoint: dict[str, Any]) -> GraspDataNormalizer:
     config = checkpoint.get("normalization")
-    if isinstance(config, dict):
-        allowed = {
-            "point_scale_m",
-            "wrist_translation_scale_m",
-            "mano_pose_scale_rad",
-            "hand_joint_scale_rad",
-        }
-        return GraspDataNormalizer(
-            **{key: value for key, value in config.items() if key in allowed}
-        )
-    return GraspDataNormalizer()
+    if not isinstance(config, dict):
+        return GraspDataNormalizer()
+    allowed = {"point_scale_m", "wrist_translation_scale_m", "mano_pose_scale_rad", "hand_joint_scale_rad"}
+    return GraspDataNormalizer(**{key: value for key, value in config.items() if key in allowed})
 
 
-def _point_translation_normalization_from_checkpoint(checkpoint: dict[str, Any]) -> str:
+def _checkpoint_contract(checkpoint: dict[str, Any], key: str) -> str:
+    value = checkpoint.get(key)
     args = checkpoint.get("args", {})
-    if isinstance(args, dict):
-        value = args.get("point_translation_normalization")
-        if value in {"none", "object_partial_bbox"}:
-            return str(value)
-    return "none"
+    if value is None and isinstance(args, dict):
+        value = args.get(key)
+    if value is None:
+        raise KeyError(f"checkpoint does not store {key}")
+    return str(value)
 
 
-def _resolve_runtime_object_center(
-    *,
-    object_center: np.ndarray | None,
-    contract: str,
-) -> np.ndarray:
-    if contract == "none":
-        return np.zeros(3, dtype=np.float32)
-    if contract != "object_partial_bbox":
-        raise ValueError(f"unsupported point translation normalization: {contract}")
-    if object_center is None:
-        raise ValueError(
-            "runtime object_center is required for object_partial_bbox checkpoints"
-        )
-    return np.asarray(object_center, dtype=np.float32).reshape(3)
+def _partial_points_source(checkpoint: dict[str, Any]) -> str:
+    return _checkpoint_contract(checkpoint, "partial_points_source")
 
 
-def _translate_runtime_points(points: np.ndarray, center: np.ndarray) -> np.ndarray:
-    points = np.asarray(points, dtype=np.float32)
-    center = np.asarray(center, dtype=np.float32).reshape(3)
-    return (points - center[None, :]).astype(np.float32)
+def _point_translation_normalization(checkpoint: dict[str, Any]) -> str:
+    return _checkpoint_contract(checkpoint, "point_translation_normalization")
 
 
 def _mano_translation_for_wrist(
@@ -360,9 +462,9 @@ def _mano_translation_for_wrist(
         transl=np.zeros(3, dtype=np.float32),
     )
     wrist_at_zero = np.asarray(zero_output["joints"][0, 0], dtype=np.float32).reshape(3)
-    return (
-        np.asarray(wrist_translation, dtype=np.float32).reshape(3) - wrist_at_zero
-    ).astype(np.float32)
+    return (np.asarray(wrist_translation, dtype=np.float32).reshape(3) - wrist_at_zero).astype(
+        np.float32
+    )
 
 
 def _resolve_device(device: str) -> torch.device:

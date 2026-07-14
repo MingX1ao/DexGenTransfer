@@ -5,90 +5,45 @@ from dataclasses import dataclass
 import numpy as np
 
 from anygrasp_sapien.perception.rgbd import RgbdFrame
-from grasp_generator.datasets.packed_mano_dataset import GraspDataNormalizer
 
 
 @dataclass(frozen=True)
 class GeneratorPointCloud:
     raw_points: np.ndarray
-    source_points: np.ndarray
     world_points: np.ndarray
-    normalized_points: np.ndarray
     colors: np.ndarray
     selected_indices: np.ndarray
-    source_T_target: np.ndarray | None = None
 
 
 def build_generator_pointcloud(
     frame: RgbdFrame,
     *,
-    normalizer: GraspDataNormalizer,
     num_points: int = 2048,
-    min_depth_m: float = 0.01,
+    min_depth_m: float = 0.08,
     max_depth_m: float = 5.0,
-    center: np.ndarray | None = None,
-    radius_m: float | None = None,
     world_from_source: np.ndarray | None = None,
-    object_center_world: np.ndarray | None = None,
-    object_crop_half_extents_m: tuple[float, float, float] | None = None,
-    table_height_world_m: float | None = None,
-    table_clearance_m: float = 0.003,
-    exclude_centers_world: np.ndarray | None = None,
-    exclude_radius_m: float = 0.055,
-    target_from_source: np.ndarray | None = None,
     seed: int = 0,
 ) -> GeneratorPointCloud:
+    """Build the scene cloud consumed by the learned segmentation model.
+
+    The depth limits are the only geometric filter. In particular, this path does
+    not use simulator object poses, table heights, or robot link locations.
+    """
     points, colors = build_camera_pointcloud(frame, min_depth_m, max_depth_m)
-    if center is not None and radius_m is not None:
-        center = np.asarray(center, dtype=np.float32).reshape(3)
-        distances = np.linalg.norm(points - center[None, :], axis=1)
-        keep = distances <= float(radius_m)
-        points = points[keep]
-        colors = colors[keep]
-    if object_center_world is not None and object_crop_half_extents_m is not None:
-        if world_from_source is None:
-            raise ValueError("world_from_source is required for object-only crop")
-        world_points = transform_points(world_from_source, points)
-        center_world = np.asarray(object_center_world, dtype=np.float32).reshape(3)
-        half_extents = np.asarray(object_crop_half_extents_m, dtype=np.float32).reshape(3)
-        delta = np.abs(world_points - center_world[None, :])
-        keep = np.all(delta <= half_extents[None, :], axis=1)
-        if table_height_world_m is not None:
-            keep &= world_points[:, 2] > float(table_height_world_m) + float(table_clearance_m)
-        if exclude_centers_world is not None:
-            centers = np.asarray(exclude_centers_world, dtype=np.float32).reshape(-1, 3)
-            if centers.shape[0] > 0:
-                distances = np.linalg.norm(
-                    world_points[:, None, :] - centers[None, :, :],
-                    axis=2,
-                )
-                keep &= np.min(distances, axis=1) > float(exclude_radius_m)
-        points = points[keep]
-        colors = colors[keep]
     if points.shape[0] == 0:
         raise ValueError("no valid points remain for grasp generator input")
     selected = sample_point_indices(points.shape[0], num_points, seed=seed)
-    source = points[selected].astype(np.float32)
+    scene = points[selected].astype(np.float32)
     world = (
-        transform_points(world_from_source, source)
+        transform_points(world_from_source, scene)
         if world_from_source is not None
-        else source
-    )
-    target = (
-        transform_points(target_from_source, source)
-        if target_from_source is not None
-        else source
+        else scene
     )
     return GeneratorPointCloud(
-        raw_points=target.astype(np.float32),
-        source_points=source,
+        raw_points=scene,
         world_points=world.astype(np.float32),
-        normalized_points=normalizer.normalize_points(target).astype(np.float32),
         colors=colors[selected].astype(np.float32),
         selected_indices=selected.astype(np.int64),
-        source_T_target=None
-        if target_from_source is None
-        else np.asarray(target_from_source, dtype=np.float32).reshape(4, 4),
     )
 
 
