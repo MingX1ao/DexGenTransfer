@@ -91,6 +91,19 @@ dex-hand joint-position control.
   --output-dir outputs/anygrasp_sapien/execute_generator_grasp_seed0_obj2
 ```
 
+```bash
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/debug/execute_generator_grasp.py \
+  --env-id AnyGraspDexGraspNetPick-v1 \
+  --hand-type sharpa_wave_right \
+  --obj-id 0 \
+  --seed 0 \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260713_154756/best.pt \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260714_152827/best.pt \
+  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260710_161607/best.pt \
+  --output-dir outputs/anygrasp_sapien/execute_generator_grasp_dexgraspnet_obj0
+```
+
 The existing `side_camera` supplies the second point cloud; no additional
 simulator camera is created. Source-camera depth is limited by
 `--source-min-depth-m` and `--source-max-depth-m`. After transforming all source
@@ -115,7 +128,8 @@ To execute the refined grasp, append:
 Execution freezes the wrist-camera transform captured for perception, converts
 the refined hand-root pose to the RoboDex palm link, solves sequential Panda IK
 targets for pregrasp, grasp, and lift, and runs move, preshape, approach, close,
-settle, and lift phases. Simulator object state is only read for evaluation
+settle, contract, and lift phases. The contract phase moves the hand a small
+fraction farther toward its closed joint limits before lifting. Simulator object state is only read for evaluation
 metrics before/after execution; it is not used to construct motion targets.
 In execution mode the episode horizon is automatically set to the sum of all
 phase steps plus 10, avoiding RoboDex's default 100-step Sharpa time limit.

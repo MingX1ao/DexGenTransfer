@@ -20,6 +20,8 @@ class DexHandExecutionConfig:
     approach_steps: int = 50
     close_steps: int = 40
     settle_steps: int = 20
+    contract_fraction: float = 0.1
+    contract_steps: int = 20
     lift_steps: int = 50
     palm_offset_from_hand_root_m: float = 0.029
     lift_success_threshold_m: float = 0.025
@@ -84,6 +86,9 @@ def execute_refined_dexhand_grasp(
         refined_hand_joint_names,
         agent.hand_joint_names,
         hand_controller,
+    )
+    contracted_hand_qpos = _contract_hand_joints(
+        target_hand_qpos, hand_controller, config.contract_fraction
     )
     preshape_hand_qpos = (
         hand_qpos0
@@ -185,13 +190,28 @@ def execute_refined_dexhand_grasp(
             phase_records=phase_records,
         )
     if not terminated:
+        terminated = _run_phase(
+            env,
+            name="contract_hand",
+            start_arm=grasp_arm_qpos,
+            target_arm=grasp_arm_qpos,
+            start_hand=target_hand_qpos,
+            target_hand=contracted_hand_qpos,
+            steps=config.contract_steps,
+            action_mapping=action_mapping,
+            camera_names=camera_names,
+            frames_by_camera=frames_by_camera,
+            object_heights=object_heights,
+            phase_records=phase_records,
+        )
+    if not terminated:
         _run_phase(
             env,
             name="lift",
             start_arm=grasp_arm_qpos,
             target_arm=lift_arm_qpos,
-            start_hand=target_hand_qpos,
-            target_hand=target_hand_qpos,
+            start_hand=contracted_hand_qpos,
+            target_hand=contracted_hand_qpos,
             steps=config.lift_steps,
             action_mapping=action_mapping,
             camera_names=camera_names,
@@ -306,6 +326,16 @@ def _map_and_clamp_hand_joints(
     high = np.asarray(hand_controller.single_action_space.high, dtype=np.float32)
     clamped = np.clip(ordered, low, high)
     return clamped.astype(np.float32), int(np.count_nonzero(clamped != ordered))
+
+
+def _contract_hand_joints(target, hand_controller, fraction: float) -> np.ndarray:
+    """Move the grasp target a little farther toward the hand's closed limit."""
+    low = np.asarray(hand_controller.single_action_space.low, dtype=np.float32)
+    high = np.asarray(hand_controller.single_action_space.high, dtype=np.float32)
+    target = np.asarray(target, dtype=np.float32)
+    return np.clip(target + np.float32(fraction) * (high - target), low, high).astype(
+        np.float32
+    )
 
 
 def _run_phase(
@@ -424,6 +454,8 @@ def _validate_config(config):
         raise ValueError("lift_success_threshold_m must be positive")
     if not 0.0 <= config.preshape_fraction <= 1.0:
         raise ValueError("preshape_fraction must be between 0 and 1")
-    for name in ("move_steps", "preshape_steps", "approach_steps", "close_steps", "settle_steps", "lift_steps"):
+    if not 0.0 <= config.contract_fraction <= 1.0:
+        raise ValueError("contract_fraction must be between 0 and 1")
+    for name in ("move_steps", "preshape_steps", "approach_steps", "close_steps", "settle_steps", "contract_steps", "lift_steps"):
         if int(getattr(config, name)) <= 0:
             raise ValueError(f"{name} must be positive")

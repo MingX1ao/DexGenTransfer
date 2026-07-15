@@ -91,7 +91,10 @@ def make_grasping_env(
         @property
         def _default_sensor_configs(self):
             base_pose = sapien_utils.look_at(eye=self.head_camera_eye, target=self.head_camera_target)
-            side_pose = sapien_utils.look_at(eye=[0.0, -0.55, 0.12], target=[0.0, 0.05, 0.12])
+            side_pose = sapien_utils.look_at(
+                eye=[0.0, -0.35, 0.30],
+                target=[0.0, 0.05, 0.00],
+            )
             external_pose = sapien_utils.look_at(eye=[-0.4, 0.35, 0.7], target=[0.0, 0.0, 0.05])
             return [
                 CameraConfig("base_camera", base_pose, width, height, np.deg2rad(58), 0.01, 100),

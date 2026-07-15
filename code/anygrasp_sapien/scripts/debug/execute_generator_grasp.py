@@ -124,7 +124,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--diffusion-steps", type=int, default=100)
     parser.add_argument("--retarget-landmark-fit-steps", type=int, default=75)
-    parser.add_argument("--refine-steps", type=int, default=20)
+    parser.add_argument("--refine-steps", type=int, default=0)
     parser.add_argument("--refine-contact-normal-weight", type=float, default=1e-2)
     parser.add_argument("--num-points", type=int, default=2048)
     parser.add_argument("--segmentation-threshold", type=float, default=0.5)
@@ -135,11 +135,11 @@ def parse_args() -> argparse.Namespace:
         default=0.01,
         help="Minimum valid depth applied in each source camera frame.",
     )
-    parser.add_argument("--source-max-depth-m", type=float, default=5.0)
+    parser.add_argument("--source-max-depth-m", type=float, default=1.0)
     parser.add_argument(
         "--wrist-exclusion-radius-m",
         type=float,
-        default=0.12,
+        default=0.15,
         help="Discard fused points within this radius of the policy camera origin.",
     )
     parser.add_argument("--device", default="auto")
@@ -156,6 +156,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--approach-steps", type=int, default=50)
     parser.add_argument("--close-steps", type=int, default=40)
     parser.add_argument("--settle-steps", type=int, default=20)
+    parser.add_argument(
+        "--contract-fraction",
+        type=float,
+        default=0.2,
+        help="Move hand joints this fraction farther toward their closed (upper) limits after closing.",
+    )
+    parser.add_argument("--contract-steps", type=int, default=20)
     parser.add_argument("--lift-steps", type=int, default=50)
     parser.add_argument(
         "--max-episode-steps",
@@ -294,6 +301,8 @@ def main() -> None:
                     approach_steps=args.approach_steps,
                     close_steps=args.close_steps,
                     settle_steps=args.settle_steps,
+                    contract_fraction=args.contract_fraction,
+                    contract_steps=args.contract_steps,
                     lift_steps=args.lift_steps,
                 ),
             )
@@ -384,6 +393,8 @@ def main() -> None:
                 "approach_steps": int(args.approach_steps),
                 "close_steps": int(args.close_steps),
                 "settle_steps": int(args.settle_steps),
+                "contract_fraction": float(args.contract_fraction),
+                "contract_steps": int(args.contract_steps),
                 "lift_steps": int(args.lift_steps),
             },
         }
@@ -545,6 +556,7 @@ def _resolve_max_episode_steps(args: argparse.Namespace) -> int | None:
             args.approach_steps,
             args.close_steps,
             args.settle_steps,
+            args.contract_steps,
             args.lift_steps,
         )
     )
