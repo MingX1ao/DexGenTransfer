@@ -213,6 +213,7 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
             "grasp_generator_paired_mano_contact_packed_v4",
             "grasp_generator_paired_mano_wrist_scene_contact_packed_v5",
             "grasp_generator_paired_mano_wrist_scene_contact_packed_v6",
+            "grasp_generator_paired_mano_world_scene_contact_packed_v7",
         }
         if str(self.metadata["dataset_format"]) not in supported_formats:
             raise ValueError(f"unsupported packed dataset: {self.metadata['dataset_format']}")

@@ -18,6 +18,7 @@ from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
 SUPPORTED_FORMATS = {
     "grasp_generator_paired_mano_wrist_scene_contact_packed_v5",
     "grasp_generator_paired_mano_wrist_scene_contact_packed_v6",
+    "grasp_generator_paired_mano_world_scene_contact_packed_v7",
 }
 POINT_SEMANTIC_OBJECT = 1
 POINT_SEMANTIC_TABLE = 2

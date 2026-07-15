@@ -870,6 +870,7 @@ def build_target_normalizer(
     is_raw_meter_v5 = dataset_format in {
         "grasp_generator_paired_mano_wrist_scene_contact_packed_v5",
         "grasp_generator_paired_mano_wrist_scene_contact_packed_v6",
+        "grasp_generator_paired_mano_world_scene_contact_packed_v7",
     }
     default_wrist_scale = 0.3 if is_raw_meter_v5 else dataset.normalizer.wrist_translation_scale_m
     default_pose_scale = float(np.pi) if is_raw_meter_v5 else dataset.normalizer.mano_pose_scale_rad

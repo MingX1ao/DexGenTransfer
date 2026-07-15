@@ -247,6 +247,117 @@ Each sample directory contains `scene_points_camera_semantic.ply`,
 ratios, contact statistics, and camera/plane metadata. Add
 `--skip-hand-meshes` when only scene point clouds are needed.
 
+## Build Packed V7 World Scene
+
+`packed_v7` keeps the v6 packed arrays, MANO retargeting, contact labels,
+normalization, split logic, and training contract unchanged, but places every
+sample in a gravity-aligned world (`+z` up and table at `z=0`). The complete
+DexGraspNet object-hand pair is rigidly transformed so the wrist-to-object
+approach direction is approximately horizontal and the Shadow palm direction
+(local `-y`) faces approximately downward. A randomized external side camera
+observes the resulting world scene; it is independent of the wrist pose,
+samples camera azimuth, elevation, distance, target jitter, and roll, and keeps
+its forward direction at an acute angle to the palm direction.
+
+Run a smoke build first. Reusing a packed v4 MANO cache is recommended because
+it skips Shadow-to-MANO fitting without changing scene or contact generation:
+
+```bash
+cd /data/home/wjh/Gripper-Hand-Adapter
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.mano_data_generation.build_dexgraspnet_mano_world_scene_packed_v7 \
+  --smoke-test \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --mano-asset-root data/HandsAndObejects/mano \
+  --mano-cache-packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_packed_v4 \
+  --output-root outputs/grasp_generator/grasp_generator_v7_world_scene_smoke \
+  --wrist-axis z \
+  --grasp-elevation-min-deg -15 \
+  --grasp-elevation-max-deg 15 \
+  --palm-back-offset-m 0.015 \
+  --side-camera-azimuth-center-deg -90 \
+  --side-camera-azimuth-jitter-deg 25 \
+  --side-camera-elevation-min-deg 25 \
+  --side-camera-elevation-max-deg 50 \
+  --side-camera-distance-min-m 0.35 \
+  --side-camera-distance-max-m 0.55 \
+  --side-camera-palm-max-angle-deg 75
+```
+
+Full build example:
+
+```bash
+cd /data/home/wjh/Gripper-Hand-Adapter
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.mano_data_generation.build_dexgraspnet_mano_world_scene_packed_v7 \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
+  --mano-asset-root data/HandsAndObejects/mano \
+  --mano-side right \
+  --mano-cache-packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_packed_v4 \
+  --scene-num-points 8192 \
+  --object-num-points 2048 \
+  --full-num-points 2048 \
+  --visibility-candidate-multiplier 32 \
+  --visibility-image-resolution 192 \
+  --wrist-axis z \
+  --grasp-azimuth-center-deg 0 \
+  --grasp-azimuth-jitter-deg 30 \
+  --grasp-elevation-min-deg -15 \
+  --grasp-elevation-max-deg 15 \
+  --object-table-clearance-m 0 \
+  --palm-back-offset-m 0.015 \
+  --side-camera-azimuth-center-deg -90 \
+  --side-camera-azimuth-jitter-deg 25 \
+  --side-camera-elevation-min-deg 25 \
+  --side-camera-elevation-max-deg 50 \
+  --side-camera-distance-min-m 0.35 \
+  --side-camera-distance-max-m 0.55 \
+  --side-camera-target-jitter-m 0.025 \
+  --side-camera-palm-max-angle-deg 75 \
+  --roll-jitter-deg 5 \
+  --plane-size-min-m 0.25 \
+  --plane-size-max-m 0.35 \
+  --surface-sample-count 4096 \
+  --contact-sigma-m 0.01 \
+  --contact-d-max-m 0.03 \
+  --contact-binary-threshold-m 0.005 \
+  --val-object-ratio 0.05 \
+  --split-seed 0 \
+  --seed 0 \
+  --num-workers 8 \
+  --gpu-ids 0,1,2,3,4,5,6,7 \
+  --chunk-size 128 \
+  --batch-size 32 \
+  --landmark-fit-steps 100 \
+  --skip-force-closure \
+  --overwrite
+```
+
+The generated format is
+`grasp_generator_paired_mano_world_scene_contact_packed_v7`. Core arrays remain
+camera-frame values with the same shapes as v6, so the existing packed loader
+and training command can use v7 directly. For backward-compatible debug tools,
+v7 arrays whose names end in `_object` contain values in the placed world
+frame. Each metadata row records `world_T_dexgraspnet_object` explicitly.
+
+Export smoke samples, including the world scene, camera frustum, MANO mesh, and
+Shadow Hand mesh, with the existing exporter:
+
+```bash
+cd /data/home/wjh/Gripper-Hand-Adapter
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.debug.export_wrist_scene_packed_v5 \
+  --packed-root outputs/grasp_generator/grasp_generator_v7_world_scene_smoke \
+  --output-dir outputs/grasp_generator/world_scene_packed_v7_debug \
+  --mano-asset-root data/HandsAndObejects/mano \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --split all \
+  --start-index 0 \
+  --max-samples 16 \
+  --overwrite
+```
+
 ## Train MANO Backbone
 
 Preferred full training command:
