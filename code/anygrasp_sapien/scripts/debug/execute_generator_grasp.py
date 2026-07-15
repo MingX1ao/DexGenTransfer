@@ -20,7 +20,7 @@ from anygrasp_sapien.control.dexhand_execute import (
 from anygrasp_sapien.generator.hand_registry import get_hand_adapter, supported_hand_types
 from anygrasp_sapien.generator.runtime import GeneratorRuntime, GeneratorRuntimeConfig
 from anygrasp_sapien.perception.generator_points import (
-    build_generator_pointcloud,
+    build_fused_generator_pointcloud,
     transform_points,
 )
 from anygrasp_sapien.perception.rgbd import copy_rgbd_frame, extract_base_camera_rgbd
@@ -53,6 +53,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--obj-id", type=int, default=2)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--policy-camera", default="")
+    parser.add_argument(
+        "--pointcloud-cameras",
+        nargs="+",
+        default=["side_camera"],
+        help="RGB-D cameras fused in the policy-camera CV frame.",
+    )
     parser.add_argument(
         "--video-cameras",
         nargs="+",
@@ -106,11 +112,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--segmentation-checkpoint", type=Path, required=True)
     parser.add_argument("--generator-weights", choices=("ema", "model"), default="ema")
     parser.add_argument(
-        "--contact-backbone-weights",
-        choices=("auto", "ema", "model"),
-        default="auto",
-    )
-    parser.add_argument(
         "--posterior-conditioning",
         choices=("auto", "target_film", "full_feature_only"),
         default="auto",
@@ -129,12 +130,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--segmentation-threshold", type=float, default=0.5)
     parser.add_argument("--segmentation-point-count", type=int, default=2048)
     parser.add_argument(
-        "--min-depth-m",
+        "--source-min-depth-m",
+        type=float,
+        default=0.01,
+        help="Minimum valid depth applied in each source camera frame.",
+    )
+    parser.add_argument("--source-max-depth-m", type=float, default=5.0)
+    parser.add_argument(
+        "--wrist-exclusion-radius-m",
         type=float,
         default=0.12,
-        help="Discard points closer than this to the camera, including finger occluders.",
+        help="Discard fused points within this radius of the policy camera origin.",
     )
-    parser.add_argument("--max-depth-m", type=float, default=5.0)
     parser.add_argument("--device", default="auto")
     parser.add_argument(
         "--output-dir",
@@ -165,8 +172,15 @@ def main() -> None:
         raise ValueError("point counts must be positive")
     if not 0.0 <= args.segmentation_threshold <= 1.0:
         raise ValueError("--segmentation-threshold must be between 0 and 1")
-    if args.min_depth_m < 0.0 or args.max_depth_m <= args.min_depth_m:
-        raise ValueError("depth limits must satisfy 0 <= min-depth-m < max-depth-m")
+    if (
+        args.source_min_depth_m < 0.0
+        or args.source_max_depth_m <= args.source_min_depth_m
+    ):
+        raise ValueError(
+            "depth limits must satisfy 0 <= source-min-depth-m < source-max-depth-m"
+        )
+    if args.wrist_exclusion_radius_m < 0.0:
+        raise ValueError("--wrist-exclusion-radius-m must be non-negative")
     hand_adapter = get_hand_adapter(args.hand_type)
     robot_uid = args.robot_uid or hand_adapter.robodex_robot_uid
     policy_camera = args.policy_camera or hand_adapter.default_policy_camera
@@ -195,6 +209,15 @@ def main() -> None:
     try:
         obs, _ = env.reset(seed=args.seed)
         frame = copy_rgbd_frame(extract_base_camera_rgbd(obs, policy_camera))
+        pointcloud_cameras = _pointcloud_cameras(
+            args.pointcloud_cameras, policy_camera
+        )
+        pointcloud_frames = {
+            camera_name: frame
+            if camera_name == policy_camera
+            else copy_rgbd_frame(extract_base_camera_rgbd(obs, camera_name))
+            for camera_name in pointcloud_cameras
+        }
         video_cameras = _video_cameras(args.video_cameras, policy_camera)
         video_frames = _static_video_frames(
             obs=obs,
@@ -210,7 +233,6 @@ def main() -> None:
                 contact_checkpoint=args.contact_checkpoint,
                 segmentation_checkpoint=args.segmentation_checkpoint,
                 generator_weights=args.generator_weights,
-                contact_backbone_weights=args.contact_backbone_weights,
                 posterior_conditioning=args.posterior_conditioning,
                 segmentation_threshold=args.segmentation_threshold,
                 segmentation_point_count=args.segmentation_point_count,
@@ -223,12 +245,14 @@ def main() -> None:
             ),
             hand_adapter=hand_adapter,
         )
-        pointcloud = build_generator_pointcloud(
-            frame,
+        pointcloud = build_fused_generator_pointcloud(
+            pointcloud_frames,
+            reference_camera=policy_camera,
             num_points=args.num_points,
-            min_depth_m=args.min_depth_m,
-            max_depth_m=args.max_depth_m,
-            world_from_source=world_t_policy_camera,
+            source_min_depth_m=args.source_min_depth_m,
+            source_max_depth_m=args.source_max_depth_m,
+            reference_exclusion_radius_m=args.wrist_exclusion_radius_m,
+            world_from_reference=world_t_policy_camera,
             seed=args.seed,
         )
         generated = runtime.run(pointcloud.raw_points)
@@ -290,6 +314,7 @@ def main() -> None:
             "robot_uid": robot_uid,
             "hand_type": args.hand_type,
             "policy_camera": policy_camera,
+            "pointcloud_cameras": pointcloud_cameras,
             "video_cameras": video_cameras,
             "wrist_camera_override": {
                 "enabled": bool(args.override_wrist_camera),
@@ -309,7 +334,19 @@ def main() -> None:
             "generator_frame": f"{policy_camera}_cv_frame",
             "pointcloud_source_frame": f"{policy_camera}_cv_frame",
             "world_T_policy_camera": world_t_policy_camera.astype(float).tolist(),
-            "depth_filter_m": [float(args.min_depth_m), float(args.max_depth_m)],
+            "source_depth_filter_m": [
+                float(args.source_min_depth_m),
+                float(args.source_max_depth_m),
+            ],
+            "wrist_exclusion_radius_m": float(args.wrist_exclusion_radius_m),
+            "sampled_points_by_camera": {
+                camera_name: int(np.count_nonzero(pointcloud.source_names == camera_name))
+                for camera_name in pointcloud_cameras
+            },
+            "filtered_points_by_camera": {
+                camera_name: int(points.shape[0])
+                for camera_name, points in pointcloud.filtered_points_by_source.items()
+            },
             "scene_point_stats": _pointcloud_stats(generated.scene_points),
             "segmented_object_point_stats": _pointcloud_stats(generated.object_points),
             "segmented_object_center_policy_camera": generated.object_center.astype(float).tolist(),
@@ -385,6 +422,12 @@ def _export_debug(
         pointcloud.world_points,
         (180, 180, 180),
     )
+    for camera_name, points in pointcloud.filtered_points_by_source.items():
+        write_point_cloud_ply(
+            output_dir / f"{camera_name}_points_after_wrist_filter_world.ply",
+            transform_points(world_t_policy_camera, points),
+            (180, 180, 180),
+        )
     write_point_cloud_ply(
         output_dir / "segmented_object_points_world.ply",
         transform_points(world_t_policy_camera, generated.object_points),
@@ -534,6 +577,13 @@ def _video_cameras(requested: list[str], policy_camera: str) -> list[str]:
     names = list(requested)
     if policy_camera not in names:
         names.append(policy_camera)
+    return names
+
+
+def _pointcloud_cameras(requested: list[str], policy_camera: str) -> list[str]:
+    names = list(dict.fromkeys(requested))
+    if policy_camera not in names:
+        names.insert(0, policy_camera)
     return names
 
 

@@ -69,11 +69,14 @@ be run outside the restricted sandbox.
 ### Grasp Generator Dex-Hand Planning
 
 Runs learned point segmentation, the MANO grasp generator, and the contact head
-from one wrist-camera RGB-D frame. It retargets the MANO prior to a robot hand,
-then refines the robot-hand seed against the predicted contact map. This path
-does not use AnyGrasp or the simulated object's ground-truth pose. By default it
-exports the planned seed/refined hand poses and debug PLYs. Pass `--execute` to
-run explicit Panda IK followed by staged arm and dex-hand joint-position control.
+from fused wrist- and side-camera RGB-D point clouds. Both clouds are transformed
+to the wrist-camera CV frame using observed camera extrinsics, then points inside
+a spherical wrist exclusion region are removed. It retargets the MANO prior to a
+robot hand, then refines the robot-hand seed against the predicted contact map.
+This path does not use AnyGrasp, robot-link poses, or the simulated object's
+ground-truth pose. By default it exports the planned seed/refined hand poses and
+debug PLYs. Pass `--execute` to run explicit Panda IK followed by staged arm and
+dex-hand joint-position control.
 
 ```bash
 /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
@@ -83,18 +86,23 @@ run explicit Panda IK followed by staged arm and dex-hand joint-position control
   --obj-id 2 \
   --seed 0 \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260713_154756/best.pt \
-  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260712_220345/best.pt \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260714_152827/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260710_161607/best.pt \
-  --generator-weights ema \
-  --contact-backbone-weights auto \
   --output-dir outputs/anygrasp_sapien/execute_generator_grasp_seed0_obj2
 ```
 
-`--min-depth-m` removes points too close to the wrist camera before learned
-segmentation and can be increased if fingers occlude the image. The generator,
-contact, and segmentation checkpoints are loaded independently so each stage
-uses the normalization and point-source contract stored by its own training
-run. Without `--execute`, the command above performs planning and export only.
+The existing `side_camera` supplies the second point cloud; no additional
+simulator camera is created. Source-camera depth is limited by
+`--source-min-depth-m` and `--source-max-depth-m`. After transforming all source
+points to the wrist-camera frame, `--wrist-exclusion-radius-m` (default 0.12 m)
+removes nearby hand points using only RGB-D calibration data. The segmentation
+checkpoint runs independently. The contact checkpoint must record the same
+backbone checkpoint and EMA/model weight selection passed through
+`--generator-checkpoint` and `--generator-weights`; otherwise runtime exits with
+an error. The generator runs that backbone once on the segmented object cloud,
+and the contact head reuses its condition feature and prior mean. The contact
+checkpoint's `scene`/`object` contract only selects the contact-query points.
+Without `--execute`, the command above performs planning and export only.
 To execute the refined grasp, append:
 
 ```text

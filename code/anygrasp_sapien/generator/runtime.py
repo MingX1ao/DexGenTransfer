@@ -26,7 +26,6 @@ class GeneratorRuntimeConfig:
     contact_checkpoint: Path
     segmentation_checkpoint: Path
     generator_weights: str = "ema"
-    contact_backbone_weights: str = "auto"
     posterior_conditioning: str = "auto"
     segmentation_threshold: float = 0.5
     segmentation_point_count: int = 2048
@@ -73,19 +72,22 @@ class GeneratorRuntime:
         generator_checkpoint = _load_checkpoint(config.generator_checkpoint, self.device)
         contact_checkpoint = _load_checkpoint(config.contact_checkpoint, self.device)
         contact_backbone_path = _resolve_backbone_checkpoint_path(contact_checkpoint)
-        contact_backbone_checkpoint = _load_checkpoint(contact_backbone_path, self.device)
         segmentation_checkpoint = _load_checkpoint(config.segmentation_checkpoint, self.device)
+        _validate_shared_backbone_contract(
+            generator_checkpoint_path=config.generator_checkpoint,
+            generator_checkpoint=generator_checkpoint,
+            generator_weights=config.generator_weights,
+            contact_checkpoint=contact_checkpoint,
+            contact_backbone_path=contact_backbone_path,
+        )
 
         self.generator_normalizer = _data_normalizer_from_checkpoint(generator_checkpoint)
-        self.contact_normalizer = _data_normalizer_from_checkpoint(contact_backbone_checkpoint)
         self.segmentation_normalizer = _data_normalizer_from_checkpoint(segmentation_checkpoint)
         self.target_normalizer = _target_normalizer_from_checkpoint(generator_checkpoint)
         self.generator_source = _partial_points_source(generator_checkpoint)
         self.generator_translation = _point_translation_normalization(generator_checkpoint)
         self.contact_source = _checkpoint_contract(contact_checkpoint, "partial_points_source")
-        self.contact_translation = _checkpoint_contract(
-            contact_checkpoint, "point_translation_normalization"
-        )
+        self.contact_translation = _checkpoint_contract(contact_checkpoint, "point_translation_normalization")
 
         generator_conditioning = _resolve_posterior_conditioning(
             generator_checkpoint,
@@ -101,21 +103,6 @@ class GeneratorRuntime:
         )
         self.generator.eval()
 
-        contact_conditioning = _resolve_posterior_conditioning(
-            contact_backbone_checkpoint,
-            requested="auto",
-            contract_checkpoint=contact_checkpoint,
-        )
-        self.contact_backbone = GraspGeneratorModel(
-            posterior_conditioning=contact_conditioning,
-        ).to(self.device)
-        contact_weights = _resolve_contact_weights(config, contact_checkpoint)
-        _load_model_weights(
-            self.contact_backbone,
-            contact_backbone_checkpoint,
-            weights=contact_weights,
-        )
-        self.contact_backbone.eval()
         self.contact_head = _make_contact_head(contact_checkpoint).to(self.device)
         self.contact_head.load_state_dict(contact_checkpoint["contact_head_state_dict"])
         self.contact_head.eval()
@@ -148,18 +135,17 @@ class GeneratorRuntime:
             "generator_point_translation_normalization": self.generator_translation,
             "contact_checkpoint": Path(config.contact_checkpoint).as_posix(),
             "contact_backbone_checkpoint": contact_backbone_path.as_posix(),
-            "contact_backbone_weights": contact_weights,
-            "contact_partial_points_source": self.contact_source,
+            "contact_backbone_weights": config.generator_weights,
+            "contact_query_points_source": self.contact_source,
             "contact_point_translation_normalization": self.contact_translation,
+            "shared_backbone_forward": True,
             "segmentation_checkpoint": Path(config.segmentation_checkpoint).as_posix(),
             "segmentation_threshold": float(config.segmentation_threshold),
             "segmentation_point_count": int(config.segmentation_point_count),
             "generator_normalization": self.generator_normalizer.config(),
-            "contact_normalization": self.contact_normalizer.config(),
             "segmentation_normalization": self.segmentation_normalizer.config(),
             "target_normalization": self.target_normalizer.config(),
             "generator_posterior_conditioning": generator_conditioning,
-            "contact_posterior_conditioning": contact_conditioning,
             "diffusion_steps": int(config.diffusion_steps),
             "sample_latent": False,
             "seed": int(config.seed),
@@ -209,33 +195,24 @@ class GeneratorRuntime:
         if self.generator_translation == "object_partial_bbox":
             wrist = wrist + object_center
 
-        contact_backbone_points = _prepare_backbone_points(
+        contact_raw = _select_runtime_points(
             scene_points=scene_raw,
             object_points=object_raw,
-            normalizer=self.contact_normalizer,
             source=self.contact_source,
-            translation=self.contact_translation,
-            object_center=object_center,
+            role="contact query",
         )
-        contact_query_points = self.contact_normalizer.normalize_points(scene_raw)
+        contact_query_points = self.generator_normalizer.normalize_points(contact_raw)
         if self.contact_translation == "object_partial_bbox":
-            contact_query_points = contact_query_points - self.contact_normalizer.normalize_points(
+            contact_query_points = contact_query_points - self.generator_normalizer.normalize_points(
                 object_center
             )[None, :]
-        contact_backbone_t = torch.as_tensor(
-            contact_backbone_points, dtype=torch.float32, device=self.device
-        ).unsqueeze(0)
         contact_query_t = torch.as_tensor(
             contact_query_points, dtype=torch.float32, device=self.device
         ).unsqueeze(0)
-        encoded = self.contact_backbone.encoder(contact_backbone_t)
-        prior = self.contact_backbone.prior_encoder(
-            partial_feature=encoded.latent_input, sample_latent=False
-        )
         contact_output = self.contact_head(
             points=contact_query_t,
-            condition_feature=encoded.latent_input,
-            prior_mu=prior.mu,
+            condition_feature=prediction.condition_feature,
+            prior_mu=prediction.prior_mu,
         )
 
         init_orient = None
@@ -265,7 +242,7 @@ class GeneratorRuntime:
             object_points=object_raw,
             segmentation_scores=segmentation_output.scores[0]
             .detach().cpu().numpy().astype(np.float32),
-            contact_points=scene_raw,
+            contact_points=contact_raw,
             contact_scores=contact_output.scores[0]
             .detach().cpu().numpy().astype(np.float32),
             object_center=object_center,
@@ -293,18 +270,32 @@ def _prepare_backbone_points(
     translation: str,
     object_center: np.ndarray,
 ) -> np.ndarray:
-    if source == "scene":
-        raw = scene_points
-    elif source in {"object", "segmentation", "segmentation_cache"}:
-        raw = object_points
-    else:
-        raise ValueError(f"unsupported partial points source at runtime: {source}")
+    raw = _select_runtime_points(
+        scene_points=scene_points,
+        object_points=object_points,
+        source=source,
+        role="generator backbone",
+    )
     points = normalizer.normalize_points(raw)
     if translation == "object_partial_bbox":
         points = points - normalizer.normalize_points(object_center)[None, :]
     elif translation != "none":
         raise ValueError(f"unsupported point translation normalization: {translation}")
     return points.astype(np.float32)
+
+
+def _select_runtime_points(
+    *,
+    scene_points: np.ndarray,
+    object_points: np.ndarray,
+    source: str,
+    role: str,
+) -> np.ndarray:
+    if source == "scene":
+        return scene_points
+    if source in {"object", "segmentation", "segmentation_cache"}:
+        return object_points
+    raise ValueError(f"unsupported {role} points source: {source}")
 
 
 def _validate_points(points: np.ndarray, name: str) -> np.ndarray:
@@ -353,15 +344,39 @@ def _resolve_backbone_checkpoint_path(contact_checkpoint: dict[str, Any]) -> Pat
     return path
 
 
-def _resolve_contact_weights(
-    config: GeneratorRuntimeConfig, checkpoint: dict[str, Any]
-) -> str:
-    if config.contact_backbone_weights != "auto":
-        return config.contact_backbone_weights
-    args = checkpoint.get("args", {})
-    if isinstance(args, dict) and args.get("weights") in {"ema", "model"}:
-        return str(args["weights"])
-    return "ema"
+def _validate_shared_backbone_contract(
+    *,
+    generator_checkpoint_path: Path,
+    generator_checkpoint: dict[str, Any],
+    generator_weights: str,
+    contact_checkpoint: dict[str, Any],
+    contact_backbone_path: Path,
+) -> None:
+    generator_path = Path(generator_checkpoint_path).expanduser().resolve()
+    contact_path = Path(contact_backbone_path).expanduser().resolve()
+    if generator_path != contact_path:
+        raise ValueError(
+            "contact head must be trained with the current generator checkpoint: "
+            f"{contact_path} != {generator_path}"
+        )
+    args = contact_checkpoint.get("args", {})
+    contact_weights = args.get("weights") if isinstance(args, dict) else None
+    if contact_weights not in {"ema", "model"}:
+        raise KeyError("contact checkpoint does not record backbone weights")
+    if str(contact_weights) != str(generator_weights):
+        raise ValueError(
+            "contact head backbone weights must match --generator-weights: "
+            f"{contact_weights} != {generator_weights}"
+        )
+    generator_translation = _point_translation_normalization(generator_checkpoint)
+    contact_translation = _checkpoint_contract(
+        contact_checkpoint, "point_translation_normalization"
+    )
+    if contact_translation != generator_translation:
+        raise ValueError(
+            "contact head point translation must match the generator backbone: "
+            f"{contact_translation} != {generator_translation}"
+        )
 
 
 def _resolve_posterior_conditioning(
