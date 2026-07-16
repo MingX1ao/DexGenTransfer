@@ -69,14 +69,24 @@ be run outside the restricted sandbox.
 ### Grasp Generator Dex-Hand Planning
 
 Runs learned point segmentation, the MANO grasp generator, and the contact head
-from fused wrist- and side-camera RGB-D point clouds. Both clouds are transformed
-to the wrist-camera CV frame using observed camera extrinsics, then points inside
-a spherical wrist exclusion region are removed. It retargets the MANO prior to a
-robot hand, then refines the robot-hand seed against the predicted contact map.
+from the side-camera RGB-D point cloud directly in the side-camera CV frame. The
+base and wrist cameras remain available for observation videos but do not
+contribute points to policy inference. It retargets the MANO prior to a robot
+hand, then refines the robot-hand seed against the predicted contact map.
 This path does not use AnyGrasp, robot-link poses, or the simulated object's
 ground-truth pose. By default it exports the planned seed/refined hand poses and
 debug PLYs. Pass `--execute` to run explicit Panda IK followed by staged arm and
 dex-hand joint-position control.
+
+The Sharpa adapter uses RoboDex's dual-Panda trapezoid-base installation by
+default (`panda_dual_sharpa_hand_trapezoid_base`). Planning and execution target
+only the right Panda and right Sharpa hand. The left arm and hand receive their
+reset joint positions on every control step so their position controllers keep
+them stationary. The right wrist observation is named `right_wrist_camera`.
+The default `base_camera` is centered behind the trapezoid base at
+`[-1.35, 0.0, 1.05]` and looks downward toward the workspace at
+`[-0.10, 0.0, 0.15]`; both poses remain configurable with the
+`--head-camera-eye` and `--head-camera-target` arguments.
 
 ```bash
 /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
@@ -104,12 +114,12 @@ dex-hand joint-position control.
   --output-dir outputs/anygrasp_sapien/execute_generator_grasp_dexgraspnet_obj0
 ```
 
-The existing `side_camera` supplies the second point cloud; no additional
-simulator camera is created. Source-camera depth is limited by
-`--source-min-depth-m` and `--source-max-depth-m`. After transforming all source
-points to the wrist-camera frame, `--wrist-exclusion-radius-m` (default 0.12 m)
-removes nearby hand points using only RGB-D calibration data. The segmentation
-checkpoint runs independently. The contact checkpoint must record the same
+The existing `side_camera` is the sole policy point-cloud source; no additional
+simulator camera is created. There is no near-depth or wrist-radius truncation.
+`--source-max-depth-m` retains the far-depth cutoff (default 1.0 m). Predicted
+side-camera-frame poses are transformed to the world frame for execution using
+the observed camera extrinsic. The segmentation checkpoint runs independently.
+The contact checkpoint must record the same
 backbone checkpoint and EMA/model weight selection passed through
 `--generator-checkpoint` and `--generator-weights`; otherwise runtime exits with
 an error. The generator runs that backbone once on the segmented object cloud,

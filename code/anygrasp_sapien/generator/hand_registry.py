@@ -58,8 +58,8 @@ def _sharpa_orient_seed(mano_orient_frame: np.ndarray) -> np.ndarray:
 _HAND_ADAPTERS: dict[str, HandAdapter] = {
     "sharpa_wave_right": HandAdapter(
         hand_type="sharpa_wave_right",
-        robodex_robot_uid="panda_sharpa_hand_right",
-        default_policy_camera="wrist_camera",
+        robodex_robot_uid="panda_dual_sharpa_hand_trapezoid_base",
+        default_policy_camera="right_wrist_camera",
         spec_factory=_sharpa_spec,
         orient_seed_from_mano_frame=_sharpa_orient_seed,
     ),

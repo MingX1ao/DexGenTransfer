@@ -20,7 +20,7 @@ from anygrasp_sapien.control.dexhand_execute import (
 from anygrasp_sapien.generator.hand_registry import get_hand_adapter, supported_hand_types
 from anygrasp_sapien.generator.runtime import GeneratorRuntime, GeneratorRuntimeConfig
 from anygrasp_sapien.perception.generator_points import (
-    build_fused_generator_pointcloud,
+    build_generator_pointcloud,
     transform_points,
 )
 from anygrasp_sapien.perception.rgbd import copy_rgbd_frame, extract_base_camera_rgbd
@@ -52,24 +52,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--robot-uid", default="")
     parser.add_argument("--obj-id", type=int, default=2)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--policy-camera", default="")
-    parser.add_argument(
-        "--pointcloud-cameras",
-        nargs="+",
-        default=["side_camera"],
-        help="RGB-D cameras fused in the policy-camera CV frame.",
-    )
     parser.add_argument(
         "--video-cameras",
         nargs="+",
-        default=["base_camera", "side_camera", "wrist_camera"],
+        default=["base_camera", "side_camera", "right_wrist_camera"],
     )
     parser.add_argument(
         "--arm-init",
         choices=("anygrasp_vertical", "robot_rest"),
-        default="anygrasp_vertical",
+        default="robot_rest",
     )
-    parser.add_argument("--arm-init-qpos", type=float, nargs=7, default=None)
+    parser.add_argument(
+        "--arm-init-qpos",
+        type=float,
+        nargs=7,
+        default=None,
+        help="Override the seven-joint reset pose for both Panda arms.",
+    )
     parser.add_argument("--video-static-frames", type=int, default=30)
     parser.add_argument("--fps", type=int, default=20)
     parser.add_argument("--camera-width", type=int, default=640)
@@ -78,7 +77,7 @@ def parse_args() -> argparse.Namespace:
         "--override-wrist-camera",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Override the RoboDex dex-hand wrist_camera pose from this wrapper.",
+        help="Override the RoboDex right wrist camera pose from this wrapper.",
     )
     parser.add_argument(
         "--wrist-camera-p",
@@ -99,13 +98,15 @@ def parse_args() -> argparse.Namespace:
         "--head-camera-eye",
         type=float,
         nargs=3,
-        default=(-0.55, -0.55, 0.42),
+        default=(-1.35, 0.0, 1.05),
+        help="World-frame base-camera position behind the dual-arm base.",
     )
     parser.add_argument(
         "--head-camera-target",
         type=float,
         nargs=3,
-        default=(-0.05, 0.00, 0.08),
+        default=(-0.10, 0.0, 0.15),
+        help="World-frame look-at target centered on the dual-arm workspace.",
     )
     parser.add_argument("--generator-checkpoint", type=Path, required=True)
     parser.add_argument("--contact-checkpoint", type=Path, required=True)
@@ -130,17 +131,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--segmentation-threshold", type=float, default=0.5)
     parser.add_argument("--segmentation-point-count", type=int, default=2048)
     parser.add_argument(
-        "--source-min-depth-m",
+        "--source-max-depth-m",
         type=float,
-        default=0.01,
-        help="Minimum valid depth applied in each source camera frame.",
-    )
-    parser.add_argument("--source-max-depth-m", type=float, default=1.0)
-    parser.add_argument(
-        "--wrist-exclusion-radius-m",
-        type=float,
-        default=0.15,
-        help="Discard fused points within this radius of the policy camera origin.",
+        default=1.0,
+        help="Discard side-camera points beyond this depth.",
     )
     parser.add_argument("--device", default="auto")
     parser.add_argument(
@@ -179,18 +173,11 @@ def main() -> None:
         raise ValueError("point counts must be positive")
     if not 0.0 <= args.segmentation_threshold <= 1.0:
         raise ValueError("--segmentation-threshold must be between 0 and 1")
-    if (
-        args.source_min_depth_m < 0.0
-        or args.source_max_depth_m <= args.source_min_depth_m
-    ):
-        raise ValueError(
-            "depth limits must satisfy 0 <= source-min-depth-m < source-max-depth-m"
-        )
-    if args.wrist_exclusion_radius_m < 0.0:
-        raise ValueError("--wrist-exclusion-radius-m must be non-negative")
+    if args.source_max_depth_m <= 0.0:
+        raise ValueError("--source-max-depth-m must be positive")
     hand_adapter = get_hand_adapter(args.hand_type)
     robot_uid = args.robot_uid or hand_adapter.robodex_robot_uid
-    policy_camera = args.policy_camera or hand_adapter.default_policy_camera
+    policy_camera = "side_camera"
     robodex_root = add_robodex_to_path(args.robodex_root)
     arm_init_qpos = _resolve_arm_init_qpos(args)
     max_episode_steps = _resolve_max_episode_steps(args)
@@ -216,15 +203,6 @@ def main() -> None:
     try:
         obs, _ = env.reset(seed=args.seed)
         frame = copy_rgbd_frame(extract_base_camera_rgbd(obs, policy_camera))
-        pointcloud_cameras = _pointcloud_cameras(
-            args.pointcloud_cameras, policy_camera
-        )
-        pointcloud_frames = {
-            camera_name: frame
-            if camera_name == policy_camera
-            else copy_rgbd_frame(extract_base_camera_rgbd(obs, camera_name))
-            for camera_name in pointcloud_cameras
-        }
         video_cameras = _video_cameras(args.video_cameras, policy_camera)
         video_frames = _static_video_frames(
             obs=obs,
@@ -252,14 +230,12 @@ def main() -> None:
             ),
             hand_adapter=hand_adapter,
         )
-        pointcloud = build_fused_generator_pointcloud(
-            pointcloud_frames,
-            reference_camera=policy_camera,
+        pointcloud = build_generator_pointcloud(
+            frame,
             num_points=args.num_points,
-            source_min_depth_m=args.source_min_depth_m,
-            source_max_depth_m=args.source_max_depth_m,
-            reference_exclusion_radius_m=args.wrist_exclusion_radius_m,
-            world_from_reference=world_t_policy_camera,
+            min_depth_m=0.0,
+            max_depth_m=args.source_max_depth_m,
+            world_from_source=world_t_policy_camera,
             seed=args.seed,
         )
         generated = runtime.run(pointcloud.raw_points)
@@ -321,9 +297,15 @@ def main() -> None:
             "execute": bool(args.execute),
             "env_id": args.env_id,
             "robot_uid": robot_uid,
+            "controlled_side": "right",
+            "left_side_control": (
+                "hold_reset_joint_positions"
+                if robot_uid == "panda_dual_sharpa_hand_trapezoid_base"
+                else "not_applicable"
+            ),
             "hand_type": args.hand_type,
             "policy_camera": policy_camera,
-            "pointcloud_cameras": pointcloud_cameras,
+            "pointcloud_cameras": [policy_camera],
             "video_cameras": video_cameras,
             "wrist_camera_override": {
                 "enabled": bool(args.override_wrist_camera),
@@ -343,22 +325,18 @@ def main() -> None:
             "generator_frame": f"{policy_camera}_cv_frame",
             "pointcloud_source_frame": f"{policy_camera}_cv_frame",
             "world_T_policy_camera": world_t_policy_camera.astype(float).tolist(),
-            "source_depth_filter_m": [
-                float(args.source_min_depth_m),
-                float(args.source_max_depth_m),
-            ],
-            "wrist_exclusion_radius_m": float(args.wrist_exclusion_radius_m),
+            "source_depth_filter_m": [0.0, float(args.source_max_depth_m)],
             "sampled_points_by_camera": {
-                camera_name: int(np.count_nonzero(pointcloud.source_names == camera_name))
-                for camera_name in pointcloud_cameras
+                policy_camera: int(pointcloud.raw_points.shape[0])
             },
             "filtered_points_by_camera": {
-                camera_name: int(points.shape[0])
-                for camera_name, points in pointcloud.filtered_points_by_source.items()
+                policy_camera: int(pointcloud.filtered_points_by_source["source"].shape[0])
             },
             "scene_point_stats": _pointcloud_stats(generated.scene_points),
             "segmented_object_point_stats": _pointcloud_stats(generated.object_points),
-            "segmented_object_center_policy_camera": generated.object_center.astype(float).tolist(),
+            "segmented_object_center_side_camera": generated.object_center.astype(
+                float
+            ).tolist(),
             "segmentation_score_stats": _score_stats(generated.segmentation_scores),
             "contact_score_stats": _score_stats(generated.contact_scores),
             "runtime": generated.metadata,
@@ -433,12 +411,12 @@ def _export_debug(
         pointcloud.world_points,
         (180, 180, 180),
     )
-    for camera_name, points in pointcloud.filtered_points_by_source.items():
-        write_point_cloud_ply(
-            output_dir / f"{camera_name}_points_after_wrist_filter_world.ply",
-            transform_points(world_t_policy_camera, points),
-            (180, 180, 180),
-        )
+    side_points = pointcloud.filtered_points_by_source["source"]
+    write_point_cloud_ply(
+        output_dir / "side_camera_points_after_depth_filter_world.ply",
+        transform_points(world_t_policy_camera, side_points),
+        (180, 180, 180),
+    )
     write_point_cloud_ply(
         output_dir / "segmented_object_points_world.ply",
         transform_points(world_t_policy_camera, generated.object_points),
@@ -568,7 +546,7 @@ def _execution_summary(execution) -> dict[str, object] | None:
         return None
     return {
         "task_success": bool(execution.is_grasping_after_lift),
-        "controller": "pd_joint_pos_with_explicit_panda_ik",
+        "controller": "right_pd_joint_pos_with_explicit_panda_ik_left_hold",
         "phase_records": execution.phase_records,
         "pregrasp_arm_qpos": execution.pregrasp_arm_qpos.astype(float).tolist(),
         "grasp_arm_qpos": execution.grasp_arm_qpos.astype(float).tolist(),
@@ -589,13 +567,6 @@ def _video_cameras(requested: list[str], policy_camera: str) -> list[str]:
     names = list(requested)
     if policy_camera not in names:
         names.append(policy_camera)
-    return names
-
-
-def _pointcloud_cameras(requested: list[str], policy_camera: str) -> list[str]:
-    names = list(dict.fromkeys(requested))
-    if policy_camera not in names:
-        names.insert(0, policy_camera)
     return names
 
 

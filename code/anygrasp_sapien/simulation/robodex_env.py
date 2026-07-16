@@ -48,9 +48,9 @@ def make_grasping_env(
         env_kwargs["dexgraspnet_mesh_scale"] = float(dexgraspnet_mesh_scale)
 
     if dexhand_arm_init_qpos is not None:
-        _override_single_dexhand_arm_init_qpos(robot_uids, dexhand_arm_init_qpos)
+        _override_dexhand_arm_init_qpos(robot_uids, dexhand_arm_init_qpos)
     if dexhand_wrist_camera_p is not None or dexhand_wrist_camera_q is not None:
-        _override_single_dexhand_wrist_camera(
+        _override_dexhand_wrist_camera(
             robot_uids,
             camera_p=dexhand_wrist_camera_p,
             camera_q=dexhand_wrist_camera_q,
@@ -124,7 +124,7 @@ def anygrasp_vertical_arm_qpos() -> tuple[float, ...]:
     return (0.0, 0.0, 0.0, -np.pi * 2.0 / 3.0, 0.0, np.pi * 2.0 / 3.0, np.pi / 4.0)
 
 
-def _override_single_dexhand_arm_init_qpos(
+def _override_dexhand_arm_init_qpos(
     robot_uids: str,
     arm_qpos: tuple[float, ...],
 ) -> None:
@@ -133,19 +133,29 @@ def _override_single_dexhand_arm_init_qpos(
     arm_qpos_array = np.asarray(arm_qpos, dtype=np.float32).reshape(-1)
     if arm_qpos_array.shape != (7,):
         raise ValueError("dexhand_arm_init_qpos must contain exactly 7 arm joints")
-    robot_classes = _single_dexhand_robot_classes()
+    robot_classes = _dexhand_robot_classes()
     robot_class = robot_classes.get(str(robot_uids))
     if robot_class is None:
         return
     rest = robot_class.keyframes["rest"]
-    qpos = np.asarray(rest.qpos, dtype=np.float32).copy()
-    if qpos.shape[0] < 7:
-        raise ValueError(f"{robot_uids} rest qpos has fewer than 7 joints")
-    qpos[:7] = arm_qpos_array
-    rest.qpos = qpos
+    if hasattr(robot_class, "single_arm_joint_reset_pos"):
+        robot_class.single_arm_joint_reset_pos = arm_qpos_array.copy()
+        # Dual-arm reset order is normalized by get_reset_pos using joint names.
+        rest.qpos = np.concatenate(
+            [arm_qpos_array, robot_class.single_hand_joint_reset_pos] * 2
+        )
+    else:
+        qpos = np.asarray(rest.qpos, dtype=np.float32).copy()
+        if qpos.shape[0] < 7:
+            raise ValueError(f"{robot_uids} rest qpos has fewer than 7 joints")
+        qpos[:7] = arm_qpos_array
+        rest.qpos = qpos
 
 
-def _single_dexhand_robot_classes() -> dict[str, object]:
+def _dexhand_robot_classes() -> dict[str, object]:
+    from task.robots.panda_dual_sharpa_hand_trapezoid_base import (
+        PandaDualSharpaHandTrapezoidBase,
+    )
     from task.robots.panda_shadow_hand_right import PandaShadowHandRight
     from task.robots.panda_sharpa_hand_right import PandaSharpaHandRight
     from task.robots.panda_soft_hand_right import PandaSoftHandRight
@@ -158,10 +168,11 @@ def _single_dexhand_robot_classes() -> dict[str, object]:
         "panda_soft_hand_right_reduced": PandaSoftHandRightReduced,
         "panda_sharpa_hand_right": PandaSharpaHandRight,
         "panda_wuji_hand_right": PandaWujiHandRight,
+        "panda_dual_sharpa_hand_trapezoid_base": PandaDualSharpaHandTrapezoidBase,
     }
 
 
-def _override_single_dexhand_wrist_camera(
+def _override_dexhand_wrist_camera(
     robot_uids: str,
     *,
     camera_p: tuple[float, float, float] | None,
@@ -174,7 +185,7 @@ def _override_single_dexhand_wrist_camera(
     import sapien
     from mani_skill.sensors.camera import CameraConfig
 
-    robot_classes = _single_dexhand_robot_classes()
+    robot_classes = _dexhand_robot_classes()
     robot_class = robot_classes.get(str(robot_uids))
     if robot_class is None:
         return
@@ -194,6 +205,29 @@ def _override_single_dexhand_wrist_camera(
 
     @property
     def _sensor_configs(self):
+        if hasattr(self, "right_palm_link"):
+            return [
+                CameraConfig(
+                    "left_wrist_camera",
+                    self.wrist_camera_pose,
+                    width,
+                    height,
+                    fov,
+                    0.01,
+                    100,
+                    mount=self.left_palm_link,
+                ),
+                CameraConfig(
+                    "right_wrist_camera",
+                    self.wrist_camera_pose,
+                    width,
+                    height,
+                    fov,
+                    0.01,
+                    100,
+                    mount=self.right_palm_link,
+                ),
+            ]
         return [
             CameraConfig(
                 "wrist_camera",

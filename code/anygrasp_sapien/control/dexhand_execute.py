@@ -43,6 +43,16 @@ class DexHandExecutionResult:
     is_grasping_after_lift: bool
 
 
+@dataclass(frozen=True)
+class _ControllerContract:
+    arm_key: str
+    hand_key: str
+    arm: Any
+    hand: Any
+    action_mapping: dict[str, tuple[int, int]]
+    hold_targets: dict[str, np.ndarray]
+
+
 def execute_refined_dexhand_grasp(
     env,
     *,
@@ -60,7 +70,9 @@ def execute_refined_dexhand_grasp(
     _validate_config(config)
     agent = env.unwrapped.agent
     controller = agent.controller
-    arm_controller, hand_controller, action_mapping = _controller_contract(controller)
+    contract = _controller_contract(agent, controller)
+    arm_controller = contract.arm
+    hand_controller = contract.hand
 
     world_t_hand_root = _transform_pose(
         world_t_policy_camera,
@@ -84,7 +96,7 @@ def execute_refined_dexhand_grasp(
     target_hand_qpos, clamped_hand_joint_count = _map_and_clamp_hand_joints(
         refined_hand_joints,
         refined_hand_joint_names,
-        agent.hand_joint_names,
+        getattr(agent, "right_hand_joint_names", agent.hand_joint_names),
         hand_controller,
     )
     contracted_hand_qpos = _contract_hand_joints(
@@ -122,7 +134,7 @@ def execute_refined_dexhand_grasp(
         start_hand=hand_qpos0,
         target_hand=hand_qpos0,
         steps=config.move_steps,
-        action_mapping=action_mapping,
+        controller_contract=contract,
         camera_names=camera_names,
         frames_by_camera=frames_by_camera,
         object_heights=object_heights,
@@ -137,7 +149,7 @@ def execute_refined_dexhand_grasp(
             start_hand=hand_qpos0,
             target_hand=preshape_hand_qpos,
             steps=config.preshape_steps,
-            action_mapping=action_mapping,
+            controller_contract=contract,
             camera_names=camera_names,
             frames_by_camera=frames_by_camera,
             object_heights=object_heights,
@@ -152,7 +164,7 @@ def execute_refined_dexhand_grasp(
             start_hand=preshape_hand_qpos,
             target_hand=preshape_hand_qpos,
             steps=config.approach_steps,
-            action_mapping=action_mapping,
+            controller_contract=contract,
             camera_names=camera_names,
             frames_by_camera=frames_by_camera,
             object_heights=object_heights,
@@ -167,7 +179,7 @@ def execute_refined_dexhand_grasp(
             start_hand=preshape_hand_qpos,
             target_hand=target_hand_qpos,
             steps=config.close_steps,
-            action_mapping=action_mapping,
+            controller_contract=contract,
             camera_names=camera_names,
             frames_by_camera=frames_by_camera,
             object_heights=object_heights,
@@ -183,7 +195,7 @@ def execute_refined_dexhand_grasp(
             start_hand=target_hand_qpos,
             target_hand=target_hand_qpos,
             steps=config.settle_steps,
-            action_mapping=action_mapping,
+            controller_contract=contract,
             camera_names=camera_names,
             frames_by_camera=frames_by_camera,
             object_heights=object_heights,
@@ -198,7 +210,7 @@ def execute_refined_dexhand_grasp(
             start_hand=target_hand_qpos,
             target_hand=contracted_hand_qpos,
             steps=config.contract_steps,
-            action_mapping=action_mapping,
+            controller_contract=contract,
             camera_names=camera_names,
             frames_by_camera=frames_by_camera,
             object_heights=object_heights,
@@ -213,7 +225,7 @@ def execute_refined_dexhand_grasp(
             start_hand=contracted_hand_qpos,
             target_hand=contracted_hand_qpos,
             steps=config.lift_steps,
-            action_mapping=action_mapping,
+            controller_contract=contract,
             camera_names=camera_names,
             frames_by_camera=frames_by_camera,
             object_heights=object_heights,
@@ -244,20 +256,45 @@ def execute_refined_dexhand_grasp(
         initial_object_height=initial_object_height,
         final_object_height=object_heights[-1],
         max_object_height=max(object_heights),
-        final_palm_world=to_numpy(agent.palm_link.pose.p)[0].astype(float).tolist(),
+        final_palm_world=to_numpy(
+            getattr(agent, "right_palm_link", agent.palm_link).pose.p
+        )[0].astype(float).tolist(),
         is_grasping_after_close=is_grasping_after_close,
         is_grasping_after_lift=is_grasping_after_lift,
     )
 
 
-def _controller_contract(controller):
+def _controller_contract(agent, controller) -> _ControllerContract:
     controllers = getattr(controller, "controllers", {})
-    if set(controllers) != {"arm", "hand"}:
-        raise RuntimeError(f"expected arm/hand controller, got {sorted(controllers)}")
     mapping = getattr(controller, "action_mapping", None)
-    if not isinstance(mapping, dict) or set(mapping) != {"arm", "hand"}:
-        raise RuntimeError("controller does not expose arm/hand action_mapping")
-    return controllers["arm"], controllers["hand"], mapping
+    if not isinstance(mapping, dict) or set(mapping) != set(controllers):
+        raise RuntimeError("controller action_mapping does not match its controllers")
+
+    if set(controllers) == {"arm", "hand"}:
+        arm_key, hand_key = "arm", "hand"
+        passive_keys: tuple[str, ...] = ()
+    elif set(controllers) == {"left_arm", "right_arm", "left_hand", "right_hand"}:
+        arm_key, hand_key = "right_arm", "right_hand"
+        passive_keys = ("left_arm", "left_hand")
+    else:
+        raise RuntimeError(
+            "expected a single-arm or dual-arm dex-hand controller, got "
+            f"{sorted(controllers)}"
+        )
+
+    full_qpos = to_numpy(agent.robot.get_qpos())[0].astype(np.float32)
+    hold_targets = {
+        key: full_qpos[_indices_numpy(controllers[key].active_joint_indices)].copy()
+        for key in passive_keys
+    }
+    return _ControllerContract(
+        arm_key=arm_key,
+        hand_key=hand_key,
+        arm=controllers[arm_key],
+        hand=controllers[hand_key],
+        action_mapping=mapping,
+        hold_targets=hold_targets,
+    )
 
 
 def _make_kinematics(agent, arm_controller):
@@ -265,7 +302,7 @@ def _make_kinematics(agent, arm_controller):
 
     return Kinematics(
         agent.urdf_path,
-        agent.ee_link_name,
+        getattr(agent, "right_ee_link_name", agent.ee_link_name),
         agent.robot,
         arm_controller.active_joint_indices,
     )
@@ -317,11 +354,12 @@ def _map_and_clamp_hand_joints(
     if source.shape[0] != len(source_names):
         raise ValueError("refined hand joints and names have different lengths")
     values = dict(zip(source_names, source, strict=True))
-    missing = [name for name in target_names if name not in values]
-    extra = [name for name in source_names if name not in set(target_names)]
+    target_source_names = [name.removeprefix("right_") for name in target_names]
+    missing = [name for name in target_source_names if name not in values]
+    extra = [name for name in source_names if name not in set(target_source_names)]
     if missing or extra:
         raise ValueError(f"hand joint-name mismatch; missing={missing}, extra={extra}")
-    ordered = np.asarray([values[name] for name in target_names], dtype=np.float32)
+    ordered = np.asarray([values[name] for name in target_source_names], dtype=np.float32)
     low = np.asarray(hand_controller.single_action_space.low, dtype=np.float32)
     high = np.asarray(hand_controller.single_action_space.high, dtype=np.float32)
     clamped = np.clip(ordered, low, high)
@@ -347,7 +385,7 @@ def _run_phase(
     start_hand,
     target_hand,
     steps,
-    action_mapping,
+    controller_contract,
     camera_names,
     frames_by_camera,
     object_heights,
@@ -359,7 +397,7 @@ def _run_phase(
         alpha = np.float32((step + 1) / max(int(steps), 1))
         arm = start_arm + alpha * (target_arm - start_arm)
         hand = start_hand + alpha * (target_hand - start_hand)
-        action = _compose_action(action_mapping, arm, hand)
+        action = _compose_action(controller_contract, arm, hand)
         obs, _, terminated, truncated, _ = env.step(action)
         for camera_name in camera_names:
             frame = extract_base_camera_rgbd(obs, camera_name)
@@ -378,11 +416,17 @@ def _run_phase(
     return terminated_early
 
 
-def _compose_action(mapping, arm, hand):
+def _compose_action(contract: _ControllerContract, arm, hand):
+    mapping = contract.action_mapping
     dimension = max(end for _, end in mapping.values())
     action = np.zeros(dimension, dtype=np.float32)
-    arm_start, arm_end = mapping["arm"]
-    hand_start, hand_end = mapping["hand"]
+    for key, target in contract.hold_targets.items():
+        start, end = mapping[key]
+        if end - start != target.size:
+            raise RuntimeError(f"controller action mapping does not match {key} dimensions")
+        action[start:end] = target
+    arm_start, arm_end = mapping[contract.arm_key]
+    hand_start, hand_end = mapping[contract.hand_key]
     if arm_end - arm_start != arm.size or hand_end - hand_start != hand.size:
         raise RuntimeError("controller action mapping does not match arm/hand dimensions")
     action[arm_start:arm_end] = arm
@@ -434,17 +478,21 @@ def _object_height(env):
 def _is_grasping(env):
     agent = env.unwrapped.agent
     obj = env.unwrapped.obj
-    try:
-        return bool(to_numpy(agent.is_grasping(obj)).reshape(-1)[0])
-    except NotImplementedError:
-        # Match RoboDex's loose-grasp milestone for dexterous hands.
-        object_position = to_numpy(obj.pose.p)[0].astype(np.float32)
-        tip_positions = np.stack(
-            [to_numpy(link.pose.p)[0].astype(np.float32) for link in agent.tip_links],
-            axis=0,
-        )
-        distances = np.linalg.norm(tip_positions - object_position[None, :], axis=1)
-        return bool(np.count_nonzero(distances < 0.07) >= 2 and distances.mean() < 0.09)
+    if not hasattr(agent, "right_tip_links"):
+        try:
+            return bool(to_numpy(agent.is_grasping(obj)).reshape(-1)[0])
+        except NotImplementedError:
+            pass
+
+    # Match RoboDex's loose-grasp milestone, restricted to the controlled right hand.
+    object_position = to_numpy(obj.pose.p)[0].astype(np.float32)
+    tip_links = getattr(agent, "right_tip_links", agent.tip_links)
+    tip_positions = np.stack(
+        [to_numpy(link.pose.p)[0].astype(np.float32) for link in tip_links],
+        axis=0,
+    )
+    distances = np.linalg.norm(tip_positions - object_position[None, :], axis=1)
+    return bool(np.count_nonzero(distances < 0.07) >= 2 and distances.mean() < 0.09)
 
 
 def _validate_config(config):
