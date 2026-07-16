@@ -17,6 +17,11 @@ from grasp_generator.scripts.train.train_grasp_generator import (
     apply_partial_points_source,
     apply_point_translation_normalization,
 )
+from grasp_generator.scripts.debug.sample_selection import (
+    dataset_row_indices,
+    read_metadata_rows,
+    select_object_grasps,
+)
 
 
 PARTIAL_COLOR = (80, 170, 255)
@@ -42,8 +47,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="val",
         help="Packed dataset split to export. Defaults to val.",
     )
-    parser.add_argument("--start-index", type=int, default=0)
-    parser.add_argument("--max-samples", type=int, default=16)
+    parser.add_argument("--num-objects", type=int, default=4)
+    parser.add_argument("--grasps-per-object", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument(
         "--backbone-weights",
@@ -106,10 +112,12 @@ def export_contact_predictions(args: argparse.Namespace) -> dict[str, Any]:
     head.load_state_dict(contact_checkpoint["contact_head_state_dict"])
     head.eval()
 
-    selected = _select_indices(
-        len(dataset),
-        start_index=int(args.start_index),
-        max_samples=int(args.max_samples),
+    selected = select_object_grasps(
+        read_metadata_rows(args.packed_root / "metadata.jsonl"),
+        dataset_row_indices(dataset),
+        num_objects=int(args.num_objects),
+        grasps_per_object=int(args.grasps_per_object),
+        seed=int(args.seed),
     )
     records = []
     iterator = tqdm(
@@ -139,9 +147,9 @@ def export_contact_predictions(args: argparse.Namespace) -> dict[str, Any]:
         "packed_root": args.packed_root.resolve().as_posix(),
         "output_dir": output_dir.as_posix(),
         "split": str(args.split),
-        "start_index": int(args.start_index),
-        "start_index_note": "Index is relative to the selected packed split.",
-        "max_samples": int(args.max_samples),
+        "num_objects": int(args.num_objects),
+        "grasps_per_object": int(args.grasps_per_object),
+        "seed": int(args.seed),
         "device": str(device),
         "backbone_weights": backbone_weights,
         "posterior_conditioning": posterior_conditioning,
@@ -430,16 +438,6 @@ def _sample_dir_name(index: int, sample: dict[str, Any]) -> str:
     return f"sample_{index:06d}_{object_code}_grasp_{grasp_index:06d}"
 
 
-def _select_indices(dataset_size: int, *, start_index: int, max_samples: int) -> list[int]:
-    if start_index < 0:
-        raise ValueError("--start-index must be non-negative")
-    if max_samples <= 0:
-        raise ValueError("--max-samples must be positive")
-    if start_index >= dataset_size:
-        raise IndexError(f"--start-index {start_index} out of range for {dataset_size} samples")
-    return list(range(start_index, min(dataset_size, start_index + max_samples)))
-
-
 def _resolve_device(spec: str) -> torch.device:
     if spec == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -451,10 +449,10 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise FileNotFoundError(f"--contact-checkpoint does not exist: {args.contact_checkpoint}")
     if not args.packed_root.is_dir():
         raise FileNotFoundError(f"--packed-root does not exist: {args.packed_root}")
-    if args.max_samples <= 0:
-        raise ValueError("--max-samples must be positive")
-    if args.start_index < 0:
-        raise ValueError("--start-index must be non-negative")
+    if args.num_objects <= 0:
+        raise ValueError("--num-objects must be positive")
+    if args.grasps_per_object <= 0:
+        raise ValueError("--grasps-per-object must be positive")
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:

@@ -13,6 +13,11 @@ from grasp_generator.datasets import PackedDexGraspNetManoDataset
 from grasp_generator.datasets.shadow_hand_mesh import ShadowHandMeshBuilder
 from grasp_generator.datasets.ply import write_colored_mesh_ply, write_colored_point_cloud_ply
 from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
+from grasp_generator.scripts.debug.sample_selection import (
+    dataset_row_indices,
+    read_metadata_rows,
+    select_object_grasps,
+)
 
 
 MANO_COLOR = (80, 170, 255)
@@ -25,8 +30,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Audit packed MANO contact targets.")
     parser.add_argument("--packed-root", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, default=None)
-    parser.add_argument("--start-index", type=int, default=0)
-    parser.add_argument("--max-samples", type=int, default=256)
+    parser.add_argument("--num-objects", type=int, default=16)
+    parser.add_argument("--grasps-per-object", type=int, default=16)
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--export-samples", type=int, default=0)
     parser.add_argument("--split", choices=("all", "train", "val"), default="val")
     parser.add_argument("--mano-asset-root", type=Path, default=Path("data/HandsAndObejects/mano"))
@@ -49,10 +55,12 @@ def audit_contact_dataset(args: argparse.Namespace) -> dict[str, Any]:
         include_contact_fields=True,
         split=None if args.split == "all" else str(args.split),
     )
-    indices = _select_indices(
-        len(dataset),
-        start_index=int(args.start_index),
-        max_samples=int(args.max_samples),
+    indices = select_object_grasps(
+        read_metadata_rows(args.packed_root / "metadata.jsonl"),
+        dataset_row_indices(dataset),
+        num_objects=int(args.num_objects),
+        grasps_per_object=int(args.grasps_per_object),
+        seed=int(args.seed),
     )
     output_dir = args.output_dir
     if output_dir is not None:
@@ -92,8 +100,9 @@ def audit_contact_dataset(args: argparse.Namespace) -> dict[str, Any]:
 
     summary = {
         "packed_root": args.packed_root.resolve().as_posix(),
-        "start_index": int(args.start_index),
-        "max_samples": int(args.max_samples),
+        "num_objects": int(args.num_objects),
+        "grasps_per_object": int(args.grasps_per_object),
+        "seed": int(args.seed),
         "split": str(args.split),
         "num_samples": len(rows),
         "overall": accumulator.summary(),
@@ -327,21 +336,13 @@ def _transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
     return (points @ transform[:3, :3].T + transform[:3, 3]).astype(np.float32)
 
 
-def _select_indices(dataset_size: int, *, start_index: int, max_samples: int) -> list[int]:
-    if start_index < 0:
-        raise ValueError("--start-index must be non-negative")
-    if max_samples <= 0:
-        raise ValueError("--max-samples must be positive")
-    if start_index >= dataset_size:
-        raise IndexError(f"--start-index {start_index} out of range for {dataset_size} samples")
-    return list(range(start_index, min(dataset_size, start_index + max_samples)))
-
-
 def _validate_args(args: argparse.Namespace) -> None:
     if not args.packed_root.is_dir():
         raise FileNotFoundError(f"--packed-root does not exist: {args.packed_root}")
-    if args.max_samples <= 0:
-        raise ValueError("--max-samples must be positive")
+    if args.num_objects <= 0:
+        raise ValueError("--num-objects must be positive")
+    if args.grasps_per_object <= 0:
+        raise ValueError("--grasps-per-object must be positive")
     if args.export_samples < 0:
         raise ValueError("--export-samples must be non-negative")
 

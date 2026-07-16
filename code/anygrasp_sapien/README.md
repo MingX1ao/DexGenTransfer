@@ -87,6 +87,15 @@ The default `base_camera` is centered behind the trapezoid base at
 `[-1.35, 0.0, 1.05]` and looks downward toward the workspace at
 `[-0.10, 0.0, 0.15]`; both poses remain configurable with the
 `--head-camera-eye` and `--head-camera-target` arguments.
+If execution fails during IK or control, the script first exports the same
+planning observations and debug artifacts as a run without `--execute`, records
+the exception in `summary.json`, and then re-raises it with its original
+traceback.
+
+Objects spawn in a 0.2 x 0.2 m region centered by default at world XY
+`[0.0, -0.12]`, shifted toward the controlled right arm. This gives default
+ranges `x=[-0.10, 0.10]` and `y=[-0.22, -0.02]`. Use
+`--object-spawn-center-xy X Y` to adjust the center.
 
 ```bash
 /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
@@ -115,7 +124,10 @@ The default `base_camera` is centered behind the trapezoid base at
 ```
 
 The existing `side_camera` is the sole policy point-cloud source; no additional
-simulator camera is created. There is no near-depth or wrist-radius truncation.
+simulator camera is created. It is placed at `[-0.45, -0.55, 0.45]` on the
+right-rear side of the robot and looks toward `[0.05, 0.05, 0.08]`, giving a
+downward right-rear-to-left-front view rather than a pure side view. There is no
+near-depth or wrist-radius truncation.
 `--source-max-depth-m` retains the far-depth cutoff (default 1.0 m). Predicted
 side-camera-frame poses are transformed to the world frame for execution using
 the observed camera extrinsic. The segmentation checkpoint runs independently.

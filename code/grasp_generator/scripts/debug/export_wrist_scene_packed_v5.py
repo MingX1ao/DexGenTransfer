@@ -13,6 +13,7 @@ from grasp_generator.datasets.shadow_hand_mesh import ShadowHandMeshBuilder
 from grasp_generator.datasets.packed_mano_dataset import GraspDataNormalizer, SPLIT_NAMES
 from grasp_generator.datasets.ply import write_colored_mesh_ply, write_colored_point_cloud_ply
 from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
+from grasp_generator.scripts.debug.sample_selection import select_object_grasps
 
 
 SUPPORTED_FORMATS = {
@@ -48,8 +49,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="all",
         help="Packed split to export. Indices are relative to this selected split.",
     )
-    parser.add_argument("--start-index", type=int, default=0)
-    parser.add_argument("--max-samples", type=int, default=16)
+    parser.add_argument("--num-objects", type=int, default=4)
+    parser.add_argument("--grasps-per-object", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--mano-asset-root", type=Path, default=Path("data/HandsAndObejects/mano"))
     parser.add_argument("--mano-side", choices=("right", "left"), default="right")
     parser.add_argument("--dexgraspnet-root", type=Path, default=Path("data/githubRepo/DexGraspNet"))
@@ -97,9 +99,11 @@ def export_wrist_scene_packed_v5(args: argparse.Namespace) -> dict[str, Any]:
 
     selected_rows = _select_rows(
         arrays=arrays,
+        metadata_rows=rows,
         split=str(args.split),
-        start_index=int(args.start_index),
-        max_samples=int(args.max_samples),
+        num_objects=int(args.num_objects),
+        grasps_per_object=int(args.grasps_per_object),
+        seed=int(args.seed),
     )
     records = []
     iterator = tqdm(
@@ -128,9 +132,9 @@ def export_wrist_scene_packed_v5(args: argparse.Namespace) -> dict[str, Any]:
         "packed_root": packed_root.as_posix(),
         "output_dir": output_dir.as_posix(),
         "split": str(args.split),
-        "start_index": int(args.start_index),
-        "start_index_note": "Index is relative to the selected packed split.",
-        "max_samples": int(args.max_samples),
+        "num_objects": int(args.num_objects),
+        "grasps_per_object": int(args.grasps_per_object),
+        "seed": int(args.seed),
         "frame": "wrist_camera",
         "records": records,
     }
@@ -345,14 +349,12 @@ def _load_arrays(arrays_root: Path) -> dict[str, np.ndarray]:
 def _select_rows(
     *,
     arrays: dict[str, np.ndarray],
+    metadata_rows: list[dict[str, Any]],
     split: str,
-    start_index: int,
-    max_samples: int,
+    num_objects: int,
+    grasps_per_object: int,
+    seed: int,
 ) -> list[tuple[int, int]]:
-    if start_index < 0:
-        raise ValueError("--start-index must be non-negative")
-    if max_samples <= 0:
-        raise ValueError("--max-samples must be positive")
     total_rows = int(arrays["partial_points"].shape[0])
     if split == "all":
         rows = list(range(total_rows))
@@ -361,10 +363,14 @@ def _select_rows(
             raise FileNotFoundError("split filtering requires arrays/split_id.npy")
         split_id = SPLIT_NAMES.index(split)
         rows = np.flatnonzero(np.asarray(arrays["split_id"]) == split_id).astype(np.int64).tolist()
-    if start_index >= len(rows):
-        raise IndexError(f"--start-index {start_index} out of range for {len(rows)} selected samples")
-    selected = rows[start_index : start_index + max_samples]
-    return [(start_index + offset, int(row_index)) for offset, row_index in enumerate(selected)]
+    selected_positions = select_object_grasps(
+        metadata_rows,
+        rows,
+        num_objects=num_objects,
+        grasps_per_object=grasps_per_object,
+        seed=seed,
+    )
+    return [(position, int(rows[position])) for position in selected_positions]
 
 
 def _transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
@@ -681,10 +687,10 @@ def _json_safe(value: Any) -> Any:
 def _validate_args(args: argparse.Namespace) -> None:
     if not args.packed_root.is_dir():
         raise FileNotFoundError(f"--packed-root does not exist: {args.packed_root}")
-    if args.start_index < 0:
-        raise ValueError("--start-index must be non-negative")
-    if args.max_samples <= 0:
-        raise ValueError("--max-samples must be positive")
+    if args.num_objects <= 0:
+        raise ValueError("--num-objects must be positive")
+    if args.grasps_per_object <= 0:
+        raise ValueError("--grasps-per-object must be positive")
     if args.axis_length_m <= 0.0:
         raise ValueError("--axis-length-m must be positive")
     if args.axis_points <= 1:

@@ -30,6 +30,11 @@ from grasp_generator.scripts.train.train_grasp_generator import (
     apply_partial_points_source,
     apply_point_translation_normalization,
 )
+from grasp_generator.scripts.debug.sample_selection import (
+    dataset_row_indices,
+    read_metadata_rows,
+    select_object_grasps,
+)
 from anygrasp_sapien.refinement.contact_refiner import (
     ContactRefinementConfig,
     ContactRefiner,
@@ -72,8 +77,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="val",
         help="Packed dataset split to export. Defaults to val.",
     )
-    parser.add_argument("--start-index", type=int, default=0)
-    parser.add_argument("--max-samples", type=int, default=16)
+    parser.add_argument("--num-objects", type=int, default=4)
+    parser.add_argument("--grasps-per-object", type=int, default=4)
     parser.add_argument("--diffusion-steps", type=int, default=100)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument(
@@ -244,10 +249,12 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         )
     )
 
-    selected = _select_indices(
-        len(dataset),
-        start_index=int(args.start_index),
-        max_samples=int(args.max_samples),
+    selected = select_object_grasps(
+        read_metadata_rows(args.packed_root / "metadata.jsonl"),
+        dataset_row_indices(dataset),
+        num_objects=int(args.num_objects),
+        grasps_per_object=int(args.grasps_per_object),
+        seed=int(args.seed),
     )
     records = []
     iterator = tqdm(selected, desc="prediction exports", unit="sample", disable=args.no_progress)
@@ -285,9 +292,8 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         "mano_asset_root": args.mano_asset_root.resolve().as_posix(),
         "mano_side": args.mano_side,
         "output_dir": output_dir.as_posix(),
-        "start_index": int(args.start_index),
-        "start_index_note": "Index is relative to the selected packed split.",
-        "max_samples": int(args.max_samples),
+        "num_objects": int(args.num_objects),
+        "grasps_per_object": int(args.grasps_per_object),
         "diffusion_steps": int(args.diffusion_steps),
         "optimization_device": str(args.optimization_device),
         "hand_type": str(args.hand_type),
@@ -912,22 +918,6 @@ def _mano_vertices(
         transl=transl,
     )
     return output["vertices"][0].astype(np.float32)
-
-
-def _select_indices(
-    dataset_size: int,
-    *,
-    start_index: int,
-    max_samples: int,
-) -> list[int]:
-    if start_index < 0:
-        raise ValueError("--start-index must be non-negative")
-    if max_samples <= 0:
-        raise ValueError("--max-samples must be positive")
-    if start_index >= dataset_size:
-        raise IndexError(f"--start-index {start_index} out of range for {dataset_size} samples")
-    end_index = min(dataset_size, start_index + max_samples)
-    return list(range(start_index, end_index))
 
 
 def _sample_dir_name(sample_index: int, sample: dict[str, Any]) -> str:

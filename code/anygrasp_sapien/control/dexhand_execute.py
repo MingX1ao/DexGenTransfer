@@ -353,13 +353,17 @@ def _map_and_clamp_hand_joints(
     source = np.asarray(joints, dtype=np.float32).reshape(-1)
     if source.shape[0] != len(source_names):
         raise ValueError("refined hand joints and names have different lengths")
-    values = dict(zip(source_names, source, strict=True))
-    target_source_names = [name.removeprefix("right_") for name in target_names]
-    missing = [name for name in target_source_names if name not in values]
-    extra = [name for name in source_names if name not in set(target_source_names)]
+    normalized_source_names = [name.removeprefix("right_") for name in source_names]
+    normalized_target_names = [name.removeprefix("right_") for name in target_names]
+    if len(set(normalized_source_names)) != len(normalized_source_names):
+        raise ValueError("refined hand joint names are ambiguous after right-prefix removal")
+    values = dict(zip(normalized_source_names, source, strict=True))
+    missing = [name for name in normalized_target_names if name not in values]
+    target_name_set = set(normalized_target_names)
+    extra = [name for name in normalized_source_names if name not in target_name_set]
     if missing or extra:
         raise ValueError(f"hand joint-name mismatch; missing={missing}, extra={extra}")
-    ordered = np.asarray([values[name] for name in target_source_names], dtype=np.float32)
+    ordered = np.asarray([values[name] for name in normalized_target_names], dtype=np.float32)
     low = np.asarray(hand_controller.single_action_space.low, dtype=np.float32)
     high = np.asarray(hand_controller.single_action_space.high, dtype=np.float32)
     clamped = np.clip(ordered, low, high)

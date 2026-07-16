@@ -13,6 +13,11 @@ from tqdm import tqdm
 from grasp_generator.datasets import PackedDexGraspNetManoDataset
 from grasp_generator.datasets.ply import write_colored_point_cloud_ply
 from grasp_generator.models import PointNetPlusPlusSegmentation, resample_object_points
+from grasp_generator.scripts.debug.sample_selection import (
+    dataset_row_indices,
+    read_metadata_rows,
+    select_object_grasps,
+)
 
 
 OBJECT_COLOR = (235, 95, 60)
@@ -26,8 +31,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--packed-root", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--split", choices=("train", "val", "all"), default="val")
-    parser.add_argument("--start-index", type=int, default=0)
-    parser.add_argument("--max-samples", type=int, default=16)
+    parser.add_argument("--num-objects", type=int, default=4)
+    parser.add_argument("--grasps-per-object", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--threshold", type=float, default=0.5)
     parser.add_argument("--resample-points", type=int, default=2048)
     parser.add_argument("--device", type=str, default="auto")
@@ -62,10 +68,12 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
 
-    selected = _select_indices(
-        len(dataset),
-        start_index=int(args.start_index),
-        max_samples=int(args.max_samples),
+    selected = select_object_grasps(
+        read_metadata_rows(args.packed_root / "metadata.jsonl"),
+        dataset_row_indices(dataset),
+        num_objects=int(args.num_objects),
+        grasps_per_object=int(args.grasps_per_object),
+        seed=int(args.seed),
     )
     records = []
     iterator = tqdm(selected, desc="segmentation exports", unit="sample", disable=bool(args.no_progress))
@@ -87,8 +95,9 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         "packed_root": args.packed_root.resolve().as_posix(),
         "output_dir": output_dir.as_posix(),
         "split": str(args.split),
-        "start_index": int(args.start_index),
-        "max_samples": int(args.max_samples),
+        "num_objects": int(args.num_objects),
+        "grasps_per_object": int(args.grasps_per_object),
+        "seed": int(args.seed),
         "threshold": float(args.threshold),
         "resample_points": int(args.resample_points),
         "device": str(device),
@@ -224,16 +233,6 @@ def _sample_dir_name(index: int, sample: dict[str, Any]) -> str:
     return f"sample_{index:06d}_{object_code}_grasp_{grasp_index:06d}"
 
 
-def _select_indices(dataset_size: int, *, start_index: int, max_samples: int) -> list[int]:
-    if start_index < 0:
-        raise ValueError("--start-index must be non-negative")
-    if max_samples <= 0:
-        raise ValueError("--max-samples must be positive")
-    if start_index >= dataset_size:
-        raise IndexError(f"--start-index {start_index} out of range for {dataset_size} samples")
-    return list(range(start_index, min(dataset_size, start_index + max_samples)))
-
-
 def _resolve_device(spec: str) -> torch.device:
     if spec == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -245,10 +244,10 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise FileNotFoundError(f"--checkpoint does not exist: {args.checkpoint}")
     if not args.packed_root.is_dir():
         raise FileNotFoundError(f"--packed-root does not exist: {args.packed_root}")
-    if args.max_samples <= 0:
-        raise ValueError("--max-samples must be positive")
-    if args.start_index < 0:
-        raise ValueError("--start-index must be non-negative")
+    if args.num_objects <= 0:
+        raise ValueError("--num-objects must be positive")
+    if args.grasps_per_object <= 0:
+        raise ValueError("--grasps-per-object must be positive")
     if not (0.0 <= float(args.threshold) <= 1.0):
         raise ValueError("--threshold must be in [0, 1]")
     if args.resample_points <= 0:

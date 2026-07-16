@@ -78,6 +78,7 @@ def _install_env_class() -> None:
             robot_uids="panda_wristcam",
             robot_init_qpos_noise=0.02,
             obj_id=-1,
+            object_spawn_center_xy=(0.0, 0.0),
             num_envs=1,
             reconfiguration_freq=None,
             dexgraspnet_mesh_root="data/githubRepo/DexGraspNet/meshdata",
@@ -87,6 +88,9 @@ def _install_env_class() -> None:
             self.dexgraspnet_mesh_root = Path(dexgraspnet_mesh_root).expanduser().resolve()
             self.dexgraspnet_mesh_scale = float(dexgraspnet_mesh_scale)
             self.robot_init_qpos_noise = robot_init_qpos_noise
+            self.object_spawn_center_xy = torch.tensor(
+                object_spawn_center_xy, dtype=torch.float32
+            ).reshape(2)
             self.model_id = None
             self.all_model_ids = np.array(dexgraspnet_model_ids(self.dexgraspnet_mesh_root))
             self.available_model_ids = self.all_model_ids.copy()
@@ -154,7 +158,11 @@ def _install_env_class() -> None:
                 b = len(env_idx)
                 self.table_scene.initialize(env_idx)
                 xyz = torch.zeros((b, 3))
-                xyz[:, :2] = torch.rand((b, 2)) * 0.2 - 0.1
+                xyz[:, :2] = (
+                    torch.rand((b, 2)) * 0.2
+                    - 0.1
+                    + self.object_spawn_center_xy.to(self.device)
+                )
                 xyz[:, 2] = self.object_zs[env_idx]
                 qs = grasping.random_quaternions(b, lock_x=True, lock_y=True)
                 self.obj.set_pose(Pose.create_from_pq(p=xyz, q=qs))

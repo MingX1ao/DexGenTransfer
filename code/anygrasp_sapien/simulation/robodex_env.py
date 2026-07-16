@@ -20,6 +20,7 @@ def make_grasping_env(
     robot_uids: str = "panda_wristcam",
     dexgraspnet_mesh_root: str | Path | None = None,
     dexgraspnet_mesh_scale: float = 0.1,
+    object_spawn_center_xy: tuple[float, float] = (0.0, 0.0),
     head_camera_eye: tuple[float, float, float] | None = None,
     head_camera_target: tuple[float, float, float] | None = None,
     camera_width: int | None = None,
@@ -92,8 +93,8 @@ def make_grasping_env(
         def _default_sensor_configs(self):
             base_pose = sapien_utils.look_at(eye=self.head_camera_eye, target=self.head_camera_target)
             side_pose = sapien_utils.look_at(
-                eye=[0.0, -0.35, 0.30],
-                target=[0.0, 0.05, 0.00],
+                eye=[-0.40, -0.40, 0.40],
+                target=[0.00, 0.00, 0.00],
             )
             external_pose = sapien_utils.look_at(eye=[-0.4, 0.35, 0.7], target=[0.0, 0.0, 0.05])
             return [
@@ -110,6 +111,7 @@ def make_grasping_env(
         control_mode=control_mode,
         render_mode=render_mode,
         obj_id=obj_id,
+        object_spawn_center_xy=tuple(float(value) for value in object_spawn_center_xy),
         robot_uids=robot_uids,
         **env_kwargs,
     )

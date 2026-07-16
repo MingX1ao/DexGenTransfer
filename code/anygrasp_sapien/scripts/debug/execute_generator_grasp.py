@@ -53,6 +53,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--obj-id", type=int, default=2)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
+        "--object-spawn-center-xy",
+        type=float,
+        nargs=2,
+        default=(0.0, -0.12),
+        help="World-frame center of the 0.2 x 0.2 m object spawn region.",
+    )
+    parser.add_argument(
         "--video-cameras",
         nargs="+",
         default=["base_camera", "side_camera", "right_wrist_camera"],
@@ -125,7 +132,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--diffusion-steps", type=int, default=100)
     parser.add_argument("--retarget-landmark-fit-steps", type=int, default=75)
-    parser.add_argument("--refine-steps", type=int, default=0)
+    parser.add_argument("--refine-steps", type=int, default=20)
     parser.add_argument("--refine-contact-normal-weight", type=float, default=1e-2)
     parser.add_argument("--num-points", type=int, default=2048)
     parser.add_argument("--segmentation-threshold", type=float, default=0.5)
@@ -185,6 +192,7 @@ def main() -> None:
         args.env_id,
         args.obj_id,
         robot_uids=robot_uid,
+        object_spawn_center_xy=tuple(args.object_spawn_center_xy),
         head_camera_eye=tuple(args.head_camera_eye),
         head_camera_target=tuple(args.head_camera_target),
         camera_width=args.camera_width,
@@ -258,30 +266,36 @@ def main() -> None:
             seed_joints=generated.robot_joints,
         )
         execution = None
+        execution_error = None
+        execution_traceback = None
         if args.execute:
-            execution = execute_refined_dexhand_grasp(
-                env,
-                world_t_policy_camera=world_t_policy_camera,
-                refined_hand_trans=refined.robot_trans,
-                refined_hand_global_orient=refined.robot_global_orient,
-                refined_hand_joints=refined.robot_joints,
-                refined_hand_joint_names=generated.robot_joint_names,
-                object_center_camera=generated.object_center,
-                camera_names=video_cameras,
-                config=DexHandExecutionConfig(
-                    pregrasp_distance_m=args.pregrasp_distance_m,
-                    lift_height_m=args.lift_height_m,
-                    preshape_fraction=args.preshape_fraction,
-                    move_steps=args.move_steps,
-                    preshape_steps=args.preshape_steps,
-                    approach_steps=args.approach_steps,
-                    close_steps=args.close_steps,
-                    settle_steps=args.settle_steps,
-                    contract_fraction=args.contract_fraction,
-                    contract_steps=args.contract_steps,
-                    lift_steps=args.lift_steps,
-                ),
-            )
+            try:
+                execution = execute_refined_dexhand_grasp(
+                    env,
+                    world_t_policy_camera=world_t_policy_camera,
+                    refined_hand_trans=refined.robot_trans,
+                    refined_hand_global_orient=refined.robot_global_orient,
+                    refined_hand_joints=refined.robot_joints,
+                    refined_hand_joint_names=generated.robot_joint_names,
+                    object_center_camera=generated.object_center,
+                    camera_names=video_cameras,
+                    config=DexHandExecutionConfig(
+                        pregrasp_distance_m=args.pregrasp_distance_m,
+                        lift_height_m=args.lift_height_m,
+                        preshape_fraction=args.preshape_fraction,
+                        move_steps=args.move_steps,
+                        preshape_steps=args.preshape_steps,
+                        approach_steps=args.approach_steps,
+                        close_steps=args.close_steps,
+                        settle_steps=args.settle_steps,
+                        contract_fraction=args.contract_fraction,
+                        contract_steps=args.contract_steps,
+                        lift_steps=args.lift_steps,
+                    ),
+                )
+            except Exception as exc:
+                execution_error = exc
+                execution_traceback = sys.exc_info()[2]
         output_dir = Path(args.output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         _export_debug(
@@ -293,8 +307,16 @@ def main() -> None:
             refined=refined,
         )
         summary = {
-            "status": _execution_status(execution),
+            "status": _execution_status(execution, execution_error),
             "execute": bool(args.execute),
+            "execution_error": (
+                None
+                if execution_error is None
+                else {
+                    "type": type(execution_error).__name__,
+                    "message": str(execution_error),
+                }
+            ),
             "env_id": args.env_id,
             "robot_uid": robot_uid,
             "controlled_side": "right",
@@ -320,6 +342,17 @@ def main() -> None:
             "arm_init": args.arm_init,
             "arm_init_qpos": None if arm_init_qpos is None else list(arm_init_qpos),
             "obj_id": int(args.obj_id),
+            "object_spawn_center_xy": list(args.object_spawn_center_xy),
+            "object_spawn_range_xy": [
+                [
+                    float(args.object_spawn_center_xy[0] - 0.1),
+                    float(args.object_spawn_center_xy[0] + 0.1),
+                ],
+                [
+                    float(args.object_spawn_center_xy[1] - 0.1),
+                    float(args.object_spawn_center_xy[1] + 0.1),
+                ],
+            ],
             "seed": int(args.seed),
             "robodex_root": str(robodex_root),
             "generator_frame": f"{policy_camera}_cv_frame",
@@ -393,6 +426,12 @@ def main() -> None:
                     )
         write_json(output_dir / "summary.json", summary)
         print(f"saved {output_dir}")
+        if execution_error is not None:
+            print(
+                "execution failed; planning observations and debug outputs were saved",
+                file=sys.stderr,
+            )
+            raise execution_error.with_traceback(execution_traceback)
     finally:
         env.close()
 
@@ -513,7 +552,9 @@ def _score_stats(scores: np.ndarray) -> dict[str, float]:
     }
 
 
-def _execution_status(execution) -> str:
+def _execution_status(execution, execution_error=None) -> str:
+    if execution_error is not None:
+        return "execution_error_debug_saved"
     if execution is None:
         return "planned_from_rgbd_not_executed"
     return "success" if execution.is_grasping_after_lift else "failed_grasp"
