@@ -14,7 +14,10 @@ from torch.utils.data import DataLoader, DistributedSampler
 from tqdm import tqdm
 
 from grasp_generator.datasets import PackedDexGraspNetManoDataset
-from grasp_generator.models import PointNetPlusPlusSegmentation, resample_object_points
+from grasp_generator.models import (
+    PointNetPlusPlusSegmentation,
+    resample_object_points_with_indices,
+)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -108,6 +111,12 @@ def cache_predictions(args: argparse.Namespace) -> dict[str, Any]:
             shape=(len(dataset), 3),
         )
         np.lib.format.open_memmap(
+            output_root / "source_indices.npy",
+            mode="w+",
+            dtype=np.int64,
+            shape=(len(dataset), int(args.point_count)),
+        )
+        np.lib.format.open_memmap(
             output_root / "completed.npy",
             mode="w+",
             dtype=np.uint8,
@@ -118,6 +127,7 @@ def cache_predictions(args: argparse.Namespace) -> dict[str, Any]:
 
     object_points_cache = np.load(output_root / "object_points.npy", mmap_mode="r+")
     object_center_cache = np.load(output_root / "object_center.npy", mmap_mode="r+")
+    source_indices_cache = np.load(output_root / "source_indices.npy", mmap_mode="r+")
     completed_cache = np.load(output_root / "completed.npy", mmap_mode="r+")
     amp_dtype = _amp_dtype(str(args.amp_dtype), device)
     iterator = tqdm(
@@ -131,7 +141,7 @@ def cache_predictions(args: argparse.Namespace) -> dict[str, Any]:
         scene_points = batch["partial_points"].to(device, non_blocking=True)
         with _autocast_context(device=device, dtype=amp_dtype):
             scores = model(scene_points).scores
-        object_points = resample_object_points(
+        object_points, source_indices = resample_object_points_with_indices(
             scene_points,
             scores,
             point_count=int(args.point_count),
@@ -140,10 +150,12 @@ def cache_predictions(args: argparse.Namespace) -> dict[str, Any]:
         centers = (object_points.amin(dim=1) + object_points.amax(dim=1)) * 0.5
         object_points_cache[row_indices] = object_points.float().cpu().numpy()
         object_center_cache[row_indices] = centers.float().cpu().numpy()
+        source_indices_cache[row_indices] = source_indices.cpu().numpy()
         completed_cache[row_indices] = 1
 
     object_points_cache.flush()
     object_center_cache.flush()
+    source_indices_cache.flush()
     completed_cache.flush()
     _barrier()
     metadata = _metadata(args, dataset, status="complete")

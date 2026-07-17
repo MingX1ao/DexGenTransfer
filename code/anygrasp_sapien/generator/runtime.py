@@ -88,6 +88,10 @@ class GeneratorRuntime:
         self.generator_translation = _point_translation_normalization(generator_checkpoint)
         self.contact_source = _checkpoint_contract(contact_checkpoint, "partial_points_source")
         self.contact_translation = _checkpoint_contract(contact_checkpoint, "point_translation_normalization")
+        _validate_contact_points_contract(
+            generator_source=self.generator_source,
+            contact_source=self.contact_source,
+        )
 
         generator_conditioning = _resolve_posterior_conditioning(
             generator_checkpoint,
@@ -195,12 +199,16 @@ class GeneratorRuntime:
         if self.generator_translation == "object_partial_bbox":
             wrist = wrist + object_center
 
-        contact_raw = _select_runtime_points(
-            scene_points=scene_raw,
-            object_points=object_raw,
-            source=self.contact_source,
-            role="contact query",
-        )
+        if self.contact_source == "segmentation_cache":
+            # Offline cached points are online segmentation outputs at runtime.
+            contact_raw = object_raw
+        else:
+            contact_raw = _select_runtime_points(
+                scene_points=scene_raw,
+                object_points=object_raw,
+                source=self.contact_source,
+                role="contact query",
+            )
         contact_query_points = self.generator_normalizer.normalize_points(contact_raw)
         if self.contact_translation == "object_partial_bbox":
             contact_query_points = contact_query_points - self.generator_normalizer.normalize_points(
@@ -296,6 +304,20 @@ def _select_runtime_points(
     if source in {"object", "segmentation", "segmentation_cache"}:
         return object_points
     raise ValueError(f"unsupported {role} points source: {source}")
+
+
+def _validate_contact_points_contract(*, generator_source: str, contact_source: str) -> None:
+    if contact_source == "segmentation_cache" and generator_source not in {
+        "object",
+        "segmentation",
+        "segmentation_cache",
+    }:
+        raise ValueError(
+            "a segmentation_cache contact head requires an object-point generator "
+            f"backbone, got partial_points_source={generator_source}"
+        )
+    if contact_source not in {"scene", "object", "segmentation", "segmentation_cache"}:
+        raise ValueError(f"unsupported contact query points source: {contact_source}")
 
 
 def _validate_points(points: np.ndarray, name: str) -> np.ndarray:

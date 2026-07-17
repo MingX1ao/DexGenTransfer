@@ -15,4 +15,5 @@ from .segmentation import (
     PointNetPlusPlusSegmentation,
     PointSegmentationOutput,
     resample_object_points,
+    resample_object_points_with_indices,
 )

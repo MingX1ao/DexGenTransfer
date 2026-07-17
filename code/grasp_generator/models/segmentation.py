@@ -144,7 +144,24 @@ def resample_object_points(
     point_count: int,
     threshold: float = 0.5,
 ) -> torch.Tensor:
-    """Select predicted object points and repeat/FPS them to a fixed size."""
+    """Select predicted object points and randomly resample them to a fixed size."""
+    sampled_points, _ = resample_object_points_with_indices(
+        points,
+        scores,
+        point_count=point_count,
+        threshold=threshold,
+    )
+    return sampled_points
+
+
+def resample_object_points_with_indices(
+    points: torch.Tensor,
+    scores: torch.Tensor,
+    *,
+    point_count: int,
+    threshold: float = 0.5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Resample predicted object points and return their source-point indices."""
 
     if points.ndim != 3 or points.shape[-1] != 3:
         raise ValueError(f"points must have shape (B, N, 3), got {tuple(points.shape)}")
@@ -152,29 +169,18 @@ def resample_object_points(
         raise ValueError("scores must have shape (B, N)")
     if point_count <= 0:
         raise ValueError("point_count must be positive")
-    samples = []
-    for sample_points, sample_scores in zip(points, scores, strict=True):
-        mask = sample_scores >= float(threshold)
-        selected = sample_points[mask]
+    batch_indices = []
+    for sample_scores in scores:
+        selected = torch.nonzero(sample_scores >= float(threshold), as_tuple=False).flatten()
         if selected.shape[0] == 0:
-            top_index = torch.argmax(sample_scores).reshape(1)
-            selected = sample_points[top_index]
+            selected = torch.argmax(sample_scores).reshape(1)
         if selected.shape[0] >= point_count:
-            selected = _fps_single(selected, point_count)
+            order = torch.randperm(selected.shape[0], device=selected.device)[:point_count]
+            selected = selected[order]
         else:
             repeat = (point_count + selected.shape[0] - 1) // selected.shape[0]
-            selected = selected.repeat((repeat, 1))[:point_count]
-        samples.append(selected)
-    return torch.stack(samples, dim=0)
-
-
-def _fps_single(points: torch.Tensor, point_count: int) -> torch.Tensor:
-    indices = torch.zeros(point_count, dtype=torch.long, device=points.device)
-    distances = torch.full((points.shape[0],), float("inf"), dtype=points.dtype, device=points.device)
-    farthest = torch.zeros((), dtype=torch.long, device=points.device)
-    for sample_index in range(point_count):
-        indices[sample_index] = farthest
-        centroid = points[farthest].unsqueeze(0)
-        distances = torch.minimum(distances, torch.sum((points - centroid) ** 2, dim=-1))
-        farthest = torch.max(distances, dim=0).indices
-    return points[indices]
+            selected = selected.repeat(repeat)[:point_count]
+        batch_indices.append(selected)
+    indices = torch.stack(batch_indices, dim=0)
+    sampled_points = torch.gather(points, 1, indices.unsqueeze(-1).expand(-1, -1, 3))
+    return sampled_points, indices

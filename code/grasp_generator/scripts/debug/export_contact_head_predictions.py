@@ -40,6 +40,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Override backbone checkpoint. Defaults to the path stored in contact checkpoint.",
     )
     parser.add_argument("--packed-root", type=Path, required=True)
+    parser.add_argument(
+        "--segmentation-cache-root",
+        type=Path,
+        default=None,
+        help="Override the cache path stored in a segmentation_cache checkpoint.",
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument(
         "--split",
@@ -96,12 +102,18 @@ def export_contact_predictions(args: argparse.Namespace) -> dict[str, Any]:
         contact_checkpoint,
         "point_translation_normalization",
     )
+    segmentation_cache_root = _resolve_segmentation_cache_root(
+        args,
+        contact_checkpoint,
+        partial_points_source=partial_points_source,
+    )
 
     dataset = PackedDexGraspNetManoDataset(
         args.packed_root,
         include_metadata=True,
         include_debug_fields=True,
         include_contact_fields=True,
+        segmentation_cache_root=segmentation_cache_root,
         split=None if args.split == "all" else str(args.split),
     )
     backbone = GraspGeneratorModel(posterior_conditioning=posterior_conditioning).to(device)
@@ -136,6 +148,7 @@ def export_contact_predictions(args: argparse.Namespace) -> dict[str, Any]:
                 head=head,
                 output_dir=output_dir / _sample_dir_name(index, sample),
                 device=device,
+                point_normalizer=dataset.normalizer,
                 partial_points_source=partial_points_source,
                 point_translation_normalization=point_translation_normalization,
             )
@@ -145,6 +158,11 @@ def export_contact_predictions(args: argparse.Namespace) -> dict[str, Any]:
         "contact_checkpoint": args.contact_checkpoint.resolve().as_posix(),
         "backbone_checkpoint": backbone_checkpoint_path.resolve().as_posix(),
         "packed_root": args.packed_root.resolve().as_posix(),
+        "segmentation_cache_root": (
+            segmentation_cache_root.resolve().as_posix()
+            if segmentation_cache_root is not None
+            else None
+        ),
         "output_dir": output_dir.as_posix(),
         "split": str(args.split),
         "num_objects": int(args.num_objects),
@@ -169,6 +187,7 @@ def _export_one_sample(
     head: ContactMapHead,
     output_dir: Path,
     device: torch.device,
+    point_normalizer: Any,
     partial_points_source: str,
     point_translation_normalization: str,
 ) -> dict[str, Any]:
@@ -177,7 +196,6 @@ def _export_one_sample(
         key: value.unsqueeze(0) if isinstance(value, torch.Tensor) else value
         for key, value in sample.items()
     }
-    contact_points = batch["partial_points"]
     apply_partial_points_source(
         batch,
         args=argparse.Namespace(partial_points_source=partial_points_source),
@@ -189,7 +207,7 @@ def _export_one_sample(
                 point_translation_normalization=point_translation_normalization,
             ),
         )
-        contact_points = contact_points - batch["object_center_camera"].unsqueeze(1)
+    contact_points = batch["partial_points"]
     backbone_points = batch["partial_points"].to(device)
     contact_points = contact_points.to(device)
     with torch.inference_mode():
@@ -207,51 +225,40 @@ def _export_one_sample(
     logits = output.logits.squeeze(0).detach().cpu().numpy().astype(np.float32)
     target = sample["contact_target"].detach().cpu().numpy().astype(np.float32)
     distance = sample["contact_distance_m"].detach().cpu().numpy().astype(np.float32)
-    partial_camera = sample["partial_points_raw"].detach().cpu().numpy().astype(np.float32)
-    full_camera = sample["full_points_raw"].detach().cpu().numpy().astype(np.float32)
+    partial_camera = point_normalizer.denormalize_points(
+        sample["partial_points"].detach().cpu().numpy()
+    ).astype(np.float32)
     object_t_camera = sample["object_T_camera"].detach().cpu().numpy().astype(np.float32)
-    partial_object = _transform_points(object_t_camera, partial_camera)
-    full_object = sample["full_points_object"].detach().cpu().numpy().astype(np.float32)
+    partial_world = _transform_points(object_t_camera, partial_camera)
+    full_world = sample["full_points_object"].detach().cpu().numpy().astype(np.float32)
 
     paths = {
-        "partial_camera": output_dir / "scene_partial_points_camera.ply",
-        "full_camera": output_dir / "object_full_points_camera.ply",
-        "partial_object": output_dir / "scene_partial_points_object.ply",
-        "full_object": output_dir / "object_full_points_object.ply",
-        "gt_contact_camera": output_dir / "contact_gt_camera.ply",
-        "gt_contact_object": output_dir / "contact_gt_object.ply",
-        "pred_contact_camera": output_dir / "contact_pred_camera.ply",
-        "pred_contact_object": output_dir / "contact_pred_object.ply",
-        "abs_error_camera": output_dir / "contact_abs_error_camera.ply",
-        "abs_error_object": output_dir / "contact_abs_error_object.ply",
+        "partial_world": output_dir / "partial_points_world.ply",
+        "full_world": output_dir / "full_points_world.ply",
+        "gt_contact_world": output_dir / "contact_gt_world.ply",
+        "pred_contact_world": output_dir / "contact_pred_world.ply",
+        "abs_error_world": output_dir / "contact_abs_error_world.ply",
     }
     write_colored_point_cloud_ply(
-        paths["partial_camera"],
-        partial_camera,
-        _solid_colors(partial_camera.shape[0], PARTIAL_COLOR),
+        paths["partial_world"],
+        partial_world,
+        _solid_colors(partial_world.shape[0], PARTIAL_COLOR),
     )
     write_colored_point_cloud_ply(
-        paths["full_camera"],
-        full_camera,
-        _solid_colors(full_camera.shape[0], FULL_COLOR),
+        paths["full_world"],
+        full_world,
+        _solid_colors(full_world.shape[0], FULL_COLOR),
     )
     write_colored_point_cloud_ply(
-        paths["partial_object"],
-        partial_object,
-        _solid_colors(partial_object.shape[0], PARTIAL_COLOR),
+        paths["gt_contact_world"], partial_world, _heatmap_colors(target)
     )
     write_colored_point_cloud_ply(
-        paths["full_object"],
-        full_object,
-        _solid_colors(full_object.shape[0], FULL_COLOR),
+        paths["pred_contact_world"], partial_world, _heatmap_colors(scores)
     )
-    write_colored_point_cloud_ply(paths["gt_contact_camera"], partial_camera, _heatmap_colors(target))
-    write_colored_point_cloud_ply(paths["gt_contact_object"], partial_object, _heatmap_colors(target))
-    write_colored_point_cloud_ply(paths["pred_contact_camera"], partial_camera, _heatmap_colors(scores))
-    write_colored_point_cloud_ply(paths["pred_contact_object"], partial_object, _heatmap_colors(scores))
     abs_error = np.abs(scores - target)
-    write_colored_point_cloud_ply(paths["abs_error_camera"], partial_camera, _heatmap_colors(abs_error))
-    write_colored_point_cloud_ply(paths["abs_error_object"], partial_object, _heatmap_colors(abs_error))
+    write_colored_point_cloud_ply(
+        paths["abs_error_world"], partial_world, _heatmap_colors(abs_error)
+    )
 
     metrics = _contact_metrics(scores=scores, target=target, distance=distance)
     metadata = {
@@ -263,6 +270,7 @@ def _export_one_sample(
         "point_translation_normalization": point_translation_normalization,
         "backbone_point_count": int(backbone_points.shape[1]),
         "contact_point_count": int(contact_points.shape[1]),
+        "ply_frame": "gravity_aligned_world",
         "score_min": float(np.min(scores)) if scores.size else 0.0,
         "score_max": float(np.max(scores)) if scores.size else 0.0,
         "score_mean": float(np.mean(scores)) if scores.size else 0.0,
@@ -327,6 +335,39 @@ def _resolve_backbone_weights(
         if value in ("ema", "model"):
             return str(value)
     return "ema"
+
+
+def _resolve_segmentation_cache_root(
+    args: argparse.Namespace,
+    contact_checkpoint: dict[str, Any],
+    *,
+    partial_points_source: str,
+) -> Path | None:
+    if partial_points_source != "segmentation_cache":
+        if args.segmentation_cache_root is not None:
+            raise ValueError(
+                "--segmentation-cache-root can only be used with a "
+                "segmentation_cache contact checkpoint"
+            )
+        return None
+    cache_root = args.segmentation_cache_root
+    if cache_root is None:
+        checkpoint_args = contact_checkpoint.get("args", {})
+        stored = (
+            checkpoint_args.get("segmentation_cache_root")
+            if isinstance(checkpoint_args, dict)
+            else None
+        )
+        if stored is not None:
+            cache_root = Path(str(stored))
+    if cache_root is None:
+        raise ValueError(
+            "segmentation_cache contact checkpoint does not store a cache path; "
+            "pass --segmentation-cache-root"
+        )
+    if not cache_root.is_dir():
+        raise FileNotFoundError(f"segmentation cache does not exist: {cache_root}")
+    return cache_root
 
 
 def _checkpoint_contract(checkpoint: dict[str, Any], key: str) -> str:

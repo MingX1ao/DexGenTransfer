@@ -94,7 +94,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--grasp-pose-weight",
         type=float,
-        default=5.0,
+        default=1.0,
         help="Relative weight for wrist translation + MANO global orient diffusion noise loss.",
     )
     parser.add_argument(

@@ -56,6 +56,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mano-side", choices=("right", "left"), default="right")
     parser.add_argument("--dexgraspnet-root", type=Path, default=Path("data/githubRepo/DexGraspNet"))
     parser.add_argument("--skip-hand-meshes", action="store_true")
+    parser.add_argument(
+        "--skip-shadow-hand",
+        action="store_true",
+        help=(
+            "Skip the legacy DexGraspNet Shadow Hand comparison while retaining MANO. "
+            "Shadow Hand is always skipped for GRAB datasets."
+        ),
+    )
     parser.add_argument("--axis-length-m", type=float, default=0.06)
     parser.add_argument("--axis-points", type=int, default=32)
     parser.add_argument("--overwrite", action="store_true")
@@ -86,6 +94,8 @@ def export_wrist_scene_packed_v5(args: argparse.Namespace) -> dict[str, Any]:
     arrays = _load_arrays(packed_root / "arrays")
     rows = _read_metadata_rows(packed_root / "metadata.jsonl")
     normalizer = GraspDataNormalizer(**dict(dataset_meta["normalization"]))
+    source_dataset = str(dataset_meta.get("source_dataset", "DexGraspNet"))
+    is_grab = source_dataset.casefold() == "grab"
     mano_model = None
     shadow_builder = None
     if not bool(args.skip_hand_meshes):
@@ -95,6 +105,11 @@ def export_wrist_scene_packed_v5(args: argparse.Namespace) -> dict[str, Any]:
                 mano_side=str(args.mano_side),
             )
         )
+    if (
+        not bool(args.skip_hand_meshes)
+        and not bool(args.skip_shadow_hand)
+        and not is_grab
+    ):
         shadow_builder = ShadowHandMeshBuilder(args.dexgraspnet_root.resolve())
 
     selected_rows = _select_rows(
@@ -117,6 +132,7 @@ def export_wrist_scene_packed_v5(args: argparse.Namespace) -> dict[str, Any]:
             _export_one_sample(
                 arrays=arrays,
                 metadata_rows=rows,
+                dataset_meta=dataset_meta,
                 normalizer=normalizer,
                 mano_model=mano_model,
                 shadow_builder=shadow_builder,
@@ -135,6 +151,9 @@ def export_wrist_scene_packed_v5(args: argparse.Namespace) -> dict[str, Any]:
         "num_objects": int(args.num_objects),
         "grasps_per_object": int(args.grasps_per_object),
         "seed": int(args.seed),
+        "source_dataset": source_dataset,
+        "mano_exported": mano_model is not None,
+        "shadow_hand_exported": shadow_builder is not None,
         "frame": "wrist_camera",
         "records": records,
     }
@@ -146,6 +165,7 @@ def _export_one_sample(
     *,
     arrays: dict[str, np.ndarray],
     metadata_rows: list[dict[str, Any]],
+    dataset_meta: dict[str, Any],
     normalizer: GraspDataNormalizer,
     mano_model: ManoModel | None,
     shadow_builder: ShadowHandMeshBuilder | None,
@@ -294,8 +314,9 @@ def _export_one_sample(
         "object_code": str(row.get("object_code", "")),
         "grasp_index": int(row.get("grasp_index", arrays["grasp_index"][row_index])),
         "split": _split_name(arrays, row_index),
+        "source_dataset": str(dataset_meta.get("source_dataset", "DexGraspNet")),
         "frame": "wrist_camera",
-        "world_frame": "dexgraspnet_object_frame",
+        "world_frame": str(dataset_meta.get("world_frame", "dexgraspnet_object_frame")),
         "wrist_camera_origin_world": np.asarray(
             object_T_camera, dtype=np.float32
         )[:3, 3].astype(float).tolist(),

@@ -1,275 +1,62 @@
 # Grasp Generator
 
-Data-driven MANO-centered dexterous grasp generator for DexGraspNet-derived
-partial-view samples. The current mainline is:
+DexGraspNet-based dexterous grasp generation with MANO as the intermediate hand
+representation. The current workflow uses only the packed v7 world-scene
+dataset:
 
-1. Build packed arrays directly from raw DexGraspNet grasps and meshes.
-2. Train/use the MANO backbone from the packed arrays.
-3. Export MANO predictions for visual validation.
-4. Retarget generated MANO grasps to robot hands through embodiment-specific
-   libraries such as the Sharpa Wave retargeter.
+1. Build gravity-aligned world scenes from DexGraspNet.
+2. Train point segmentation and cache object-only partial clouds.
+3. Train the MANO grasp backbone.
+4. Train the contact-map head.
+5. Export predictions and optionally retarget them to a robot hand.
 
 ## Environment
 
+Create or update the environment:
+
 ```bash
 conda env create -f code/grasp_generator/env.yml
+# Existing environment:
+conda env update -f code/grasp_generator/env.yml --prune
 ```
 
 Run commands from the repository root:
 
 ```bash
 cd /data/home/wjh/Gripper-Hand-Adapter
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python ...
 ```
 
-Update an existing environment:
-
-```bash
-conda env update -f code/grasp_generator/env.yml --prune
-```
-
-MANO assets are expected under:
+MANO assets must exist at:
 
 ```text
 data/HandsAndObejects/mano/models/MANO_RIGHT.pkl
 data/HandsAndObejects/mano/models/MANO_LEFT.pkl
 ```
 
-## Build Packed V4
+The examples below use:
 
-`packed_v4` reads raw DexGraspNet grasp files and meshes, samples a
-wrist-camera/gripper frame with a per-sample offset distribution, retargets
-Shadow Hand poses to MANO, computes contact labels, and writes all training
-plus debug visualization arrays into one memmap dataset. This is the stable
-training format for the original gripper-frame model path.
-
-Before the full build, run the built-in smoke test. It writes a tiny v4 dataset
-and validates that the packed loader can read training, debug, and contact
-arrays:
-
-```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.mano_data_generation.build_dexgraspnet_mano_packed_v4 \
-  --smoke-test \
-  --dexgraspnet-root data/githubRepo/DexGraspNet \
-  --mano-asset-root data/HandsAndObejects/mano \
-  --output-root outputs/grasp_generator/grasp_generator_v4_smoke
+```text
+PACKED_ROOT=/mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7
+SEGMENTATION_CACHE=/mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v7
 ```
 
-```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.mano_data_generation.build_dexgraspnet_mano_packed_v4 \
-  --dexgraspnet-root data/githubRepo/DexGraspNet \
-  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_packed_v4 \
-  --mano-asset-root data/HandsAndObejects/mano \
-  --mano-side right \
-  --num-points 2048 \
-  --full-num-points 2048 \
-  --visibility-probe-points 4096 \
-  --wrist-axis x \
-  --camera-offset-min-m 0.06 \
-  --camera-offset-max-m 0.12 \
-  --view-jitter-deg 7.5 \
-  --surface-sample-count 4096 \
-  --contact-sigma-m 0.01 \
-  --contact-d-max-m 0.03 \
-  --contact-binary-threshold-m 0.005 \
-  --val-object-ratio 0.05 \
-  --split-seed 0 \
-  --seed 0 \
-  --num-workers 8 \
-  --gpu-ids 0,1,2,3,4,5,6,7 \
-  --chunk-size 256 \
-  --batch-size 32 \
-  --landmark-fit-steps 100 \
-  --skip-force-closure \
-  --overwrite
-```
+## Build Packed V7
 
-The generated dataset format is
-`grasp_generator_paired_mano_contact_packed_v4`. Training inputs and targets
-remain in the sampled gripper frame. Debug arrays include object-frame partial
-and full clouds, `object_T_gripper`, `gripper_T_wrist`, view sampling
-parameters, MANO object-frame parameters, and contact labels.
-
-## Build Packed V6 Wrist Scene
-
-`packed_v6` is the wrist-camera-frame scene format used to reduce the data
-contract gap with RoboDex runtime wrist-camera input. It samples a virtual
-wrist camera from the Shadow Hand wrist/back side, offsets that contact-pose
-camera away from the object to mimic a pre-contact wrist-camera view, adds a
-randomized table-like plane tangent to the object back side, samples the visible
-object plus plane scene with area-uniform probability, and stores scene inputs
-and MANO targets in a virtual OpenCV-style wrist camera frame (`+x` right, `+y`
-down, `+z` forward). The confirmed Shadow wrist approach axis for the current
-wrist-camera setup is `--wrist-axis z`. V6 can either retarget MANO from raw
-DexGraspNet or reuse object-frame MANO arrays from a packed v4 cache with
-`--mano-cache-packed-root`; wrist-camera scene sampling, dense object partial
-sampling, full object sampling, and contact labels are still regenerated.
-The cache path skips the slow Shadow-to-MANO fitting, but full builds can still
-be dominated by visible-scene sampling and point-to-MANO contact distance
-computation.
-`point_semantic.npy` is saved for segmentation/debug supervision; the raw scene
-input remains the unsegmented `partial_points` cloud. The builder stores raw
-camera-frame coordinates. Runtime-like training applies translation
-normalization in the dataloader by subtracting the bbox center of the
-object-only partial cloud; no scale normalization is applied.
+Packed v7 places each object-hand pair in a gravity-aligned world with `+z` up
+and the table at `z=0`. A randomized external side camera observes the scene
+independently of the wrist pose. The packed input contains the visible object
+and table scene, object-only partial and full point clouds, semantic labels,
+MANO targets, contact labels, transforms, and an object-level train/validation
+split.
 
 Run a smoke build first:
 
 ```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.mano_data_generation.build_dexgraspnet_mano_wrist_scene_packed_v5 \
-  --smoke-test \
-  --dexgraspnet-root data/githubRepo/DexGraspNet \
-  --mano-asset-root data/HandsAndObejects/mano \
-  --output-root outputs/grasp_generator/grasp_generator_v6_wrist_scene_smoke \
-  --scene-num-points 2048 \
-  --object-num-points 2048 \
-  --full-num-points 2048 \
-  --wrist-axis z \
-  --wrist-camera-p -0.045 0.0 0.105 \
-  --mano-cache-packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_packed_v4 \
-  --camera-offset-min-m 0.08 \
-  --camera-offset-max-m 0.10 \
-  --camera-position-jitter-m 0.005 \
-  --view-jitter-deg 5.0 \
-  --roll-jitter-deg 15.0 \
-  --plane-size-min-m 0.12 \
-  --plane-size-max-m 0.18
-```
-
-Full build example:
-
-```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.mano_data_generation.build_dexgraspnet_mano_wrist_scene_packed_v5 \
-  --dexgraspnet-root data/githubRepo/DexGraspNet \
-  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_wrist_scene_packed_v6 \
-  --mano-asset-root data/HandsAndObejects/mano \
-  --mano-side right \
-  --scene-num-points 8192 \
-  --object-num-points 2048 \
-  --full-num-points 2048 \
-  --visibility-candidate-multiplier 32 \
-  --visibility-image-resolution 192 \
-  --wrist-axis z \
-  --wrist-camera-p -0.045 0.0 0.105 \
-  --mano-cache-packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_packed_v4 \
-  --camera-offset-min-m 0.25 \
-  --camera-offset-max-m 0.30 \
-  --camera-position-jitter-m 0.005 \
-  --view-jitter-deg 5.0 \
-  --roll-jitter-deg 5.0 \
-  --plane-offset-m 0.0 \
-  --surface-sample-count 4096 \
-  --contact-sigma-m 0.01 \
-  --contact-d-max-m 0.03 \
-  --contact-binary-threshold-m 0.005 \
-  --val-object-ratio 0.05 \
-  --split-seed 0 \
-  --seed 0 \
-  --num-workers 8 \
-  --gpu-ids 0,1,2,3,4,5,6,7 \
-  --chunk-size 256 \
-  --batch-size 32 \
-  --landmark-fit-steps 100 \
-  --skip-force-closure \
-  --overwrite
-```
-
-The generated dataset format is
-`grasp_generator_paired_mano_wrist_scene_contact_packed_v6`. The core training
-arrays are still `partial_points`, `full_points`, `grasp_target`,
-`contact_target`, `contact_distance_m`, and `contact_binary`, but their point
-frame is `virtual_wrist_camera_opencv`: `+x` right, `+y` down, `+z` forward,
-matching the runtime RGB-D back-projection convention. Debug arrays include
-`scene_points_object`, `object_partial_points_camera`, `full_points_object`,
-`camera_T_object`, `object_T_camera`, `wrist_T_camera`,
-`object_partial_center_camera`, `full_object_center_camera`, plane metadata,
-MANO object-frame parameters, and `point_semantic`. `camera_offset_m` is a
-pre-contact standoff: positive values move the contact wrist-camera pose away
-from the object along the wrist-to-object approach axis.
-
-Datasets built before the OpenCV camera-frame change used an older virtual
-camera convention and should be rebuilt before training new runtime-like
-checkpoints.
-
-`--scene-num-points` controls the area-uniform visible clutter scene. Keep this
-sampling mode aligned with runtime. `--object-num-points` controls the dense
-visible object-only partial cloud used by the oracle ablation and the MANO
-retargeting input; it is sampled directly from the visible object surface rather
-than by filtering and repeating object points from the clutter scene.
-
-The recommended runtime-like training contract is translation-only object
-centering:
-
-```text
-center = bbox_center(object_partial_points_camera)
-partial_points_train = partial_points_camera - center
-object_partial_points_train = object_partial_points_camera - center
-full_points_train = full_points_camera - center
-wrist_translation_train = wrist_translation_camera - center
-```
-
-Use the same center for partial and full clouds. The full cloud is intentionally
-not re-centered by its own bbox; it remains in the coordinate frame defined by
-the visible object-only partial cloud, which is the only center available at
-runtime after segmentation.
-
-Export collected v5/v6 samples as wrist-camera-frame PLY files:
-
-```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.debug.export_wrist_scene_packed_v5 \
-  --packed-root outputs/grasp_generator/grasp_generator_v6_wrist_scene_smoke \
-  --output-dir outputs/grasp_generator/wrist_scene_packed_v6_debug \
-  --mano-asset-root data/HandsAndObejects/mano \
-  --dexgraspnet-root data/githubRepo/DexGraspNet \
-  --split all \
-  --start-index 0 \
-  --max-samples 16 \
-  --overwrite
-```
-
-Each sample directory contains `scene_points_camera_semantic.ply`,
-`object_points_camera.ply`, `table_points_camera.ply`,
-`contact_target_camera.ply`, `contact_object_only_camera.ply`,
-`full_object_camera.ply`, `object_partial_points_camera.ply`,
-`mano_gt_camera.ply`, `shadow_hand_camera.ply`, camera/object axis PLYs,
-`plane_normal_camera.ply`, and `metadata.json`. The top-level
-`debug_manifest.json` records export settings and per-sample object/table
-ratios, contact statistics, and camera/plane metadata. Add
-`--skip-hand-meshes` when only scene point clouds are needed.
-
-## Build Packed V7 World Scene
-
-`packed_v7` keeps the v6 packed arrays, MANO retargeting, contact labels,
-normalization, split logic, and training contract unchanged, but places every
-sample in a gravity-aligned world (`+z` up and table at `z=0`). The complete
-DexGraspNet object-hand pair is rigidly transformed so the wrist-to-object
-approach direction is approximately horizontal and the Shadow palm direction
-(local `-y`) faces approximately downward. A randomized external side camera
-observes the resulting world scene; it is independent of the wrist pose,
-samples camera azimuth, elevation, distance, target jitter, and roll, and keeps
-its forward direction at an acute angle to the palm direction.
-
-Run a smoke build first. Reusing a packed v4 MANO cache is recommended because
-it skips Shadow-to-MANO fitting without changing scene or contact generation:
-
-```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.mano_data_generation.build_dexgraspnet_mano_world_scene_packed_v7 \
   --smoke-test \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --mano-asset-root data/HandsAndObejects/mano \
-  --mano-cache-packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_packed_v4 \
   --output-root outputs/grasp_generator/grasp_generator_v7_world_scene_smoke \
   --wrist-axis z \
   --grasp-elevation-min-deg -15 \
@@ -284,17 +71,15 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --side-camera-palm-max-angle-deg 75
 ```
 
-Full build example:
+Full build:
 
 ```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.mano_data_generation.build_dexgraspnet_mano_world_scene_packed_v7 \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
   --mano-asset-root data/HandsAndObejects/mano \
   --mano-side right \
-  --mano-cache-packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_packed_v4 \
   --scene-num-points 8192 \
   --object-num-points 2048 \
   --full-num-points 2048 \
@@ -334,88 +119,141 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --overwrite
 ```
 
-The generated format is
-`grasp_generator_paired_mano_world_scene_contact_packed_v7`. Core arrays remain
-camera-frame values with the same shapes as v6, so the existing packed loader
-and training command can use v7 directly. For backward-compatible debug tools,
-v7 arrays whose names end in `_object` contain values in the placed world
-frame. Each metadata row records `world_T_dexgraspnet_object` explicitly.
+The output format is
+`grasp_generator_paired_mano_world_scene_contact_packed_v7`. Core training
+points and targets are camera-frame values. Arrays ending in `_object` use the
+placed world frame, and each metadata row records
 
-Export smoke samples, including the world scene, camera frustum, MANO mesh, and
-Shadow Hand mesh, with the existing exporter:
+`world_T_dexgraspnet_object`.
+
+### Build GRAB Post-training Data
+
+GRAB can be converted to the same packed v7 contract without unpacking its
+per-subject zip archives. The converter selects temporally separated frames
+with right-hand object contact, consumes GRAB's MANO pose directly, converts
+the ContactDB meshes from millimeters to meters, and keeps GRAB's original
+world frame without recentering or gravity-alignment. Each object mesh is
+transformed by its frame-specific GRAB rigid pose, while MANO uses GRAB's
+world-frame `global_orient` and `transl` directly. The synthetic table is an
+XY plane with normal `+Z` at the transformed object's minimum world `z`.
+
+Run an object-balanced smoke build first. `--smoke-objects` controls the number
+of distinct objects and `--smoke-grasps-per-object` controls the number of
+grasps retained for each object. Smoke mode uses reduced point counts and
+checks camera inverses, scene/camera point transforms, MANO wrist alignment,
+the unchanged GRAB MANO translation, and the XY support-plane contract:
 
 ```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.mano_data_generation.build_grab_mano_world_scene_packed_v7 \
+  --smoke-test \
+  --smoke-objects 4 \
+  --smoke-grasps-per-object 2 \
+  --grab-root data/githubRepo/GRAB \
+  --mano-asset-root data/HandsAndObejects/mano \
+  --output-root outputs/grasp_generator/grab_mano_world_v7_smoke
+```
+
+Visualize the smoke output before starting a full build:
+
+```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.export_wrist_scene_packed_v5 \
-  --packed-root outputs/grasp_generator/grasp_generator_v7_world_scene_smoke \
-  --output-dir outputs/grasp_generator/world_scene_packed_v7_debug \
+  --packed-root outputs/grasp_generator/grab_mano_world_v7_smoke \
+  --output-dir outputs/grasp_generator/grab_mano_world_v7_smoke_debug \
   --mano-asset-root data/HandsAndObejects/mano \
-  --dexgraspnet-root data/githubRepo/DexGraspNet \
   --split all \
-  --start-index 0 \
-  --max-samples 16 \
+  --num-objects 4 \
+  --grasps-per-object 2 \
   --overwrite
 ```
 
-## Train MANO Backbone
-
-Preferred full training command:
+After confirming the smoke visualization, run the full build:
 
 ```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
-OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
-  -m grasp_generator.scripts.train.train_grasp_generator \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_wrist_scene_packed_v6 \
-  --segmentation-cache-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v6 \
-  --output-root outputs/grasp_generator/train_grasp_generator_packed \
-  --batch-size 128 \
-  --num-workers 8 \
-  --epochs 200 \
-  --partial-points-source segmentation_cache \
-  --point-translation-normalization object_partial_bbox \
-  --seed 0
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.mano_data_generation.build_grab_mano_world_scene_packed_v7 \
+  --grab-root data/githubRepo/GRAB \
+  --output-root outputs/grasp_generator/grab_mano_world_scene_packed_v7 \
+  --mano-asset-root data/HandsAndObejects/mano \
+  --frames-per-sequence 4 \
+  --min-right-contact-vertices 8 \
+  --scene-num-points 8192 \
+  --object-num-points 2048 \
+  --full-num-points 2048 \
+  --overwrite
 ```
 
-Use `--amp-dtype none` for full-precision debugging. Rank 0 writes checkpoints,
-metrics, and summaries.
+The default split holds out GRAB subjects rather than objects, preserving
+object coverage while preventing near-identical motion frames from leaking
+between train and validation. `hand_target` is a zero compatibility field;
+the grasp generator trains on the native 51D MANO `grasp_target`. Existing
+GRAB packed output created before this native-world-frame change must be
+rebuilt; the generator does not update packed arrays in place.
 
-For scene-input ablations, train the MANO backbone with raw clutter scene points
-instead of oracle object-only points:
+Frame extraction detects stable grasp intervals instead of ranking isolated
+frames by contact count. A frame is stable when right-hand contact persists in
+a centered temporal window and the hand-to-object relative translation and
+rotation speeds remain below their thresholds. Nearby stable runs are merged,
+their boundaries are trimmed, and one minimum-motion representative is chosen
+per interval. Defaults at GRAB's 120 FPS are:
+
+```text
+--stable-window-frames 24
+--min-stable-region-frames 24
+--stable-boundary-trim-frames 6
+--stable-region-merge-gap-frames 12
+--min-contact-window-ratio 0.8
+--max-relative-translation-speed-m-s 0.10
+--max-relative-rotation-speed-rad-s 1.5
+--frames-per-sequence 4
+```
+
+Each `metadata.jsonl` row records the selected stable interval, its duration,
+contact-window ratio, and relative translation/rotation speeds. These fields
+are intended for tuning the thresholds when a selected frame looks wrong.
+
+Inspect GRAB samples (the exporter detects GRAB and includes MANO but not the
+legacy DexGraspNet Shadow Hand):
 
 ```bash
---partial-points-source scene
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.debug.export_wrist_scene_packed_v5 \
+  --packed-root outputs/grasp_generator/grab_mano_world_scene_packed_v7 \
+  --output-dir outputs/grasp_generator/grab_mano_world_scene_packed_v7_debug \
+  --mano-asset-root data/HandsAndObejects/mano \
+  --split val \
+  --num-objects 16 \
+  --grasps-per-object 2 \
+  --seed 0 \
+  --overwrite
 ```
 
-When `--point-translation-normalization object_partial_bbox` is enabled, both
-scene and object inputs are translated by the bbox center of
-`object_partial_points_camera`. The checkpoint records this contract so runtime
-can subtract the segmentation-derived object center before inference and add it
-back to the predicted wrist translation.
-
-For the posterior-leakage ablation, remove GT grasp conditioning from the
-posterior encoder while keeping the rest of the training path unchanged:
+Inspect the packed scene:
 
 ```bash
---posterior-conditioning full_feature_only
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.debug.export_wrist_scene_packed_v5 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
+  --output-dir outputs/grasp_generator/world_scene_packed_v7_debug \
+  --mano-asset-root data/HandsAndObejects/mano \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --split val \
+  --num-objects 16 \
+  --grasps-per-object 2 \
+  --seed 0 \
+  --overwrite
 ```
-
-`grasp_generator.scripts.train.train_grasp_generator` supports packed v4 and
-packed v5/v6. The runtime-like v6 path should use object-only partial points and
-translation normalization.
 
 ## Point Segmentation
 
-Packed v5/v6 stores clutter scene partial points plus per-point semantics in
-`point_semantic.npy` (`1` object, `2` table/background). Train the PointNet++
-segmentation baseline before using predicted object-only partial points for the
-MANO backbone:
+Train PointNet++ to separate object points (`1`) from table/background points
+(`2`) in the v7 scene:
 
 ```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
 OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   -m grasp_generator.scripts.train.train_point_segmentation \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_wrist_scene_packed_v6 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
   --output-root outputs/grasp_generator/train_point_segmentation \
   --batch-size 128 \
   --num-workers 8 \
@@ -429,81 +267,95 @@ OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   --seed 0
 ```
 
-`--positive-weight` upweights object points for BCE because object points are a
-minority in clutter scenes. Rank 0 writes `metrics.jsonl`, `latest.pt`,
-`best.pt`, and periodic checkpoints. The selection metric is `val_iou`.
-
-Export segmentation predictions and the fixed-size repeated/FPS object partial
-cloud used by the downstream backbone:
+Cache fixed-size object-only partial clouds for backbone training:
 
 ```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
+OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
+  -m grasp_generator.scripts.datasets.cache_point_segmentation_predictions \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
+  --checkpoint outputs/grasp_generator/train_point_segmentation/<run_id>/best.pt \
+  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v7 \
+  --threshold 0.5 \
+  --point-count 2048 \
+  --batch-size 32 \
+  --num-workers 8 \
+  --amp-dtype bf16
+```
+
+Visualize cached partial points and their aligned contact targets as PLY files:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.debug.export_segmentation_cache_ply \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
+  --segmentation-cache-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v7 \
+  --output-dir outputs/grasp_generator/segmentation_cache_v7_debug \
+  --split val \
+  --num-objects 16 \
+  --grasps-per-object 2 \
+  --seed 0 \
+  --overwrite
+```
+
+Each sample directory contains the original scene cloud, cached object-only
+cloud, a combined comparison, and aligned contact target, binary, and distance
+heatmaps. The cache must contain `source_indices.npy`.
+
+Export segmentation predictions:
+
+```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.export_point_segmentation_predictions \
   --checkpoint outputs/grasp_generator/train_point_segmentation/<run_id>/best.pt \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_wrist_scene_packed_v6 \
-  --output-dir outputs/grasp_generator/point_segmentation_debug \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
+  --output-dir outputs/grasp_generator/point_segmentation_v7_debug \
   --split val \
-  --start-index 0 \
-  --max-samples 16 \
+  --num-objects 4 \
+  --grasps-per-object 4 \
+  --seed 0 \
   --threshold 0.5 \
   --resample-points 2048 \
   --device cuda:0 \
   --overwrite
 ```
 
-Each sample directory contains `scene_gt_object_mask.ply`,
-`scene_pred_object_mask.ply`, `scene_object_probability.ply`,
-`oracle_object_partial.ply`, `pred_object_partial_resampled.ply`, and
-`metadata.json`. The resampler selects predicted object points, repeats when
-fewer than `--resample-points` are available, and uses FPS when there are more.
+## Train MANO Backbone
 
-## Contact Map Head
-
-The contact-map branch starts from a trained MANO backbone checkpoint and keeps
-the backbone frozen. The contact head conditions on the partial-cloud backbone
-feature and prior latent mean (`prior_mu`), then predicts a soft contact heatmap
-on the input partial object points.
-
-Contact arrays are built directly into packed v4 and packed v5/v6:
-
-- `contact_target.npy`: soft label
-  `exp(-(distance_m**2 / sigma_m**2))`, zeroed beyond `d_max_m`.
-- `contact_distance_m.npy`: nearest raw gripper-frame distance from each
-  partial point to GT MANO full-mesh surface samples.
-- `contact_binary.npy`: metric label using `--binary-threshold-m`; not the
-  primary training target.
-- `split_id.npy`: object-level train/val split. Each `object_code` appears in
-  only one split.
-
-Audit the generated contact labels and optionally export colored PLYs:
+The runtime-like contract uses the cached object-only partial cloud and
+translation-only centering. The partial and full clouds share the bounding-box
+center of the visible object partial cloud; scale is unchanged.
 
 ```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.debug.audit_packed_mano_contact \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_wrist_scene_packed_v6 \
-  --output-dir outputs/grasp_generator/contact_target_audit \
-  --split val \
-  --start-index 0 \
-  --max-samples 256 \
-  --export-samples 16 \
-  --overwrite
+OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
+  -m grasp_generator.scripts.train.train_grasp_generator \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
+  --segmentation-cache-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v7 \
+  --output-root outputs/grasp_generator/train_grasp_generator_packed \
+  --batch-size 128 \
+  --num-workers 8 \
+  --epochs 200 \
+  --partial-points-source segmentation_cache \
+  --point-translation-normalization object_partial_bbox \
+  --seed 0
 ```
 
-Train the contact head from the current MANO backbone initialization. The
-preferred full run uses `torchrun`; the script infers distributed mode from
-`WORLD_SIZE`, wraps only the contact head in DDP, and keeps the MANO backbone
-frozen on each rank. By default `--point-translation-normalization auto`
-inherits the backbone checkpoint contract, so object-centered v6 backbones and
-contact heads use the same translated point frame:
+The checkpoint records the input and centering contract. Runtime inference must
+subtract the segmentation-derived center before inference and add it back to
+the predicted wrist translation.
+
+## Train Contact Head
+
+The contact head uses a frozen trained MANO backbone and predicts a soft
+contact heatmap on the same cached partial object points consumed by the
+backbone. The cache must be generated with the current cache script so that
+`source_indices.npy` is available to align the per-point contact targets.
 
 ```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
 OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   -m grasp_generator.scripts.train.train_contact_head \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_wrist_scene_packed_v6 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
   --backbone-checkpoint outputs/grasp_generator/train_grasp_generator_packed/<run_id>/best.pt \
+  --segmentation-cache-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v7 \
   --output-root outputs/grasp_generator/train_contact_head \
   --epochs 20 \
   --batch-size 64 \
@@ -513,134 +365,78 @@ OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   --weight-decay 1e-4 \
   --positive-weight-alpha 10.0 \
   --mse-weight 0.25 \
+  --partial-points-source segmentation_cache \
+  --point-translation-normalization object_partial_bbox \
   --amp-dtype bf16 \
   --seed 0
 ```
 
-Use `--amp-dtype none` for full-precision debugging. Use `--device cpu` only
-for small smoke tests; full contact-head training should use CUDA because it
-still runs the frozen PointNet++ backbone on every batch. For a single-GPU
-debug run, use the same module with plain Python and `--device cuda:0`.
-Rank 0 writes checkpoints, metrics, and summaries.
-
-Export contact-head predictions for visual debugging. The script loads the
-contact checkpoint, resolves the frozen MANO backbone checkpoint recorded in
-that checkpoint, runs inference from partial points to contact scores, and
-writes GT, prediction, and absolute-error heatmaps:
+Audit v7 contact labels:
 
 ```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.debug.audit_packed_mano_contact \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
+  --output-dir outputs/grasp_generator/contact_target_v7_audit \
+  --split val \
+  --num-objects 16 \
+  --grasps-per-object 16 \
+  --seed 0 \
+  --export-samples 16 \
+  --overwrite
+```
+
+## Prediction Exports
+
+Export contact-head predictions:
+
+```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.export_contact_head_predictions \
   --contact-checkpoint outputs/grasp_generator/train_contact_head/<run_id>/best.pt \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_wrist_scene_packed_v6 \
-  --output-dir outputs/grasp_generator/contact_head_prediction_debug \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
+  --output-dir outputs/grasp_generator/contact_head_v7_debug \
   --split val \
-  --start-index 0 \
-  --max-samples 16 \
+  --num-objects 16 \
+  --grasps-per-object 2 \
+  --seed 0 \
   --device cuda:0 \
   --overwrite
 ```
 
-Each sample directory contains gripper-frame and object-frame partial/full point
-clouds, `contact_gt_*.ply`, `contact_pred_*.ply`,
-`contact_abs_error_*.ply`, and `metadata.json`. The top-level
-`debug_manifest.json` records checkpoint paths, export settings, and per-sample
-metrics. Pass `--backbone-checkpoint` only when the contact checkpoint does not
-record the intended MANO backbone.
-
-## Visual Checks
-
-Export grasp and contact predictions for validation. Each sample directory contains the
-object-frame PLYs `contact_abs_error_object`, `contact_gt_object`,
-`contact_pred_object`, `mano_gt_object`, `mano_posterior_object`,
-`mano_prior_object`, and `object_partial_points_object`. Passing `--hand-type`
-also exports `<hand>_prior_object` and `refined_<hand>_prior_object`.
-
-Use checkpoints trained with the current 51D target schema
-`grasp_pose(6) + hand_pose(45)`, where `grasp_pose` is
-`wrist_translation(3) + mano_orient(3)` in gripper frame. Older 57D
-`wrist_se3 + mano_pose` checkpoints are not compatible with this export script.
+Export complete grasp and contact predictions:
 
 ```bash
-cd /data/home/wjh/Gripper-Hand-Adapter
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.export_grasp_generator_predictions \
   --checkpoint outputs/grasp_generator/train_grasp_generator_packed/<run_id>/best.pt \
   --contact-checkpoint outputs/grasp_generator/train_contact_head/<run_id>/best.pt \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_wrist_scene_packed_v6 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
   --mano-asset-root data/HandsAndObejects/mano \
-  --output-dir outputs/grasp_generator/prediction_debug_export \
-  --start-index 0 \
-  --max-samples 16 \
+  --output-dir outputs/grasp_generator/prediction_v7_debug \
+  --split val \
+  --num-objects 4 \
+  --grasps-per-object 4 \
+  --seed 0 \
   --diffusion-steps 100 \
   --device cuda:0 \
   --overwrite
 ```
 
-To also retarget and contact-refine the prior MANO prediction, add a registered hand:
+All debug exporters select distinct objects and then distinct grasps per object
+within the requested split. Selection is without replacement and reproducible
+with `--seed`. Objects without enough grasps are excluded.
 
-```bash
---hand-type sharpa
-```
-
-## Robot Hand Retargeting
-
-The current embodiment path is library-based rather than an end-to-end robot
-joint generator. MANO predictions are first retargeted to a robot hand as a
-coarse pose, then later refined by contact-map optimization or another residual
-method.
-
-The 45D MANO `hand_pose` vector uses 15 local axis-angle joint blocks in the
-SMPL-X MANO order below. This order is a fixed contract for all future
-MANO-to-hand mappings:
-
-```text
-block  dims   semantic joint
-0      00-02  index MCP
-1      03-05  index PIP
-2      06-08  index DIP
-3      09-11  middle MCP
-4      12-14  middle PIP
-5      15-17  middle DIP
-6      18-20  pinky MCP
-7      21-23  pinky PIP
-8      24-26  pinky DIP
-9      27-29  ring MCP
-10     30-32  ring PIP
-11     33-35  ring DIP
-12     36-38  thumb CMC
-13     39-41  thumb MCP
-14     42-44  thumb IP
-```
-
-In short: `index, middle, pinky, ring, thumb`. Do not assume ring and pinky are
-adjacent in anatomical order inside the MANO vector.
-
-Sharpa Wave right hand assets are organized under:
-
-```text
-data/HandsAndObejects/hands/right_sharpa_wave/
-```
-
-Basic library usage:
-
-```python
-from grasp_generator.retargeting import (
-    ManoToRobotRetargetConfig,
-    ManoToRobotRetargeter,
-    create_sharpa_wave_right_spec,
-)
-
-retargeter = ManoToRobotRetargeter(
-    robot_spec=create_sharpa_wave_right_spec(),
-    config=ManoToRobotRetargetConfig(device="cuda:0", landmark_fit_steps=300),
-)
-```
+Add `--hand-type sharpa` to the complete prediction export to also retarget and
+contact-refine the prior MANO prediction. Sharpa Wave assets are expected under
+`data/HandsAndObejects/hands/right_sharpa_wave/`.
 
 ## Notes
 
-- The backbone predicts gripper-frame MANO wrist-joint translation and MANO
-  pose. Robot hand heads are post-MANO embodiment adapters.
-- Current point-cloud encoder is pure PyTorch PointNet++, so CUDA is strongly
-  recommended for prediction export and training.
+- The current target is 51D: `grasp_pose(6) + hand_pose(45)`, where
+  `grasp_pose` contains wrist translation and MANO orientation.
+- The MANO 45D joint order is `index, middle, pinky, ring, thumb`, with three
+  local axis-angle joints per finger.
+- Use CUDA for training and prediction exports; the point-cloud encoder is a
+  pure PyTorch PointNet++ implementation.
+- Use `--amp-dtype none` for full-precision diagnostics.

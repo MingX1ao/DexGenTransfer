@@ -92,13 +92,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--partial-points-source",
-        choices=("auto", "scene", "object"),
+        choices=("auto", "scene", "object", "segmentation_cache"),
         default="auto",
         help=(
-            "Frozen-backbone input source. The contact head always predicts on the "
-            "packed scene partial_points so its output matches scene contact targets. "
+            "Input source for both the frozen backbone and contact head. "
+            "segmentation_cache reads offline points and their aligned contact targets; "
             "auto follows the backbone checkpoint."
         ),
+    )
+    parser.add_argument(
+        "--segmentation-cache-root",
+        type=Path,
+        default=None,
+        help="Offline prediction cache required by --partial-points-source segmentation_cache.",
     )
     parser.add_argument("--no-progress", action="store_true")
     return parser
@@ -146,6 +152,10 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
         checkpoint,
         requested=str(args.partial_points_source),
     )
+    _validate_segmentation_cache_args(
+        source=partial_points_source,
+        cache_root=args.segmentation_cache_root,
+    )
     include_debug_fields = (
         point_translation_normalization == "object_partial_bbox"
         or partial_points_source == "object"
@@ -155,6 +165,7 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
         max_samples=args.max_samples,
         include_contact_fields=True,
         include_debug_fields=include_debug_fields,
+        segmentation_cache_root=args.segmentation_cache_root,
         split="train",
     )
     val_dataset = PackedDexGraspNetManoDataset(
@@ -162,6 +173,7 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
         max_samples=args.max_samples,
         include_contact_fields=True,
         include_debug_fields=include_debug_fields,
+        segmentation_cache_root=args.segmentation_cache_root,
         split="val",
     )
     train_sampler = None
@@ -375,7 +387,6 @@ def _run_epoch(
     context = torch.enable_grad() if train else torch.no_grad()
     with context:
         for batch in iterator:
-            contact_points = batch["partial_points"]
             apply_partial_points_source(
                 batch,
                 args=argparse.Namespace(partial_points_source=partial_points_source),
@@ -387,7 +398,7 @@ def _run_epoch(
                         point_translation_normalization=point_translation_normalization,
                     ),
                 )
-                contact_points = contact_points - batch["object_center_camera"].unsqueeze(1)
+            contact_points = batch["partial_points"]
             backbone_points = batch["partial_points"].to(device, non_blocking=True)
             contact_points = contact_points.to(device, non_blocking=True)
             target = batch["contact_target"].to(device, non_blocking=True)
@@ -513,10 +524,12 @@ def _resolve_point_translation_normalization(checkpoint: dict[str, Any], *, requ
 
 
 def _resolve_partial_points_source(checkpoint: dict[str, Any], *, requested: str) -> str:
-    allowed = {"scene", "object"}
+    allowed = {"scene", "object", "segmentation_cache"}
     if requested != "auto":
         if requested not in allowed:
-            raise ValueError("partial_points_source must be auto, scene, or object")
+            raise ValueError(
+                "partial_points_source must be auto, scene, object, or segmentation_cache"
+            )
         return requested
     args = checkpoint.get("args", {})
     if isinstance(args, dict):
@@ -524,6 +537,24 @@ def _resolve_partial_points_source(checkpoint: dict[str, Any], *, requested: str
         if value in allowed:
             return str(value)
     return "scene"
+
+
+def _validate_segmentation_cache_args(*, source: str, cache_root: Path | None) -> None:
+    if source == "segmentation_cache":
+        if cache_root is None:
+            raise ValueError(
+                "--segmentation-cache-root is required when "
+                "--partial-points-source resolves to segmentation_cache"
+            )
+        if not cache_root.is_dir():
+            raise FileNotFoundError(
+                f"--segmentation-cache-root does not exist: {cache_root}"
+            )
+    elif cache_root is not None:
+        raise ValueError(
+            "--segmentation-cache-root requires --partial-points-source "
+            "segmentation_cache (explicitly or via auto)"
+        )
 
 
 def _make_checkpoint(

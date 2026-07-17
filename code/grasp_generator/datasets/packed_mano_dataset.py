@@ -293,7 +293,10 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
         if self.include_contact_fields:
             for key in CONTACT_FLOAT_KEYS:
                 if key in arrays:
-                    sample[key] = _float_tensor(arrays[key][row_index])
+                    values = arrays[key][row_index]
+                    if self.segmentation_cache_root is not None:
+                        values = values[cache_arrays["source_indices"][row_index]]
+                    sample[key] = _float_tensor(values)
         if self.include_semantic_fields:
             for key in SEMANTIC_INT_KEYS:
                 if key in arrays:
@@ -455,6 +458,15 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
         object_center = np.load(
             self.segmentation_cache_root / "object_center.npy", mmap_mode="r"
         )
+        source_indices = None
+        source_indices_path = self.segmentation_cache_root / "source_indices.npy"
+        if source_indices_path.is_file():
+            source_indices = np.load(source_indices_path, mmap_mode="r")
+        elif self.include_contact_fields:
+            raise FileNotFoundError(
+                "segmentation cache has no source_indices.npy; rebuild it before "
+                "training a contact head"
+            )
         if object_points.shape != (num_samples, point_count, 3):
             raise ValueError(f"invalid cached object_points shape: {object_points.shape}")
         if object_center.shape != (num_samples, 3):
@@ -463,6 +475,12 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
             "object_points": object_points,
             "object_center": object_center,
         }
+        if source_indices is not None:
+            if source_indices.shape != (num_samples, point_count):
+                raise ValueError(
+                    f"invalid cached source_indices shape: {source_indices.shape}"
+                )
+            self._segmentation_cache_arrays["source_indices"] = source_indices
         return self._segmentation_cache_arrays
 
 
