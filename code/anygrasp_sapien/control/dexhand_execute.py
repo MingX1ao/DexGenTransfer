@@ -24,6 +24,13 @@ class DexHandExecutionConfig:
     lift_steps: int = 50
     palm_offset_from_hand_root_m: float = 0.029
     lift_success_threshold_m: float = 0.025
+    pose_position_gain: float = 0.5
+    pose_rotation_gain: float = 0.5
+    max_position_step_m: float = 0.01
+    max_rotation_step_rad: float = np.deg2rad(1.0)
+    position_deadband_m: float = 5e-4
+    rotation_deadband_rad: float = np.deg2rad(0.5)
+    pose_target_hold_fraction: float = 0.2
 
 
 @dataclass(frozen=True)
@@ -119,6 +126,7 @@ def execute_refined_dexhand_grasp(
         start_hand=hand_qpos0,
         target_hand=hand_qpos0,
         steps=config.move_steps,
+        pose_config=config,
         controller_contract=contract,
         camera_names=camera_names,
         frames_by_camera=frames_by_camera,
@@ -147,6 +155,7 @@ def execute_refined_dexhand_grasp(
             start_hand=preshape_hand_qpos,
             target_hand=preshape_hand_qpos,
             steps=config.approach_steps,
+            pose_config=config,
             controller_contract=contract,
             camera_names=camera_names,
             frames_by_camera=frames_by_camera,
@@ -202,6 +211,7 @@ def execute_refined_dexhand_grasp(
             start_hand=contracted_hand_qpos,
             target_hand=contracted_hand_qpos,
             steps=config.lift_steps,
+            pose_config=config,
             controller_contract=contract,
             camera_names=camera_names,
             frames_by_camera=frames_by_camera,
@@ -371,6 +381,7 @@ def _run_pose_phase(
     start_hand,
     target_hand,
     steps,
+    pose_config,
     controller_contract,
     camera_names,
     frames_by_camera,
@@ -381,12 +392,36 @@ def _run_pose_phase(
     completed_steps = 0
     position_error_m = float("inf")
     rotation_error_rad = float("inf")
+    phase_start = _current_palm_world(env.unwrapped.agent)
+    _, initial_position_error_m, initial_rotation_error_rad = _pose_servo_delta(
+        env.unwrapped.agent, phase_start, target_palm_world
+    )
+    max_commanded_position_step_m = 0.0
+    max_commanded_rotation_step_rad = 0.0
+    trajectory_steps = max(
+        1, int(round(int(steps) * (1.0 - pose_config.pose_target_hold_fraction)))
+    )
     for step in range(int(steps)):
-        alpha = np.float32((step + 1) / max(int(steps), 1))
+        alpha = _smoothstep(min((step + 1) / trajectory_steps, 1.0))
         hand = start_hand + alpha * (target_hand - start_hand)
+        waypoint = _interpolate_pose(phase_start, target_palm_world, alpha)
         current = _current_palm_world(env.unwrapped.agent)
         raw_arm, position_error_m, rotation_error_rad = _pose_servo_delta(
-            env.unwrapped.agent, current, target_palm_world
+            env.unwrapped.agent,
+            current,
+            waypoint,
+            position_gain=pose_config.pose_position_gain,
+            rotation_gain=pose_config.pose_rotation_gain,
+            max_position_step_m=pose_config.max_position_step_m,
+            max_rotation_step_rad=pose_config.max_rotation_step_rad,
+            position_deadband_m=pose_config.position_deadband_m,
+            rotation_deadband_rad=pose_config.rotation_deadband_rad,
+        )
+        max_commanded_position_step_m = max(
+            max_commanded_position_step_m, float(np.linalg.norm(raw_arm[:3]))
+        )
+        max_commanded_rotation_step_rad = max(
+            max_commanded_rotation_step_rad, float(np.linalg.norm(raw_arm[3:]))
         )
         arm = _encode_normalized_controller_action(controller_contract.arm, raw_arm)
         action = _compose_action(controller_contract, arm, hand)
@@ -411,14 +446,35 @@ def _run_pose_phase(
             "requested_steps": int(steps),
             "completed_steps": completed_steps,
             "terminated_early": terminated_early,
+            "initial_position_error_m": initial_position_error_m,
+            "initial_rotation_error_deg": float(
+                np.rad2deg(initial_rotation_error_rad)
+            ),
             "final_position_error_m": position_error_m,
             "final_rotation_error_deg": float(np.rad2deg(rotation_error_rad)),
+            "max_commanded_position_step_m": max_commanded_position_step_m,
+            "max_commanded_rotation_step_deg": float(
+                np.rad2deg(max_commanded_rotation_step_rad)
+            ),
+            "trajectory_steps": trajectory_steps,
+            "target_hold_steps": int(steps) - trajectory_steps,
         }
     )
     return terminated_early
 
 
-def _pose_servo_delta(agent, current, target) -> tuple[np.ndarray, float, float]:
+def _pose_servo_delta(
+    agent,
+    current,
+    target,
+    *,
+    position_gain: float = 1.0,
+    rotation_gain: float = 1.0,
+    max_position_step_m: float | None = None,
+    max_rotation_step_rad: float | None = None,
+    position_deadband_m: float = 0.0,
+    rotation_deadband_rad: float = 0.0,
+) -> tuple[np.ndarray, float, float]:
     current = np.asarray(current, dtype=np.float32).reshape(4, 4)
     target = np.asarray(target, dtype=np.float32).reshape(4, 4)
     root = to_numpy(agent.robot.pose.to_transformation_matrix())[0].astype(np.float32)
@@ -427,14 +483,51 @@ def _pose_servo_delta(agent, current, target) -> tuple[np.ndarray, float, float]
     position_error_root = root[:3, :3].T @ position_error_world
     rotation_error_root = root[:3, :3].T @ rotation_error_world @ root[:3, :3]
     rotation_error = Rotation.from_matrix(rotation_error_root)
-    raw = np.concatenate(
-        [position_error_root, -rotation_error.as_rotvec()]
-    ).astype(np.float32)
+    position_command = position_error_root * np.float32(position_gain)
+    rotation_command = -rotation_error.as_rotvec() * float(rotation_gain)
+    position_command = _apply_deadband_and_norm_limit(
+        position_command, position_deadband_m, max_position_step_m
+    )
+    rotation_command = _apply_deadband_and_norm_limit(
+        rotation_command, rotation_deadband_rad, max_rotation_step_rad
+    )
+    raw = np.concatenate([position_command, rotation_command]).astype(np.float32)
     return (
         raw,
         float(np.linalg.norm(position_error_world)),
         float(rotation_error.magnitude()),
     )
+
+
+def _smoothstep(alpha: float) -> np.float32:
+    alpha = np.float32(np.clip(alpha, 0.0, 1.0))
+    return np.float32(alpha * alpha * (3.0 - 2.0 * alpha))
+
+
+def _interpolate_pose(start, target, alpha: float) -> np.ndarray:
+    start = np.asarray(start, dtype=np.float32).reshape(4, 4)
+    target = np.asarray(target, dtype=np.float32).reshape(4, 4)
+    alpha = float(np.clip(alpha, 0.0, 1.0))
+    interpolated = np.eye(4, dtype=np.float32)
+    interpolated[:3, 3] = start[:3, 3] + np.float32(alpha) * (
+        target[:3, 3] - start[:3, 3]
+    )
+    start_rotation = Rotation.from_matrix(start[:3, :3])
+    relative = start_rotation.inv() * Rotation.from_matrix(target[:3, :3])
+    interpolated[:3, :3] = (
+        start_rotation * Rotation.from_rotvec(alpha * relative.as_rotvec())
+    ).as_matrix().astype(np.float32)
+    return interpolated
+
+
+def _apply_deadband_and_norm_limit(vector, deadband, max_norm) -> np.ndarray:
+    vector = np.asarray(vector, dtype=np.float32).reshape(3)
+    norm = float(np.linalg.norm(vector))
+    if norm <= float(deadband):
+        return np.zeros(3, dtype=np.float32)
+    if max_norm is not None and norm > float(max_norm):
+        vector = vector * np.float32(float(max_norm) / norm)
+    return vector.astype(np.float32)
 
 
 def _encode_normalized_controller_action(controller, raw_action) -> np.ndarray:
@@ -550,6 +643,16 @@ def _validate_config(config):
         raise ValueError("preshape_fraction must be between 0 and 1")
     if not 0.0 <= config.contract_fraction <= 1.0:
         raise ValueError("contract_fraction must be between 0 and 1")
+    if not 0.0 < config.pose_position_gain <= 1.0:
+        raise ValueError("pose_position_gain must be in (0, 1]")
+    if not 0.0 < config.pose_rotation_gain <= 1.0:
+        raise ValueError("pose_rotation_gain must be in (0, 1]")
+    if config.max_position_step_m <= 0.0 or config.max_rotation_step_rad <= 0.0:
+        raise ValueError("pose command step limits must be positive")
+    if config.position_deadband_m < 0.0 or config.rotation_deadband_rad < 0.0:
+        raise ValueError("pose command deadbands must be non-negative")
+    if not 0.0 <= config.pose_target_hold_fraction < 1.0:
+        raise ValueError("pose_target_hold_fraction must be in [0, 1)")
     for name in ("move_steps", "preshape_steps", "approach_steps", "close_steps", "settle_steps", "contract_steps", "lift_steps"):
         if int(getattr(config, name)) <= 0:
             raise ValueError(f"{name} must be positive")

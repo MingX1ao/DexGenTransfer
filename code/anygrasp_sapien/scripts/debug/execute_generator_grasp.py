@@ -179,19 +179,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pregrasp-distance-m", type=float, default=0.12)
     parser.add_argument("--lift-height-m", type=float, default=0.20)
     parser.add_argument("--preshape-fraction", type=float, default=0.5)
-    parser.add_argument("--move-steps", type=int, default=50)
+    parser.add_argument("--move-steps", type=int, default=200)
     parser.add_argument("--preshape-steps", type=int, default=30)
-    parser.add_argument("--approach-steps", type=int, default=50)
+    parser.add_argument("--approach-steps", type=int, default=80)
     parser.add_argument("--close-steps", type=int, default=40)
     parser.add_argument("--settle-steps", type=int, default=20)
     parser.add_argument(
         "--contract-fraction",
         type=float,
-        default=0.2,
+        default=0.3,
         help="Move hand joints this fraction farther toward their closed (upper) limits after closing.",
     )
     parser.add_argument("--contract-steps", type=int, default=20)
-    parser.add_argument("--lift-steps", type=int, default=50)
+    parser.add_argument("--lift-steps", type=int, default=100)
+    parser.add_argument("--pose-position-gain", type=float, default=0.5)
+    parser.add_argument("--pose-rotation-gain", type=float, default=0.5)
+    parser.add_argument("--max-position-step-m", type=float, default=0.01)
+    parser.add_argument("--max-rotation-step-deg", type=float, default=1.0)
+    parser.add_argument("--position-deadband-m", type=float, default=5e-4)
+    parser.add_argument("--rotation-deadband-deg", type=float, default=0.5)
     parser.add_argument(
         "--max-episode-steps",
         type=int,
@@ -320,6 +326,12 @@ def main() -> None:
                         contract_fraction=args.contract_fraction,
                         contract_steps=args.contract_steps,
                         lift_steps=args.lift_steps,
+                        pose_position_gain=args.pose_position_gain,
+                        pose_rotation_gain=args.pose_rotation_gain,
+                        max_position_step_m=args.max_position_step_m,
+                        max_rotation_step_rad=np.deg2rad(args.max_rotation_step_deg),
+                        position_deadband_m=args.position_deadband_m,
+                        rotation_deadband_rad=np.deg2rad(args.rotation_deadband_deg),
                     ),
                 )
             except Exception as exc:
@@ -441,6 +453,12 @@ def main() -> None:
                 "contract_fraction": float(args.contract_fraction),
                 "contract_steps": int(args.contract_steps),
                 "lift_steps": int(args.lift_steps),
+                "pose_position_gain": float(args.pose_position_gain),
+                "pose_rotation_gain": float(args.pose_rotation_gain),
+                "max_position_step_m": float(args.max_position_step_m),
+                "max_rotation_step_deg": float(args.max_rotation_step_deg),
+                "position_deadband_m": float(args.position_deadband_m),
+                "rotation_deadband_deg": float(args.rotation_deadband_deg),
             },
         }
         save_rgbd_images(frame, output_dir, summary)
