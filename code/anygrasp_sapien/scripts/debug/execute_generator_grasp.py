@@ -151,7 +151,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--diffusion-steps", type=int, default=100)
     parser.add_argument("--retarget-landmark-fit-steps", type=int, default=75)
-    parser.add_argument("--refine-steps", type=int, default=20)
+    parser.add_argument("--refine-steps", type=int, default=0)
     parser.add_argument("--refine-contact-normal-weight", type=float, default=1e-2)
     parser.add_argument(
         "--num-points",
@@ -171,10 +171,7 @@ def parse_args() -> argparse.Namespace:
         help="Discard side-camera points beyond this depth.",
     )
     parser.add_argument("--device", default="auto")
-    parser.add_argument(
-        "--output-dir",
-        default="outputs/anygrasp_sapien/execute_generator_grasp_seed0_obj2",
-    )
+    parser.add_argument("--output-dir", default=None)
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--pregrasp-distance-m", type=float, default=0.12)
     parser.add_argument("--lift-height-m", type=float, default=0.20)
@@ -187,7 +184,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--contract-fraction",
         type=float,
-        default=0.3,
+        default=0.2,
         help="Move hand joints this fraction farther toward their closed (upper) limits after closing.",
     )
     parser.add_argument("--contract-steps", type=int, default=20)

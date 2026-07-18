@@ -102,12 +102,12 @@ ranges `x=[-0.10, 0.10]` and `y=[-0.22, -0.02]`. Use
   code/anygrasp_sapien/scripts/debug/execute_generator_grasp.py \
   --env-id SharpaPickSpecificSingleYCB-v1 \
   --hand-type sharpa_wave_right \
-  --obj-id 2 \
   --seed 0 \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260716_163642/best.pt \
   --contact-checkpoint outputs/grasp_generator/train_contact_head/20260717_102629/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260716_141341/best.pt \
-  --output-dir outputs/anygrasp_sapien/execute_generator_grasp_seed0_obj2
+  --output-dir outputs/anygrasp_sapien/execute_generator_grasp_seed0_obj2 \
+  --obj-id 2
 ```
 
 ```bash
@@ -115,13 +115,41 @@ ranges `x=[-0.10, 0.10]` and `y=[-0.22, -0.02]`. Use
   code/anygrasp_sapien/scripts/debug/execute_generator_grasp.py \
   --env-id AnyGraspDexGraspNetPick-v1 \
   --hand-type sharpa_wave_right \
-  --obj-id 0 \
   --seed 0 \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260716_163642/best.pt \
   --contact-checkpoint outputs/grasp_generator/train_contact_head/20260717_102629/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260716_141341/best.pt \
-  --output-dir outputs/anygrasp_sapien/execute_generator_grasp_dexgraspnet_obj0
+  --output-dir outputs/anygrasp_sapien/execute_generator_grasp_dexgraspnet_obj0 \
+  --obj-id 0
 ```
+
+To execute generator grasps for multiple objects, use
+`batch_execute_generator_grasps.py`. The batch wrapper adds `--execute`
+automatically, runs each object in a separate subprocess, and writes each
+object's outputs under `--output-root` together with `batch_summary.json`.
+Arguments after the standalone `--` are passed through to
+`execute_generator_grasp.py`.
+
+```bash
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/debug/batch_execute_generator_grasps.py \
+  --obj-id-start 1 \
+  --obj-id-end 73 \
+  --seed 0 \
+  --output-root outputs/anygrasp_sapien/batch_execute_generator_grasps \
+  --skip-existing \
+  --continue-on-error \
+  -- \
+  --env-id SharpaPickSpecificSingleYCB-v1 \
+  --hand-type sharpa_wave_right \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260716_163642/best.pt \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260717_102629/best.pt \
+  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260716_141341/best.pt
+```
+
+Use `--obj-ids 2 3 4` instead of `--obj-id-start`/`--obj-id-end` to run an
+explicit object list. Add `--dry-run` before the standalone `--` to inspect all
+generated commands without starting simulation.
 
 The existing `side_camera` is the sole policy point-cloud source; no additional
 simulator camera is created. It is placed at `[-0.45, -0.55, 0.45]` on the
