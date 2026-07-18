@@ -1,6 +1,6 @@
 # Grasp Generator Development Plan
 
-Status date: 2026-07-03.
+Status date: 2026-07-17.
 
 ## Goal
 
@@ -38,6 +38,160 @@ documented in `README.md`: `index, middle, pinky, ring, thumb`.
 The Sharpa Wave retargeting path now runs through semantic landmark fitting.
 Zero-step retargeting is useful only as a seed-mapping diagnostic; normal
 visualization and downstream use should keep landmark fitting enabled.
+
+## Highest-Priority Next Step: RoboDex Simulation Rollout Dataset
+
+The next mainline milestone is a new simulation-collected dataset that closes
+the coordinate-frame and arm-reachability gap between DexGraspNet training and
+RoboDex runtime. This work takes priority over adding an embodiment residual
+head or further contact refinement.
+
+### Fixed Decisions
+
+1. Treat the RoboDex simulation world as the canonical frame for both training
+   targets and runtime inference. Camera frames are observation frames only.
+2. Start from raw DexGraspNet object meshes and grasps after the cheap geometric
+   workspace/orientation filter. Do not use a GT grasp to define the camera or
+   canonicalize the scene.
+3. Load each retained object and grasp into a RoboDex environment based on
+   `code/anygrasp_sapien/scripts/debug/execute_generator_grasp.py`.
+4. Transform the DexGraspNet wrist/hand pose into the fixed RoboDex world and
+   solve the Panda arm IK targets needed for execution.
+5. Record observations from both `base_camera` and `side_camera`.
+6. Store three point-cloud variants for controlled ablation:
+   `base`, `side`, and `fused(base, side)`.
+7. Store all point clouds and grasp targets in the RoboDex world frame. MANO
+   local `hand_pose` remains a local articulation representation and is not
+   rotated with the world frame.
+
+### Rollout Flow
+
+```text
+raw DexGraspNet object + grasp
+  -> cheap world-frame wrist/orientation/workspace filter
+  -> place object independently in fixed RoboDex world
+  -> transform grasp wrist and hand pose into RoboDex world
+  -> solve Panda pregrasp, grasp, and lift IK targets
+  -> reject rollout if required IK targets are invalid
+  -> execute staged pregrasp -> approach -> close -> lift trajectory
+  -> capture synchronized base_camera and side_camera RGB-D
+  -> reconstruct base, side, and fused point clouds
+  -> transform all clouds to RoboDex world coordinates
+  -> save trajectory, observations, grasp target, and outcome metadata
+```
+
+The rollout generator must place the object and cameras independently of the
+selected grasp. A grasp may be selected or rejected after object placement,
+but it must not rotate the object or camera into a grasp-conditioned canonical
+view. This avoids the target-conditioned scene bias in the current packed v7
+dataset.
+
+### IK and Trajectory Contract
+
+The first dataset version should use the same Panda+Sharpa kinematic chain and
+joint conventions as runtime. At minimum, solve and record:
+
+- `pregrasp`: wrist backed away from the object along the approach direction;
+- `grasp`: final DexGraspNet-derived wrist target;
+- `lift`: grasp wrist translated upward in the RoboDex world;
+- the seed and solved seven-joint Panda qpos for every phase;
+- position and rotation residuals, joint-limit margins, solver iterations, and
+  a structured failure reason for every rejected IK target.
+
+Finger self-collision and MANO plausibility are separate from Panda arm IK.
+They should be recorded or filtered independently and must not be reported as
+arm IK failures.
+
+The initial rollout version does not require a general motion planner. A
+continuous staged joint interpolation is sufficient if all three IK targets
+are valid and the resulting rollout is recorded. Later versions can add path
+collision checks or planning without changing the observation schema.
+
+### Observation and Point-Cloud Contract
+
+For each synchronized observation, record raw RGB-D and calibration for:
+
+- `base_camera`;
+- `side_camera`.
+
+Derive and store these world-frame point sets using the same depth limits,
+valid-pixel rules, and sampling policy:
+
+- `points_base_world`: base camera only;
+- `points_side_world`: side camera only;
+- `points_fused_world`: base and side clouds transformed to world, concatenated,
+  deduplicated/downsampled, and sampled to the configured fixed point count.
+
+Also retain each camera's intrinsics, OpenCV extrinsics, `world_T_camera`, valid
+point counts before sampling, selected source indices, and source-camera labels
+for fused points. These fields are required to distinguish view coverage from
+model effects during ablation.
+
+The primary model contract should use world-frame points and world-frame wrist
+translation/global orientation. If object-center translation normalization is
+retained, the world-frame object center or robot-relative center must be stored
+as an explicit conditioning input; it must not silently remove absolute
+workspace location.
+
+### Proposed Per-Rollout Outputs
+
+The first implementation should save one manifest row plus array/video assets
+containing at least:
+
+- object code, raw grasp index, object scale, and `world_T_object`;
+- Shadow/DexGraspNet wrist pose and MANO target in the RoboDex world frame;
+- hand joint values and semantic joint order;
+- pregrasp, grasp, and lift target transforms and Panda qpos;
+- structured IK diagnostics and rollout rejection/success status;
+- synchronized base/side RGB, depth, intrinsics, and extrinsics;
+- base, side, and fused world-frame point clouds;
+- object segmentation/contact targets aligned separately to each cloud variant;
+- phase records, object height trace, close/lift grasp status, and optional
+  rollout videos for debugging.
+
+Large arrays should use packed/memmap or chunked storage. JSONL should contain
+indices, paths, transforms, counts, status, and diagnostics rather than dense
+point data.
+
+### Required Ablations
+
+Train and evaluate the same generator configuration with only the point-cloud
+source changed:
+
+1. base camera only;
+2. side camera only;
+3. fused base + side cameras.
+
+All three variants must share rollout rows, targets, train/validation object
+splits, normalization, point counts, and random seeds. This is a paired
+ablation; generating separate scene populations for each view would confound
+camera coverage with grasp difficulty.
+
+### Rollout Bring-Up Sequence
+
+1. Implement a single-object, single-grasp debug rollout with detailed IK
+   diagnostics and world-frame PLY exports.
+2. Verify numerically and visually that raw DexGraspNet object, Shadow hand,
+   Panda end effector, MANO target, and both camera clouds agree in one world
+   frame.
+3. Record synchronized base/side RGB-D and reproduce the fused cloud offline.
+4. Run a small filtered smoke set and report acceptance rates by geometric
+   filtering, pregrasp IK, grasp IK, lift IK, execution termination, and lift
+   success.
+5. Freeze the rollout schema only after the smoke set passes frame and index
+   audits.
+6. Scale collection with parallel simulator workers and packed output shards.
+7. Build the paired base/side/fused training datasets and run the three-view
+   ablation.
+
+### Non-Goals for the First Rollout Version
+
+- exhaustive motion planning for every grasp;
+- full arm/hand/environment collision certification;
+- online RL training during collection;
+- using simulator ground-truth object pose to alter the learned inference
+  input beyond labels, audits, and world-frame transforms;
+- reintroducing a grasp-conditioned camera or object canonicalization.
 
 ## Module Boundary
 
@@ -202,20 +356,18 @@ Risks:
 
 ## Recommended Near-Term Sequence
 
-1. Keep the MANO backbone frozen and treat its prior output as the canonical
-   coarse initializer.
-2. Add a small diagnostic script that compares MANO landmarks and Sharpa
-   landmarks before and after retarget fitting, reporting per-finger errors.
-   This should prevent future hand-mapping regressions.
-3. Decide the immediate downstream objective:
-   - choose Option 1 if the priority is closed-loop task success in simulation;
-   - choose Option 2 if the priority is interpretable contact-consistent grasp
-     refinement before RL.
-4. If choosing Option 1, define the Sharpa residual target and rollout API
-   first, then add the MLP residual head.
-5. If choosing Option 2, define the contact target and optimization variables
-   first, then build a minimal single-sample optimizer before adding a learned
-   contact generator.
+1. Implement and audit the RoboDex simulation rollout dataset described above.
+2. Collect a smoke dataset with paired base, side, and fused world-frame point
+   clouds and structured IK rejection diagnostics.
+3. Scale rollout collection only after frame, joint-order, and point-index
+   audits pass.
+4. Retrain the MANO generator on the rollout-aligned world-frame contract and
+   run the paired three-view ablation.
+5. Keep the current MANO backbone and v7 results as baselines, not as the final
+   runtime data contract.
+6. Revisit Option 1 versus Option 2 after the rollout-trained generator is
+   evaluated. Residual/RL and contact refinement should operate on a model
+   whose observation and reachability distribution already matches runtime.
 
 ## Open Questions
 

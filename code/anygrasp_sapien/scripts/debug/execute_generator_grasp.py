@@ -56,13 +56,18 @@ def parse_args() -> argparse.Namespace:
         "--object-spawn-center-xy",
         type=float,
         nargs=2,
-        default=(0.0, -0.12),
+        default=(0.0, 0.0),
         help="World-frame center of the 0.2 x 0.2 m object spawn region.",
     )
     parser.add_argument(
         "--video-cameras",
         nargs="+",
-        default=["base_camera", "side_camera", "right_wrist_camera"],
+        default=[
+            "base_camera",
+            "recording_camera",
+            "side_camera",
+            "right_wrist_camera",
+        ],
     )
     parser.add_argument(
         "--arm-init",
@@ -105,15 +110,29 @@ def parse_args() -> argparse.Namespace:
         "--head-camera-eye",
         type=float,
         nargs=3,
-        default=(-1.35, 0.0, 1.05),
-        help="World-frame base-camera position behind the dual-arm base.",
+        default=(-0.5, -0.15, 0.6),
+        help="RoboDex base-camera position for the current arm mounting.",
     )
     parser.add_argument(
         "--head-camera-target",
         type=float,
         nargs=3,
+        default=(-0.15, -0.15, 0.10),
+        help="RoboDex base-camera look-at target for the current arm mounting.",
+    )
+    parser.add_argument(
+        "--recording-camera-eye",
+        type=float,
+        nargs=3,
+        default=(-1.35, 0.0, 1.05),
+        help="World-frame position of the video-only legacy base-camera view.",
+    )
+    parser.add_argument(
+        "--recording-camera-target",
+        type=float,
+        nargs=3,
         default=(-0.10, 0.0, 0.15),
-        help="World-frame look-at target centered on the dual-arm workspace.",
+        help="World-frame look-at target of the video-only legacy base-camera view.",
     )
     parser.add_argument("--generator-checkpoint", type=Path, required=True)
     parser.add_argument("--contact-checkpoint", type=Path, required=True)
@@ -134,7 +153,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--retarget-landmark-fit-steps", type=int, default=75)
     parser.add_argument("--refine-steps", type=int, default=20)
     parser.add_argument("--refine-contact-normal-weight", type=float, default=1e-2)
-    parser.add_argument("--num-points", type=int, default=2048)
+    parser.add_argument(
+        "--num-points",
+        type=int,
+        default=8192,
+        help=(
+            "Scene points passed to segmentation. The v7 segmentation cache and "
+            "generator checkpoint were built from 8192-point scenes."
+        ),
+    )
     parser.add_argument("--segmentation-threshold", type=float, default=0.5)
     parser.add_argument("--segmentation-point-count", type=int, default=2048)
     parser.add_argument(
@@ -195,6 +222,8 @@ def main() -> None:
         object_spawn_center_xy=tuple(args.object_spawn_center_xy),
         head_camera_eye=tuple(args.head_camera_eye),
         head_camera_target=tuple(args.head_camera_target),
+        recording_camera_eye=tuple(args.recording_camera_eye),
+        recording_camera_target=tuple(args.recording_camera_target),
         camera_width=args.camera_width,
         camera_height=args.camera_height,
         dexhand_arm_init_qpos=arm_init_qpos,
@@ -205,7 +234,7 @@ def main() -> None:
         if args.override_wrist_camera
         else None,
         dexhand_wrist_camera_fov_deg=args.wrist_camera_fov_deg,
-        control_mode="pd_joint_pos",
+        control_mode="pd_ee_delta_pose",
         max_episode_steps=max_episode_steps,
     )
     try:
@@ -329,6 +358,11 @@ def main() -> None:
             "policy_camera": policy_camera,
             "pointcloud_cameras": [policy_camera],
             "video_cameras": video_cameras,
+            "recording_camera": {
+                "policy_input": False,
+                "eye": list(args.recording_camera_eye),
+                "target": list(args.recording_camera_target),
+            },
             "wrist_camera_override": {
                 "enabled": bool(args.override_wrist_camera),
                 "p": list(args.wrist_camera_p)
@@ -587,7 +621,7 @@ def _execution_summary(execution) -> dict[str, object] | None:
         return None
     return {
         "task_success": bool(execution.is_grasping_after_lift),
-        "controller": "right_pd_joint_pos_with_explicit_panda_ik_left_hold",
+        "controller": "robodex_pd_ee_delta_pose_right_arm_left_hold",
         "phase_records": execution.phase_records,
         "pregrasp_arm_qpos": execution.pregrasp_arm_qpos.astype(float).tolist(),
         "grasp_arm_qpos": execution.grasp_arm_qpos.astype(float).tolist(),

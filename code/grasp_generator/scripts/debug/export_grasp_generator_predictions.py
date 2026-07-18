@@ -402,7 +402,26 @@ def _export_one_sample(
     contact_points_camera = sample["partial_points_raw"].detach().cpu().numpy().astype(np.float32)
     contact_points_object = _transform_points(object_t_camera, contact_points_camera)
     sdf_points_object = sample["full_points_object"].detach().cpu().numpy().astype(np.float32)
-    contact_target = sample["contact_target"].detach().cpu().numpy().astype(np.float32)
+    # `sample` may use the generator's 2048-point segmentation cache, while a
+    # scene contact head predicts the original 8192 points.
+    contact_target_sample = (
+        scene_sample
+        if str(contact_training_args.partial_points_source) == "scene"
+        else sample
+    )
+    contact_target = (
+        contact_target_sample["contact_target"]
+        .detach()
+        .cpu()
+        .numpy()
+        .astype(np.float32)
+    )
+    if contact_target.shape != contact_scores.shape:
+        raise ValueError(
+            "contact target/prediction shape mismatch: "
+            f"target={contact_target.shape}, prediction={contact_scores.shape}, "
+            f"source={contact_training_args.partial_points_source}"
+        )
 
     gt_global_orient = _mano_orient_camera_to_object(
         object_t_camera,

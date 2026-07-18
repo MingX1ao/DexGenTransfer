@@ -104,9 +104,9 @@ ranges `x=[-0.10, 0.10]` and `y=[-0.22, -0.02]`. Use
   --hand-type sharpa_wave_right \
   --obj-id 2 \
   --seed 0 \
-  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260713_154756/best.pt \
-  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260714_152827/best.pt \
-  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260710_161607/best.pt \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260716_163642/best.pt \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260717_102629/best.pt \
+  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260716_141341/best.pt \
   --output-dir outputs/anygrasp_sapien/execute_generator_grasp_seed0_obj2
 ```
 
@@ -117,9 +117,9 @@ ranges `x=[-0.10, 0.10]` and `y=[-0.22, -0.02]`. Use
   --hand-type sharpa_wave_right \
   --obj-id 0 \
   --seed 0 \
-  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260713_154756/best.pt \
-  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260714_152827/best.pt \
-  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260710_161607/best.pt \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260716_163642/best.pt \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260717_102629/best.pt \
+  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260716_141341/best.pt \
   --output-dir outputs/anygrasp_sapien/execute_generator_grasp_dexgraspnet_obj0
 ```
 

@@ -282,6 +282,60 @@ OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   --amp-dtype bf16
 ```
 
+## Cheap DexGraspNet Workspace Filter
+
+Filter raw free-hand poses before MANO fitting or scene generation, using only
+batched wrist orientation, wrist/pregrasp height, and coarse robot workspace
+constraints. This does not run IK, load meshes, or start a simulator:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.datasets.filter_dexgraspnet_grasps_by_workspace \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --output-root outputs/grasp_generator/dexgraspnet_workspace_filter \
+  --robot-base-position -0.615 0.0 0.0 \
+  --pregrasp-distance-m 0.10 \
+  --approach-azimuth-min-deg -60 \
+  --approach-azimuth-max-deg 60 \
+  --approach-elevation-min-deg -20 \
+  --approach-elevation-max-deg 35 \
+  --max-palm-down-angle-deg 55 \
+  --min-wrist-height-m 0.05 \
+  --max-wrist-height-m 0.45 \
+  --min-base-distance-m 0.25 \
+  --max-base-distance-m 0.85 \
+  --overwrite
+```
+
+`filter.json` reports independent and sequential pass rates for tuning the
+thresholds. For kept row `i`, use
+`object_codes[kept_object_indices[i]]` and `kept_grasp_indices[i]` to identify
+the raw DexGraspNet grasp. The filter assumes the raw DexGraspNet frame is the
+intended world frame; apply any independent object placement transform before
+filtering if a later dataset uses a different world frame.
+
+Randomly sample retained objects and grasps, then export full object and Shadow
+Hand meshes in that same world frame:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.debug.export_dexgraspnet_world_grasp \
+  --dexgraspnet-root data/githubRepo/DexGraspNet \
+  --filter-root outputs/grasp_generator/dexgraspnet_workspace_filter \
+  --num-objects 16 \
+  --grasps-per-object 2 \
+  --seed 0 \
+  --output-dir outputs/grasp_generator/dexgraspnet_world_grasp_debug \
+  --overwrite
+```
+
+Omit `--filter-root` to sample from all raw grasps. For a single sample, use
+`--filter-root <root> --filter-index <index>` or an explicit
+`--object-code <code> --grasp-index <index>`. Each sample directory contains
+separate `object_world.ply` and `shadow_hand_world.ply` meshes, a combined
+`grasp_scene_world.ply`, wrist axes, and `metadata.json`; the output root also
+contains `debug_manifest.json`.
+
 Visualize cached partial points and their aligned contact targets as PLY files:
 
 ```bash

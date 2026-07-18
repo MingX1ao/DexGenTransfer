@@ -5,7 +5,6 @@ from typing import Any
 
 import numpy as np
 from scipy.spatial.transform import Rotation
-import torch
 
 from anygrasp_sapien.perception.rgbd import extract_base_camera_rgbd, to_numpy
 
@@ -65,7 +64,7 @@ def execute_refined_dexhand_grasp(
     camera_names: list[str],
     config: DexHandExecutionConfig | None = None,
 ) -> DexHandExecutionResult:
-    """Execute a camera-frame refined hand pose with Panda IK and joint PD control."""
+    """Execute a refined pose through RoboDex's native end-effector controller."""
     config = DexHandExecutionConfig() if config is None else config
     _validate_config(config)
     agent = env.unwrapped.agent
@@ -90,7 +89,7 @@ def execute_refined_dexhand_grasp(
     world_t_lift_palm = world_t_grasp_palm.copy()
     world_t_lift_palm[2, 3] += np.float32(config.lift_height_m)
 
-    arm_qpos0, hand_qpos0, full_qpos0 = _current_joint_positions(
+    _, hand_qpos0, _ = _current_joint_positions(
         agent, arm_controller, hand_controller
     )
     target_hand_qpos, clamped_hand_joint_count = _map_and_clamp_hand_joints(
@@ -107,30 +106,16 @@ def execute_refined_dexhand_grasp(
         + np.float32(config.preshape_fraction) * (target_hand_qpos - hand_qpos0)
     ).astype(np.float32)
 
-    ik = _make_kinematics(agent, arm_controller)
-    pregrasp_arm_qpos = _solve_ik(
-        ik, agent, arm_controller, world_t_pregrasp_palm, full_qpos0, "pregrasp"
-    )
-    grasp_seed = _replace_arm_qpos(full_qpos0, arm_controller, pregrasp_arm_qpos)
-    grasp_arm_qpos = _solve_ik(
-        ik, agent, arm_controller, world_t_grasp_palm, grasp_seed, "grasp"
-    )
-    lift_seed = _replace_arm_qpos(grasp_seed, arm_controller, grasp_arm_qpos)
-    lift_arm_qpos = _solve_ik(
-        ik, agent, arm_controller, world_t_lift_palm, lift_seed, "lift"
-    )
-
     frames_by_camera = {name: [] for name in camera_names}
     initial_object_height = _object_height(env)
     object_heights = [initial_object_height]
     phase_records: list[dict[str, Any]] = []
     terminated = False
 
-    terminated = _run_phase(
+    terminated = _run_pose_phase(
         env,
         name="move_to_pregrasp",
-        start_arm=arm_qpos0,
-        target_arm=pregrasp_arm_qpos,
+        target_palm_world=world_t_pregrasp_palm,
         start_hand=hand_qpos0,
         target_hand=hand_qpos0,
         steps=config.move_steps,
@@ -140,12 +125,11 @@ def execute_refined_dexhand_grasp(
         object_heights=object_heights,
         phase_records=phase_records,
     )
+    pregrasp_arm_qpos = _current_arm_qpos(agent, arm_controller)
     if not terminated:
         terminated = _run_phase(
             env,
             name="preshape_hand",
-            start_arm=pregrasp_arm_qpos,
-            target_arm=pregrasp_arm_qpos,
             start_hand=hand_qpos0,
             target_hand=preshape_hand_qpos,
             steps=config.preshape_steps,
@@ -156,11 +140,10 @@ def execute_refined_dexhand_grasp(
             phase_records=phase_records,
         )
     if not terminated:
-        terminated = _run_phase(
+        terminated = _run_pose_phase(
             env,
             name="approach_grasp",
-            start_arm=pregrasp_arm_qpos,
-            target_arm=grasp_arm_qpos,
+            target_palm_world=world_t_grasp_palm,
             start_hand=preshape_hand_qpos,
             target_hand=preshape_hand_qpos,
             steps=config.approach_steps,
@@ -170,12 +153,11 @@ def execute_refined_dexhand_grasp(
             object_heights=object_heights,
             phase_records=phase_records,
         )
+    grasp_arm_qpos = _current_arm_qpos(agent, arm_controller)
     if not terminated:
         terminated = _run_phase(
             env,
             name="close_hand",
-            start_arm=grasp_arm_qpos,
-            target_arm=grasp_arm_qpos,
             start_hand=preshape_hand_qpos,
             target_hand=target_hand_qpos,
             steps=config.close_steps,
@@ -190,8 +172,6 @@ def execute_refined_dexhand_grasp(
         terminated = _run_phase(
             env,
             name="settle",
-            start_arm=grasp_arm_qpos,
-            target_arm=grasp_arm_qpos,
             start_hand=target_hand_qpos,
             target_hand=target_hand_qpos,
             steps=config.settle_steps,
@@ -205,8 +185,6 @@ def execute_refined_dexhand_grasp(
         terminated = _run_phase(
             env,
             name="contract_hand",
-            start_arm=grasp_arm_qpos,
-            target_arm=grasp_arm_qpos,
             start_hand=target_hand_qpos,
             target_hand=contracted_hand_qpos,
             steps=config.contract_steps,
@@ -217,11 +195,10 @@ def execute_refined_dexhand_grasp(
             phase_records=phase_records,
         )
     if not terminated:
-        _run_phase(
+        _run_pose_phase(
             env,
             name="lift",
-            start_arm=grasp_arm_qpos,
-            target_arm=lift_arm_qpos,
+            target_palm_world=world_t_lift_palm,
             start_hand=contracted_hand_qpos,
             target_hand=contracted_hand_qpos,
             steps=config.lift_steps,
@@ -231,6 +208,7 @@ def execute_refined_dexhand_grasp(
             object_heights=object_heights,
             phase_records=phase_records,
         )
+    lift_arm_qpos = _current_arm_qpos(agent, arm_controller)
     phase_records.insert(
         0,
         {
@@ -283,10 +261,15 @@ def _controller_contract(agent, controller) -> _ControllerContract:
         )
 
     full_qpos = to_numpy(agent.robot.get_qpos())[0].astype(np.float32)
-    hold_targets = {
-        key: full_qpos[_indices_numpy(controllers[key].active_joint_indices)].copy()
-        for key in passive_keys
-    }
+    hold_targets = {}
+    for key in passive_keys:
+        passive = controllers[key]
+        if key.endswith("_arm"):
+            hold_targets[key] = np.zeros(passive.single_action_space.shape, dtype=np.float32)
+        else:
+            hold_targets[key] = full_qpos[
+                _indices_numpy(passive.active_joint_indices)
+            ].copy()
     return _ControllerContract(
         arm_key=arm_key,
         hand_key=hand_key,
@@ -297,43 +280,6 @@ def _controller_contract(agent, controller) -> _ControllerContract:
     )
 
 
-def _make_kinematics(agent, arm_controller):
-    from mani_skill.agents.controllers.utils.kinematics import Kinematics
-
-    return Kinematics(
-        agent.urdf_path,
-        getattr(agent, "right_ee_link_name", agent.ee_link_name),
-        agent.robot,
-        arm_controller.active_joint_indices,
-    )
-
-
-def _solve_ik(ik, agent, arm_controller, world_t_palm, seed_qpos, name: str) -> np.ndarray:
-    from mani_skill.utils.structs import Pose
-
-    root_t_world = _invert_transform(
-        to_numpy(agent.robot.pose.to_transformation_matrix())[0]
-    )
-    root_t_palm = root_t_world @ world_t_palm
-    quat_xyzw = Rotation.from_matrix(root_t_palm[:3, :3]).as_quat()
-    quat_wxyz = np.roll(quat_xyzw, 1).astype(np.float32)
-    target = Pose.create_from_pq(
-        p=root_t_palm[:3, 3].astype(np.float32),
-        q=quat_wxyz,
-        device=agent.robot.device,
-    )
-    q0 = torch.as_tensor(seed_qpos, dtype=torch.float32, device=agent.robot.device).unsqueeze(0)
-    result = ik.compute_ik(target, q0=q0)
-    if result is None:
-        raise RuntimeError(f"Panda IK failed for {name} pose")
-    arm_qpos = to_numpy(result)[0].astype(np.float32)
-    low = np.asarray(arm_controller.single_action_space.low, dtype=np.float32)
-    high = np.asarray(arm_controller.single_action_space.high, dtype=np.float32)
-    if not np.all(np.isfinite(arm_qpos)) or np.any(arm_qpos < low) or np.any(arm_qpos > high):
-        raise RuntimeError(f"Panda IK returned invalid joint positions for {name}")
-    return arm_qpos
-
-
 def _current_joint_positions(agent, arm_controller, hand_controller):
     full = to_numpy(agent.robot.get_qpos())[0].astype(np.float32)
     arm_indices = _indices_numpy(arm_controller.active_joint_indices)
@@ -341,10 +287,9 @@ def _current_joint_positions(agent, arm_controller, hand_controller):
     return full[arm_indices], full[hand_indices], full
 
 
-def _replace_arm_qpos(full_qpos, arm_controller, arm_qpos):
-    updated = np.asarray(full_qpos, dtype=np.float32).copy()
-    updated[_indices_numpy(arm_controller.active_joint_indices)] = arm_qpos
-    return updated
+def _current_arm_qpos(agent, arm_controller) -> np.ndarray:
+    full = to_numpy(agent.robot.get_qpos())[0].astype(np.float32)
+    return full[_indices_numpy(arm_controller.active_joint_indices)].copy()
 
 
 def _map_and_clamp_hand_joints(
@@ -384,8 +329,6 @@ def _run_phase(
     env,
     *,
     name,
-    start_arm,
-    target_arm,
     start_hand,
     target_hand,
     steps,
@@ -397,9 +340,9 @@ def _run_phase(
 ) -> bool:
     terminated_early = False
     completed_steps = 0
+    arm = np.zeros(controller_contract.arm.single_action_space.shape, dtype=np.float32)
     for step in range(int(steps)):
         alpha = np.float32((step + 1) / max(int(steps), 1))
-        arm = start_arm + alpha * (target_arm - start_arm)
         hand = start_hand + alpha * (target_hand - start_hand)
         action = _compose_action(controller_contract, arm, hand)
         obs, _, terminated, truncated, _ = env.step(action)
@@ -418,6 +361,105 @@ def _run_phase(
          "terminated_early": terminated_early}
     )
     return terminated_early
+
+
+def _run_pose_phase(
+    env,
+    *,
+    name,
+    target_palm_world,
+    start_hand,
+    target_hand,
+    steps,
+    controller_contract,
+    camera_names,
+    frames_by_camera,
+    object_heights,
+    phase_records,
+) -> bool:
+    terminated_early = False
+    completed_steps = 0
+    position_error_m = float("inf")
+    rotation_error_rad = float("inf")
+    for step in range(int(steps)):
+        alpha = np.float32((step + 1) / max(int(steps), 1))
+        hand = start_hand + alpha * (target_hand - start_hand)
+        current = _current_palm_world(env.unwrapped.agent)
+        raw_arm, position_error_m, rotation_error_rad = _pose_servo_delta(
+            env.unwrapped.agent, current, target_palm_world
+        )
+        arm = _encode_normalized_controller_action(controller_contract.arm, raw_arm)
+        action = _compose_action(controller_contract, arm, hand)
+        obs, _, terminated, truncated, _ = env.step(action)
+        for camera_name in camera_names:
+            frame = extract_base_camera_rgbd(obs, camera_name)
+            frames_by_camera[camera_name].append(
+                np.clip(frame.rgb * 255.0, 0, 255).astype(np.uint8)
+            )
+        object_heights.append(_object_height(env))
+        completed_steps += 1
+        if bool(np.asarray(terminated).item()) or bool(np.asarray(truncated).item()):
+            terminated_early = True
+            break
+    current = _current_palm_world(env.unwrapped.agent)
+    _, position_error_m, rotation_error_rad = _pose_servo_delta(
+        env.unwrapped.agent, current, target_palm_world
+    )
+    phase_records.append(
+        {
+            "name": name,
+            "requested_steps": int(steps),
+            "completed_steps": completed_steps,
+            "terminated_early": terminated_early,
+            "final_position_error_m": position_error_m,
+            "final_rotation_error_deg": float(np.rad2deg(rotation_error_rad)),
+        }
+    )
+    return terminated_early
+
+
+def _pose_servo_delta(agent, current, target) -> tuple[np.ndarray, float, float]:
+    current = np.asarray(current, dtype=np.float32).reshape(4, 4)
+    target = np.asarray(target, dtype=np.float32).reshape(4, 4)
+    root = to_numpy(agent.robot.pose.to_transformation_matrix())[0].astype(np.float32)
+    position_error_world = target[:3, 3] - current[:3, 3]
+    rotation_error_world = target[:3, :3] @ current[:3, :3].T
+    position_error_root = root[:3, :3].T @ position_error_world
+    rotation_error_root = root[:3, :3].T @ rotation_error_world @ root[:3, :3]
+    rotation_error = Rotation.from_matrix(rotation_error_root)
+    raw = np.concatenate(
+        [position_error_root, -rotation_error.as_rotvec()]
+    ).astype(np.float32)
+    return (
+        raw,
+        float(np.linalg.norm(position_error_world)),
+        float(rotation_error.magnitude()),
+    )
+
+
+def _encode_normalized_controller_action(controller, raw_action) -> np.ndarray:
+    raw_action = np.asarray(raw_action, dtype=np.float32).reshape(-1)
+    original_space = getattr(controller, "_original_single_action_space", None)
+    if original_space is None:
+        return np.clip(
+            raw_action,
+            np.asarray(controller.single_action_space.low, dtype=np.float32),
+            np.asarray(controller.single_action_space.high, dtype=np.float32),
+        )
+    raw_low = np.asarray(original_space.low, dtype=np.float32)
+    raw_high = np.asarray(original_space.high, dtype=np.float32)
+    clipped = np.clip(raw_action, raw_low, raw_high)
+    action_low = np.asarray(controller.single_action_space.low, dtype=np.float32)
+    action_high = np.asarray(controller.single_action_space.high, dtype=np.float32)
+    return (
+        action_low
+        + (clipped - raw_low) * (action_high - action_low) / (raw_high - raw_low)
+    ).astype(np.float32)
+
+
+def _current_palm_world(agent) -> np.ndarray:
+    palm = getattr(agent, "right_palm_link", agent.palm_link)
+    return to_numpy(palm.pose.to_transformation_matrix())[0].astype(np.float32)
 
 
 def _compose_action(contract: _ControllerContract, arm, hand):

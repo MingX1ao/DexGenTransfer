@@ -14,7 +14,6 @@ from grasp_generator.models import (
     DDPMSchedule,
     GraspGeneratorModel,
     PointNetPlusPlusSegmentation,
-    resample_object_points,
 )
 from grasp_generator.retargeting import ManoToRobotRetargetConfig, ManoToRobotRetargeter
 from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
@@ -166,7 +165,7 @@ class GeneratorRuntime:
             scene_segmentation, dtype=torch.float32, device=self.device
         ).unsqueeze(0)
         segmentation_output = self.segmentation(scene_segmentation_t)
-        object_segmentation_t = resample_object_points(
+        object_segmentation_t = _interpolate_object_points(
             scene_segmentation_t,
             segmentation_output.scores,
             point_count=int(self.config.segmentation_point_count),
@@ -175,6 +174,9 @@ class GeneratorRuntime:
         object_raw = self.segmentation_normalizer.denormalize_points(
             object_segmentation_t[0].detach().cpu().numpy()
         ).astype(np.float32)
+        segmentation_scores = (
+            segmentation_output.scores[0].detach().cpu().numpy().astype(np.float32)
+        )
         object_center = _bbox_center(object_raw)
 
         generator_points = _prepare_backbone_points(
@@ -248,8 +250,7 @@ class GeneratorRuntime:
         return GeneratorRuntimeOutput(
             scene_points=scene_raw,
             object_points=object_raw,
-            segmentation_scores=segmentation_output.scores[0]
-            .detach().cpu().numpy().astype(np.float32),
+            segmentation_scores=segmentation_scores,
             contact_points=contact_raw,
             contact_scores=contact_output.scores[0]
             .detach().cpu().numpy().astype(np.float32),
@@ -265,8 +266,80 @@ class GeneratorRuntime:
             robot_joints=robot.robot_joints,
             robot_joint_names=robot.robot_joint_names,
             retarget_fit_error=dict(robot.fit_error),
-            metadata=dict(self.metadata),
+            metadata={
+                **self.metadata,
+                "segmentation_input_point_count": int(scene_raw.shape[0]),
+                "segmentation_selected_point_count": int(
+                    np.count_nonzero(
+                        segmentation_scores >= float(self.config.segmentation_threshold)
+                    )
+                ),
+                "segmentation_output_unique_point_count": int(
+                    np.unique(object_raw, axis=0).shape[0]
+                ),
+            },
         )
+
+
+def _interpolate_object_points(
+    points: torch.Tensor,
+    scores: torch.Tensor,
+    *,
+    point_count: int,
+    threshold: float,
+    neighbor_count: int = 8,
+) -> torch.Tensor:
+    """Resize segmented clouds, filling deficits along local point-to-point edges."""
+
+    if points.ndim != 3 or points.shape[-1] != 3:
+        raise ValueError(f"points must have shape (B, N, 3), got {tuple(points.shape)}")
+    if scores.shape != points.shape[:2]:
+        raise ValueError("scores must have shape (B, N)")
+    if point_count <= 0:
+        raise ValueError("point_count must be positive")
+    if neighbor_count <= 0:
+        raise ValueError("neighbor_count must be positive")
+
+    resized = []
+    for sample_points, sample_scores in zip(points, scores):
+        selected_indices = torch.nonzero(
+            sample_scores >= float(threshold), as_tuple=False
+        ).flatten()
+        if selected_indices.numel() == 0:
+            selected_indices = torch.argmax(sample_scores).reshape(1)
+        selected = sample_points[selected_indices]
+
+        if selected.shape[0] >= point_count:
+            order = torch.randperm(selected.shape[0], device=selected.device)[:point_count]
+            resized.append(selected[order])
+            continue
+        if selected.shape[0] == 1:
+            resized.append(selected.expand(point_count, -1))
+            continue
+
+        missing = point_count - selected.shape[0]
+        distances = torch.cdist(selected.unsqueeze(0), selected.unsqueeze(0))[0]
+        distances.fill_diagonal_(torch.inf)
+        k = min(int(neighbor_count), int(selected.shape[0]) - 1)
+        neighbor_indices = torch.topk(
+            distances, k=k, dim=1, largest=False
+        ).indices
+
+        anchor_indices = torch.randperm(selected.shape[0], device=selected.device)
+        anchor_indices = anchor_indices.repeat(
+            (missing + selected.shape[0] - 1) // selected.shape[0]
+        )[:missing]
+        neighbor_slots = torch.randint(k, (missing,), device=selected.device)
+        partner_indices = neighbor_indices[anchor_indices, neighbor_slots]
+        weights = torch.rand(
+            (missing, 1), dtype=selected.dtype, device=selected.device
+        )
+        interpolated = torch.lerp(
+            selected[anchor_indices], selected[partner_indices], weights
+        )
+        resized.append(torch.cat([selected, interpolated], dim=0))
+
+    return torch.stack(resized, dim=0)
 
 
 def _prepare_backbone_points(

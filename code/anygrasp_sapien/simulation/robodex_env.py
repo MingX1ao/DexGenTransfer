@@ -23,6 +23,8 @@ def make_grasping_env(
     object_spawn_center_xy: tuple[float, float] = (0.0, 0.0),
     head_camera_eye: tuple[float, float, float] | None = None,
     head_camera_target: tuple[float, float, float] | None = None,
+    recording_camera_eye: tuple[float, float, float] | None = None,
+    recording_camera_target: tuple[float, float, float] | None = None,
     camera_width: int | None = None,
     camera_height: int | None = None,
     dexhand_arm_init_qpos: tuple[float, ...] | None = None,
@@ -93,15 +95,32 @@ def make_grasping_env(
         def _default_sensor_configs(self):
             base_pose = sapien_utils.look_at(eye=self.head_camera_eye, target=self.head_camera_target)
             side_pose = sapien_utils.look_at(
-                eye=[-0.00, -0.40, 0.40],
+                eye=[0.00, -0.30, 0.40],
                 target=[0.00, 0.00, 0.00],
             )
             external_pose = sapien_utils.look_at(eye=[-0.4, 0.35, 0.7], target=[0.0, 0.0, 0.05])
-            return [
+            configs = [
                 CameraConfig("base_camera", base_pose, width, height, np.deg2rad(58), 0.01, 100),
                 CameraConfig("side_camera", side_pose, width, height, np.deg2rad(58), 0.01, 100),
                 CameraConfig("external_camera", external_pose, width, height, np.deg2rad(58), 0.01, 100),
             ]
+            if recording_camera_eye is not None and recording_camera_target is not None:
+                recording_pose = sapien_utils.look_at(
+                    eye=recording_camera_eye,
+                    target=recording_camera_target,
+                )
+                configs.append(
+                    CameraConfig(
+                        "recording_camera",
+                        recording_pose,
+                        width,
+                        height,
+                        np.deg2rad(58),
+                        0.01,
+                        100,
+                    )
+                )
+            return configs
 
         grasping.DexPickSingleYCBEnv._default_sensor_configs = _default_sensor_configs
 
