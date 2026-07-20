@@ -72,9 +72,10 @@ The rollout builder reads the retained candidates from the DexGraspNet
 orientation prefilter and writes independent GPU shards. Every candidate keeps
 world-frame static data, including top-camera, randomized right-side-camera,
 and balanced fused point clouds. Cameras are rendered only once at the initial
-state. Rollout steps use state observations and do not save images or point
-clouds. Successful grasps additionally store the complete right-arm joint-angle
-trajectory and phase IDs.
+state. For each candidate, the builder solves IK for the dataset Shadow Hand
+grasp pose, writes that arm/hand state directly, settles contact, and executes
+only the world-`+Z` lift. It saves the binary success label, not arm actions or
+joint trajectories.
 
 For each view the dataset stores both the partial scene cloud and an object-only
 partial cloud derived from simulator instance segmentation. The GT object-only
@@ -118,6 +119,14 @@ python code/anygrasp_sapien/scripts/datasets/build_dexgraspnet_robodex_rollouts.
   --camera-height 120 \
   --overwrite
 ```
+
+MANO parameters are retargeted online from each raw DexGraspNet Shadow Hand
+pose; the rollout builder does not read the legacy packed-v4 MANO cache. Use
+`--mano-landmark-fit-steps` to change the online fit length (default: 100).
+`--mano-retarget-batch-size` controls how many Shadow poses are fitted together
+on each worker GPU (default: 32). The fitted results remain in memory while
+SAPIEN renders and executes the batch samples sequentially. Validate the
+Shadow/MANO overlay from this smoke build before starting the full job.
 
 Inspect the smoke-test result with:
 
@@ -181,14 +190,16 @@ PYTHONPATH=code python -m anygrasp_sapien.scripts.debug.export_robodex_rollout_p
 ```
 
 Each sample directory contains semantic, soft-contact, binary-contact,
-object-only, full-object, MANO mesh, and combined-scene PLY files. In semantic
-PLYs, object points are blue and the remaining scene is gray. Contact heatmaps
-range from cyan/purple at zero to red at one. Use `--status failure` to inspect
-failed grasps, `--split train|val` to select a split, or `--skip-mano` when MANO
-assets are unavailable.
+object-only, full-object, Shadow Hand, MANO, and combined-scene PLY files. The
+combined scenes show the original Shadow Hand in orange and the retargeted MANO
+hand in green for direct world-frame comparison. In semantic PLYs, object
+points are blue and the remaining scene is gray. Contact heatmaps range from
+cyan/purple at zero to red at one. Use `--status failure` to inspect failed
+grasps, `--split train|val` to select a split, or `--skip-mano` when MANO assets
+are unavailable. Use `--dexgraspnet-root` if the Shadow Hand assets are not at
+`data/githubRepo/DexGraspNet`.
 
-Each completed shard contains fixed-size arrays and sparse successful
-trajectories:
+Each completed shard contains fixed-size static arrays and rollout labels:
 
 ```text
 <output-root>/
@@ -215,11 +226,6 @@ trajectories:
         │   ├── contact_target_top.npy
         │   ├── rollout_success.npy
         │   └── ...
-        └── trajectories/
-            ├── arm_qpos.npy
-            ├── phase_id.npy
-            ├── offsets.npy
-            └── dataset_indices.npy
 ```
 
 If an incomplete shard directory already exists, the worker stops rather than

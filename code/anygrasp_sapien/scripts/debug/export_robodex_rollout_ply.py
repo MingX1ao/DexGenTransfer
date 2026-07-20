@@ -14,12 +14,14 @@ from grasp_generator.datasets.ply import (
     write_colored_mesh_ply,
     write_colored_point_cloud_ply,
 )
+from grasp_generator.datasets.shadow_hand_mesh import ShadowHandMeshBuilder
 from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
 
 
 SUPPORTED_FORMATS = {
     "dexgraspnet_robodex_world_rollout_v1",
     "dexgraspnet_robodex_world_rollout_v2",
+    "dexgraspnet_robodex_world_rollout_v3",
 }
 POINT_VIEWS = ("top", "side", "fused")
 SPLIT_NAMES = ("train", "val")
@@ -33,6 +35,7 @@ UNKNOWN_COLOR = (255, 80, 200)
 PARTIAL_OBJECT_COLOR = (255, 185, 80)
 FULL_OBJECT_COLOR = (120, 220, 120)
 MANO_COLOR = (90, 210, 170)
+SHADOW_HAND_COLOR = (255, 145, 70)
 AXIS_COLORS = ((255, 70, 70), (80, 220, 90), (80, 130, 255))
 
 
@@ -55,6 +58,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--mano-root", type=Path, default=Path("data/HandsAndObejects/mano")
+    )
+    parser.add_argument(
+        "--dexgraspnet-root", type=Path, default=Path("data/githubRepo/DexGraspNet")
     )
     parser.add_argument("--skip-mano", action="store_true")
     parser.add_argument("--axis-length-m", type=float, default=0.08)
@@ -97,6 +103,7 @@ def export_rollout_ply(args: argparse.Namespace) -> dict[str, Any]:
         mano_model = ManoModel(
             ManoModelConfig(mano_root=args.mano_root.expanduser().resolve(), device="cpu")
         )
+    shadow_builder = ShadowHandMeshBuilder(args.dexgraspnet_root.expanduser().resolve())
 
     arrays_cache: dict[Path, dict[str, np.ndarray]] = {}
     records = []
@@ -119,6 +126,7 @@ def export_rollout_ply(args: argparse.Namespace) -> dict[str, Any]:
                 views=views,
                 output_dir=output_dir,
                 mano_model=mano_model,
+                shadow_builder=shadow_builder,
                 axis_length_m=args.axis_length_m,
                 axis_points=args.axis_points,
             )
@@ -133,6 +141,7 @@ def export_rollout_ply(args: argparse.Namespace) -> dict[str, Any]:
         "status": args.status,
         "seed": args.seed,
         "mano_exported": mano_model is not None,
+        "shadow_hand_exported": True,
         "records": records,
     }
     _write_json(output_dir / "debug_manifest.json", manifest)
@@ -211,6 +220,7 @@ def _load_arrays(shard_root: Path) -> dict[str, np.ndarray]:
         "mano_root_translation_world",
         "mano_hand_pose",
         "mano_betas",
+        "hand_joint_positions",
         "grasp_index",
         "split_id",
         "rollout_success",
@@ -232,7 +242,7 @@ def _load_arrays(shard_root: Path) -> dict[str, np.ndarray]:
 
 def _export_sample(
     *, arrays, row, row_index, shard_id, selected_index, views, output_dir,
-    mano_model, axis_length_m, axis_points,
+    mano_model, shadow_builder, axis_length_m, axis_points,
 ):
     object_code = str(row.get("object_code", "object")).replace("/", "_")
     grasp_index = int(row.get("grasp_index", arrays["grasp_index"][row_index]))
@@ -245,6 +255,24 @@ def _export_sample(
     goal_center_world = (
         np.asarray(arrays["world_T_object"][row_index, :3, 3], np.float32)
         + LEGACY_GOAL_OFFSET_WORLD
+    )
+    world_t_wrist = np.asarray(arrays["world_T_wrist"][row_index], np.float32)
+    wrist_rotation = world_t_wrist[:3, :3]
+    wrist_rot6d = wrist_rotation[:, :2].T.reshape(-1)
+    shadow_pose = np.concatenate(
+        [
+            world_t_wrist[:3, 3],
+            wrist_rot6d,
+            np.asarray(arrays["hand_joint_positions"][row_index], np.float32),
+        ]
+    )
+    shadow_mesh = shadow_builder.mesh_from_hand_pose(shadow_pose)
+    shadow_vertices = np.asarray(shadow_mesh.vertices, np.float32)
+    write_colored_mesh_ply(
+        sample_dir / "shadow_hand_gt_world.ply",
+        shadow_vertices,
+        shadow_mesh.faces,
+        _solid_colors(len(shadow_vertices), SHADOW_HAND_COLOR),
     )
     mano_vertices = None
     if mano_model is not None:
@@ -300,6 +328,8 @@ def _export_sample(
         )
         combined_points = [points, full_object]
         combined_colors = [_semantic_colors(semantic), _solid_colors(len(full_object), FULL_OBJECT_COLOR)]
+        combined_points.append(shadow_vertices)
+        combined_colors.append(_solid_colors(len(shadow_vertices), SHADOW_HAND_COLOR))
         if mano_vertices is not None:
             combined_points.append(mano_vertices)
             combined_colors.append(_solid_colors(len(mano_vertices), MANO_COLOR))
@@ -323,9 +353,17 @@ def _export_sample(
         "grasp_index": grasp_index,
         "split": _split_name(int(arrays["split_id"][row_index])),
         "rollout_success": bool(arrays["rollout_success"][row_index]),
-        "execution_status": row.get("execution_status"),
-        "failure_reason": row.get("failure_reason"),
+        "ik_success": row.get("ik_success"),
+        "ik_position_error_m": row.get("ik_position_error_m"),
+        "ik_rotation_error_deg": row.get("ik_rotation_error_deg"),
+        "terminated_early": row.get("terminated_early"),
         "frame": "robodex_world_z_up",
+        "shadow_hand_file": (sample_dir / "shadow_hand_gt_world.ply").as_posix(),
+        "mano_file": None if mano_vertices is None else (sample_dir / "mano_gt_world.ply").as_posix(),
+        "hand_colors": {
+            "shadow_hand": list(SHADOW_HAND_COLOR),
+            "mano": list(MANO_COLOR),
+        },
         "views": list(views),
         "metrics": view_metrics,
         "sample_dir": sample_dir.as_posix(),

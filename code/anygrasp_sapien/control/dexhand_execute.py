@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+import torch
 from scipy.spatial.transform import Rotation
 
 from anygrasp_sapien.perception.rgbd import extract_base_camera_rgbd, to_numpy
@@ -55,6 +56,104 @@ class DexHandExecutionResult:
     failure_reason: str | None
     arm_qpos_trajectory: np.ndarray
     trajectory_phase_ids: np.ndarray
+
+
+@dataclass(frozen=True)
+class DexHandLiftResult:
+    success: bool
+    ik_success: bool
+    terminated_early: bool
+    position_error_m: float
+    rotation_error_deg: float
+
+
+def execute_ik_lift_dexhand_grasp(
+    env,
+    *,
+    world_t_grasp_palm: np.ndarray,
+    hand_joints: np.ndarray,
+    hand_joint_names: list[str],
+    ik_iterations: int,
+    settle_steps: int,
+    lift_steps: int,
+    lift_height_m: float,
+    lift_success_threshold_m: float,
+    max_position_error_m: float,
+    max_rotation_error_rad: float,
+) -> DexHandLiftResult:
+    """Teleport to an IK grasp state, settle contacts, and execute only the lift."""
+    agent = env.unwrapped.agent
+    contract = _controller_contract(agent, agent.controller)
+    target_hand, _ = _map_and_clamp_hand_joints(
+        hand_joints,
+        hand_joint_names,
+        getattr(agent, "right_hand_joint_names", agent.hand_joint_names),
+        contract.hand,
+    )
+    target_palm = np.asarray(world_t_grasp_palm, dtype=np.float32).reshape(4, 4)
+    arm_qpos = _solve_arm_ik(agent, contract.arm, target_palm, ik_iterations)
+    if arm_qpos is None:
+        return DexHandLiftResult(False, False, False, np.inf, np.inf)
+
+    full_qpos = agent.robot.get_qpos().clone()
+    full_qpos[:, _indices_numpy(contract.arm.active_joint_indices)] = torch.as_tensor(
+        arm_qpos, dtype=full_qpos.dtype, device=full_qpos.device
+    )
+    full_qpos[:, _indices_numpy(contract.hand.active_joint_indices)] = torch.as_tensor(
+        target_hand, dtype=full_qpos.dtype, device=full_qpos.device
+    )
+    agent.robot.set_qpos(full_qpos)
+    agent.robot.set_qvel(torch.zeros_like(agent.robot.get_qvel()))
+    _sync_after_state_write(env)
+    agent.controller.reset()
+
+    achieved = _current_palm_world(agent)
+    _, position_error, rotation_error = _pose_servo_delta(agent, achieved, target_palm)
+    ik_success = (
+        position_error <= float(max_position_error_m)
+        and rotation_error <= float(max_rotation_error_rad)
+    )
+    if not ik_success:
+        return DexHandLiftResult(
+            False, False, False, position_error, float(np.rad2deg(rotation_error))
+        )
+
+    initial_height = _object_height(env)
+    heights = [initial_height]
+    terminated = _hold_grasp_state(env, contract, target_hand, settle_steps, heights)
+    if not terminated:
+        lift_target = target_palm.copy()
+        lift_target[2, 3] += np.float32(lift_height_m)
+        phase_records = []
+        terminated = _run_pose_phase(
+            env,
+            name="lift",
+            target_palm_world=lift_target,
+            start_hand=target_hand,
+            target_hand=target_hand,
+            steps=lift_steps,
+            pose_config=DexHandExecutionConfig(
+                lift_height_m=lift_height_m,
+                max_final_position_error_m=max_position_error_m,
+                max_final_rotation_error_rad=max_rotation_error_rad,
+            ),
+            controller_contract=contract,
+            camera_names=[],
+            frames_by_camera={},
+            object_heights=heights,
+            phase_records=phase_records,
+            arm_trajectory=None,
+            trajectory_phase_ids=None,
+            phase_id=0,
+        )
+    success = (
+        not terminated
+        and _is_grasping(env)
+        and heights[-1] - initial_height >= float(lift_success_threshold_m)
+    )
+    return DexHandLiftResult(
+        bool(success), True, bool(terminated), position_error, float(np.rad2deg(rotation_error))
+    )
 
 
 @dataclass(frozen=True)
@@ -373,6 +472,51 @@ def _current_joint_positions(agent, arm_controller, hand_controller):
 def _current_arm_qpos(agent, arm_controller) -> np.ndarray:
     full = to_numpy(agent.robot.get_qpos())[0].astype(np.float32)
     return full[_indices_numpy(arm_controller.active_joint_indices)].copy()
+
+
+def _solve_arm_ik(agent, arm_controller, target_world, iterations):
+    from mani_skill.utils.structs import Pose
+
+    root_world = to_numpy(agent.robot.pose.to_transformation_matrix())[0].astype(np.float32)
+    target_root = _invert_transform(root_world) @ np.asarray(target_world, np.float32)
+    qpos = agent.robot.get_qpos().clone()
+    target_quat_xyzw = Rotation.from_matrix(target_root[:3, :3]).as_quat()
+    target_quat_wxyz = target_quat_xyzw[[3, 0, 1, 2]].astype(np.float32)
+    target_pose = Pose.create_from_pq(
+        p=torch.as_tensor(target_root[:3, 3], device=qpos.device),
+        q=torch.as_tensor(target_quat_wxyz, device=qpos.device),
+    )
+    solution = None
+    for _ in range(max(1, int(iterations))):
+        solution = arm_controller.kinematics.compute_ik(
+            pose=target_pose,
+            q0=qpos,
+            is_delta_pose=False,
+            solver_config={"type": "levenberg_marquardt", "alpha": 1.0},
+        )
+        if solution is None:
+            return None
+        qpos[:, _indices_numpy(arm_controller.active_joint_indices)] = solution
+    return to_numpy(solution)[0].astype(np.float32)
+
+
+def _sync_after_state_write(env):
+    scene = env.unwrapped.scene
+    if scene.gpu_sim_enabled:
+        scene._gpu_apply_all()
+        scene.px.gpu_update_articulation_kinematics()
+        scene._gpu_fetch_all()
+
+
+def _hold_grasp_state(env, contract, hand_qpos, steps, object_heights):
+    arm_action = np.zeros(contract.arm.single_action_space.shape, dtype=np.float32)
+    for _ in range(int(steps)):
+        action = _compose_action(contract, arm_action, hand_qpos)
+        _, _, terminated, truncated, _ = env.step(action)
+        object_heights.append(_object_height(env))
+        if bool(np.asarray(terminated).item()) or bool(np.asarray(truncated).item()):
+            return True
+    return False
 
 
 def _map_and_clamp_hand_joints(

@@ -30,7 +30,7 @@ def make_grasping_env(
     object_spawn_half_extent_xy: tuple[float, float] = (0.0, 0.0),
     head_camera_eye: tuple[float, float, float] | None = None,
     head_camera_target: tuple[float, float, float] | None = None,
-    side_camera_eye: tuple[float, float, float] = (0.0, -0.30, 0.40),
+    side_camera_eye: tuple[float, float, float] = (0.30, -0.30, 0.40),
     side_camera_target: tuple[float, float, float] = (0.0, 0.0, 0.0),
     enabled_scene_cameras: tuple[str, ...] | None = None,
     enable_agent_cameras: bool = True,

@@ -14,8 +14,7 @@ from scipy.spatial.transform import Rotation
 from tqdm import tqdm
 
 from anygrasp_sapien.control.dexhand_execute import (
-    DexHandExecutionConfig,
-    execute_refined_dexhand_grasp,
+    execute_ik_lift_dexhand_grasp,
 )
 from anygrasp_sapien.perception.rollout_points import (
     capture_initial_world_pointclouds,
@@ -39,43 +38,9 @@ from grasp_generator.mano_data_generation.shadow_to_mano import (
 from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
 
 
-FORMAT = "dexgraspnet_robodex_world_rollout_v2"
+FORMAT = "dexgraspnet_robodex_world_rollout_v3"
 POINT_SEMANTIC_OBJECT = 1
 POINT_VIEWS = ("top", "side", "fused")
-STATUS_NAMES = (
-    "completed",
-    "terminated_early",
-    "rejected_pregrasp_pose",
-    "rejected_grasp_pose",
-    "rejected_lift_pose",
-    "failed_grasp",
-    "exception",
-)
-PHASE_NAMES = (
-    "reset",
-    "move_to_pregrasp",
-    "preshape_hand",
-    "approach_grasp",
-    "close_hand",
-    "settle",
-    "contract_hand",
-    "lift",
-)
-FAILURE_NAMES = (
-    "none",
-    "pregrasp_position_not_converged",
-    "pregrasp_rotation_not_converged",
-    "pregrasp_position_and_rotation_not_converged",
-    "grasp_position_not_converged",
-    "grasp_rotation_not_converged",
-    "grasp_position_and_rotation_not_converged",
-    "lift_position_not_converged",
-    "lift_rotation_not_converged",
-    "lift_position_and_rotation_not_converged",
-    "environment_terminated_or_truncated",
-    "failed_grasp",
-    "exception",
-)
 
 
 def parse_args() -> argparse.Namespace:
@@ -89,11 +54,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--robodex-root", default="data/githubRepo/RoboDex")
     parser.add_argument("--mano-root", type=Path, default=Path("data/HandsAndObejects/mano"))
-    parser.add_argument(
-        "--mano-cache-root",
-        type=Path,
-        default=Path("/mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_packed_v4"),
-    )
+    parser.add_argument("--mano-landmark-fit-steps", type=int, default=100)
+    parser.add_argument("--mano-retarget-batch-size", type=int, default=32)
     parser.add_argument(
         "--split-source-root",
         type=Path,
@@ -124,14 +86,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
     parser.add_argument("--flush-every", type=int, default=32)
-    parser.add_argument("--pregrasp-distance-m", type=float, default=0.10)
     parser.add_argument("--lift-height-m", type=float, default=0.20)
-    parser.add_argument("--move-steps", type=int, default=120)
-    parser.add_argument("--preshape-steps", type=int, default=30)
-    parser.add_argument("--approach-steps", type=int, default=80)
-    parser.add_argument("--close-steps", type=int, default=50)
     parser.add_argument("--settle-steps", type=int, default=20)
     parser.add_argument("--lift-steps", type=int, default=100)
+    parser.add_argument("--ik-iterations", type=int, default=8)
+    parser.add_argument("--lift-success-threshold-m", type=float, default=0.025)
     parser.add_argument("--max-final-position-error-m", type=float, default=0.01)
     parser.add_argument("--max-final-rotation-error-deg", type=float, default=10.0)
     parser.add_argument("--side-eye-x-range", type=float, nargs=2, default=(-0.25, 0.25))
@@ -189,6 +148,14 @@ def build_shard(args: argparse.Namespace) -> None:
         raise ValueError("valid --shard-id and --shard-count are required")
     if args.flush_every <= 0:
         raise ValueError("--flush-every must be positive")
+    if args.mano_landmark_fit_steps <= 0:
+        raise ValueError("--mano-landmark-fit-steps must be positive")
+    if args.mano_retarget_batch_size <= 0:
+        raise ValueError("--mano-retarget-batch-size must be positive")
+    if args.ik_iterations <= 0 or args.settle_steps < 0 or args.lift_steps <= 0:
+        raise ValueError("IK/lift step counts are invalid")
+    if args.lift_height_m <= 0.0 or args.lift_success_threshold_m <= 0.0:
+        raise ValueError("lift heights must be positive")
     if (
         args.contact_sigma_m <= 0.0
         or args.contact_d_max_m <= 0.0
@@ -220,151 +187,143 @@ def build_shard(args: argparse.Namespace) -> None:
         (shard_root / "dataset.json").write_text(
             json.dumps(shard_metadata, indent=2) + "\n"
         )
-        trajectory_root = shard_root / "trajectories"
-        trajectory_root.mkdir(exist_ok=True)
-        np.save(trajectory_root / "arm_qpos.npy", np.empty((0, 7), np.float32))
-        np.save(trajectory_root / "phase_id.npy", np.empty((0,), np.uint8))
-        np.save(trajectory_root / "offsets.npy", np.asarray([0], np.int64))
-        np.save(trajectory_root / "dataset_indices.npy", np.empty((0,), np.int64))
         (shard_root / "metadata.jsonl").touch()
         return
-    mano_cache = _open_mano_cache(args.mano_cache_root)
     split_ids = _open_split_ids(args.split_source_root)
     mano_model = ManoModel(ManoModelConfig(mano_root=args.mano_root, device="cpu"))
-    retargeter = None if mano_cache is not None else ShadowHandToManoRetargeter(
+    retargeter = ShadowHandToManoRetargeter(
         ShadowToManoRetargetConfig(
             mano_root=args.mano_root,
             dexgraspnet_root=roots.repo_root,
             device="auto",
-            landmark_fit_steps=100,
+            landmark_fit_steps=args.mano_landmark_fit_steps,
             skip_force_closure=True,
         )
     )
-    trajectory_qpos = []
-    trajectory_phase = []
-    trajectory_offsets = [0]
-    trajectory_rows = []
-    arm_joint_names = None
     env = None
     env_key = None
     entries_cache = {}
     mesh_cache = {}
     metadata_path = shard_root / "metadata.jsonl"
     with metadata_path.open("w", encoding="utf-8", buffering=1) as metadata_file:
-        iterator = tqdm(
-            specs,
+        progress = tqdm(
+            total=len(specs),
             disable=args.no_progress,
             desc=f"rollout shard {args.shard_id}",
             position=args.shard_id,
             unit="sample",
             dynamic_ncols=True,
         )
-        for local_index, (filter_row, object_index, grasp_index, source_index) in enumerate(iterator):
-            object_code = object_codes[object_index]
-            entries = entries_cache.setdefault(
-                object_code,
-                load_grasp_entries(roots.grasp_root / f"{object_code}.npy"),
+        batch_size = int(args.mano_retarget_batch_size)
+        for batch_start in range(0, len(specs), batch_size):
+            batch_specs = specs[batch_start : batch_start + batch_size]
+            prepared = []
+            for spec in batch_specs:
+                filter_row, object_index, grasp_index, source_index = spec
+                object_code = object_codes[object_index]
+                entries = entries_cache.setdefault(
+                    object_code,
+                    load_grasp_entries(roots.grasp_root / f"{object_code}.npy"),
+                )
+                target = parse_grasp_entry(
+                    object_code, grasp_index, entries[grasp_index]
+                )
+                prepared.append((spec, object_code, target))
+            mano_results = _retarget_batch(
+                retargeter,
+                [target for _, _, target in prepared],
             )
-            target = parse_grasp_entry(object_code, grasp_index, entries[grasp_index])
-            key = (object_code, float(target.scale))
-            try:
-                if key != env_key:
-                    if env is not None:
-                        env.close()
-                    env = _make_env(args, roots, target)
-                    env_key = key
-                    current_arm_joint_names = list(env.unwrapped.agent.right_arm_joint_names)
-                    if arm_joint_names is None:
-                        arm_joint_names = current_arm_joint_names
-                    elif current_arm_joint_names != arm_joint_names:
-                        raise RuntimeError("right-arm joint order changed within one shard")
-                obs, _ = env.reset(seed=stable_seed(args.seed, object_code, grasp_index, "episode"))
-                world_t_object = _to_numpy_matrix(env.unwrapped.obj.pose.to_transformation_matrix())
-                side_eye, side_target, side_pose = _sample_side_camera(args, object_code, grasp_index)
-                set_world_camera_pose(env, "side_camera", side_pose)
-                clouds, object_clouds, camera_poses = capture_initial_world_pointclouds(
-                    env,
-                    top_camera="base_camera",
-                    side_camera="side_camera",
-                    num_points=args.num_points,
-                    object_num_points=args.object_num_points,
-                    min_depth_m=args.min_depth_m,
-                    max_depth_m=args.max_depth_m,
-                    seed=stable_seed(args.seed, object_code, grasp_index, "points"),
+            for batch_offset, ((spec, object_code, target), mano_result) in enumerate(
+                zip(prepared, mano_results, strict=True)
+            ):
+                local_index = batch_start + batch_offset
+                filter_row, object_index, grasp_index, source_index = spec
+                key = (object_code, float(target.scale))
+                fit_error = (
+                    {} if isinstance(mano_result, Exception) else mano_result.fit_error
                 )
-                mesh = mesh_cache.setdefault(object_code, load_obj_mesh(mesh_path_for_object(roots.mesh_root, object_code)))
-                full_object = sample_surface_points(
-                    *mesh,
-                    scale=target.scale,
-                    num_points=args.full_num_points,
-                    seed=stable_seed(args.seed, object_code, grasp_index, "full"),
-                )
-                full_world = _transform_points(world_t_object, full_object)
-                mano = _mano_world(
-                    target, source_index, world_t_object, mano_cache, retargeter, mano_model
-                )
-                mano_surface = sample_surface_points(
-                    mano["vertices"],
-                    mano_model.faces,
-                    scale=1.0,
-                    num_points=args.surface_sample_count,
-                    seed=stable_seed(args.seed, object_code, grasp_index, "mano_surface"),
-                )
-                _write_static_arrays(arrays, local_index, filter_row, object_index, grasp_index, source_index, int(split_ids[source_index]), target, world_t_object, camera_poses, clouds, object_clouds, full_world, mano, mano_surface, args)
-                arrays["static_data_valid"][local_index] = 1
-                world_t_wrist = world_t_object @ _make_transform(target.wrist_rotation_matrix, target.wrist_translation)
-                hand_joints, hand_names = _robodex_shadow_target(env, target)
-                execution = execute_refined_dexhand_grasp(
-                    env,
-                    world_t_policy_camera=np.eye(4, dtype=np.float32),
-                    refined_hand_trans=world_t_wrist[:3, 3],
-                    refined_hand_global_orient=Rotation.from_matrix(world_t_wrist[:3, :3]).as_rotvec().astype(np.float32),
-                    refined_hand_joints=hand_joints,
-                    refined_hand_joint_names=hand_names,
-                    object_center_camera=world_t_object[:3, 3],
-                    camera_names=[],
-                    config=_execution_config(args),
-                )
-                success = bool(execution.is_grasping_after_lift)
-                status = execution.execution_status if execution.execution_status != "completed" else ("completed" if success else "failed_grasp")
-                _write_rollout_arrays(arrays, local_index, execution, success, status)
-                trajectory_index = -1
-                if success:
-                    trajectory_index = len(trajectory_rows)
-                    trajectory_rows.append(local_index)
-                    trajectory_qpos.append(execution.arm_qpos_trajectory)
-                    trajectory_phase.append(execution.trajectory_phase_ids)
-                    trajectory_offsets.append(trajectory_offsets[-1] + len(execution.arm_qpos_trajectory))
-                arrays["trajectory_index"][local_index] = trajectory_index
-                row = {"dataset_index": local_index, "filter_row": filter_row, "source_index": source_index, "object_code": object_code, "object_index": object_index, "grasp_index": grasp_index, "scale": float(target.scale), "side_camera_eye": side_eye.tolist(), "side_camera_target": side_target.tolist(), "static_data_valid": True, "rollout_success": success, "execution_status": status, "failure_reason": execution.failure_reason}
-            except Exception as error:
-                arrays["execution_status"][local_index] = STATUS_NAMES.index("exception")
-                arrays["failure_reason"][local_index] = FAILURE_NAMES.index("exception")
-                arrays["trajectory_index"][local_index] = -1
-                row = {"dataset_index": local_index, "filter_row": filter_row, "source_index": source_index, "object_code": object_code, "object_index": object_index, "grasp_index": grasp_index, "static_data_valid": bool(arrays["static_data_valid"][local_index]), "rollout_success": False, "execution_status": "exception", "error": f"{type(error).__name__}: {error}"}
-            metadata_file.write(json.dumps(row, sort_keys=True) + "\n")
-            if (local_index + 1) % int(args.flush_every) == 0:
-                _flush_arrays(arrays)
+                try:
+                    if isinstance(mano_result, Exception):
+                        raise mano_result
+                    if key != env_key:
+                        if env is not None:
+                            env.close()
+                        env = _make_env(args, roots, target)
+                        env_key = key
+                    obs, _ = env.reset(seed=stable_seed(args.seed, object_code, grasp_index, "episode"))
+                    world_t_object = _to_numpy_matrix(env.unwrapped.obj.pose.to_transformation_matrix())
+                    side_eye, side_target, side_pose = _sample_side_camera(args, object_code, grasp_index)
+                    set_world_camera_pose(env, "side_camera", side_pose)
+                    clouds, object_clouds, camera_poses = capture_initial_world_pointclouds(
+                        env,
+                        top_camera="base_camera",
+                        side_camera="side_camera",
+                        num_points=args.num_points,
+                        object_num_points=args.object_num_points,
+                        min_depth_m=args.min_depth_m,
+                        max_depth_m=args.max_depth_m,
+                        seed=stable_seed(args.seed, object_code, grasp_index, "points"),
+                    )
+                    mesh = mesh_cache.setdefault(object_code, load_obj_mesh(mesh_path_for_object(roots.mesh_root, object_code)))
+                    full_object = sample_surface_points(
+                        *mesh,
+                        scale=target.scale,
+                        num_points=args.full_num_points,
+                        seed=stable_seed(args.seed, object_code, grasp_index, "full"),
+                    )
+                    full_world = _transform_points(world_t_object, full_object)
+                    mano = _mano_world(mano_result, world_t_object, mano_model)
+                    mano_surface = sample_surface_points(
+                        mano["vertices"],
+                        mano_model.faces,
+                        scale=1.0,
+                        num_points=args.surface_sample_count,
+                        seed=stable_seed(args.seed, object_code, grasp_index, "mano_surface"),
+                    )
+                    _write_static_arrays(arrays, local_index, filter_row, object_index, grasp_index, source_index, int(split_ids[source_index]), target, world_t_object, camera_poses, clouds, object_clouds, full_world, mano, mano_surface, args)
+                    arrays["static_data_valid"][local_index] = 1
+                    world_t_wrist = world_t_object @ _make_transform(target.wrist_rotation_matrix, target.wrist_translation)
+                    hand_joints, hand_names = _robodex_shadow_target(env, target)
+                    execution = execute_ik_lift_dexhand_grasp(
+                        env,
+                        world_t_grasp_palm=world_t_wrist,
+                        hand_joints=hand_joints,
+                        hand_joint_names=hand_names,
+                        ik_iterations=args.ik_iterations,
+                        settle_steps=args.settle_steps,
+                        lift_steps=args.lift_steps,
+                        lift_height_m=args.lift_height_m,
+                        lift_success_threshold_m=args.lift_success_threshold_m,
+                        max_position_error_m=args.max_final_position_error_m,
+                        max_rotation_error_rad=np.deg2rad(args.max_final_rotation_error_deg),
+                    )
+                    success = bool(execution.success)
+                    arrays["rollout_success"][local_index] = success
+                    row = {"dataset_index": local_index, "filter_row": filter_row, "source_index": source_index, "object_code": object_code, "object_index": object_index, "grasp_index": grasp_index, "scale": float(target.scale), "side_camera_eye": side_eye.tolist(), "side_camera_target": side_target.tolist(), "static_data_valid": True, "rollout_success": success, "ik_success": bool(execution.ik_success), "ik_position_error_m": _finite_or_none(execution.position_error_m), "ik_rotation_error_deg": _finite_or_none(execution.rotation_error_deg), "terminated_early": bool(execution.terminated_early), "mano_retarget_fit_error": fit_error}
+                except Exception as error:
+                    row = {"dataset_index": local_index, "filter_row": filter_row, "source_index": source_index, "object_code": object_code, "object_index": object_index, "grasp_index": grasp_index, "static_data_valid": bool(arrays["static_data_valid"][local_index]), "rollout_success": False, "error": f"{type(error).__name__}: {error}", "mano_retarget_fit_error": fit_error}
+                metadata_file.write(json.dumps(row, sort_keys=True) + "\n")
+                progress.update(1)
+                if (local_index + 1) % int(args.flush_every) == 0:
+                    _flush_arrays(arrays)
+        progress.close()
     if env is not None:
         env.close()
     _flush_arrays(arrays)
-    trajectory_root = shard_root / "trajectories"
-    trajectory_root.mkdir(exist_ok=True)
-    np.save(trajectory_root / "arm_qpos.npy", np.concatenate(trajectory_qpos, axis=0) if trajectory_qpos else np.empty((0, 7), np.float32))
-    np.save(trajectory_root / "phase_id.npy", np.concatenate(trajectory_phase) if trajectory_phase else np.empty((0,), np.uint8))
-    np.save(trajectory_root / "offsets.npy", np.asarray(trajectory_offsets, np.int64))
-    np.save(trajectory_root / "dataset_indices.npy", np.asarray(trajectory_rows, np.int64))
     shard_metadata = {
         "format": FORMAT,
         "shard_id": args.shard_id,
         "num_samples": len(specs),
         "num_static_valid": int(np.count_nonzero(arrays["static_data_valid"])),
-        "num_success": len(trajectory_rows),
-        "status_names": list(STATUS_NAMES),
-        "failure_names": list(FAILURE_NAMES),
-        "phase_names": list(PHASE_NAMES),
+        "num_success": int(np.count_nonzero(arrays["rollout_success"])),
         "split_names": ["train", "val"],
         "split_source_root": args.split_source_root.expanduser().resolve().as_posix(),
+        "mano_retargeting": {
+            "source": "online_shadow_hand_landmark_fit",
+            "landmark_fit_steps": int(args.mano_landmark_fit_steps),
+            "batch_size": int(args.mano_retarget_batch_size),
+            "force_closure_skipped": True,
+        },
         "world_frame": "robodex_world_z_up",
         "pointcloud_views": list(POINT_VIEWS),
         "num_points": args.num_points,
@@ -374,7 +333,16 @@ def build_shard(args: argparse.Namespace) -> None:
         "excluded_scene_entities": ["robot_links", "goal_site"],
         "bbox_formula": "center=(min+max)/2; extent=max-min",
         "contact_schema": _contact_schema(args),
-        "arm_joint_names": arm_joint_names or [],
+        "rollout_protocol": "direct_grasp_ik_settle_lift_label_only",
+        "rollout_parameters": {
+            "ik_iterations": int(args.ik_iterations),
+            "settle_steps": int(args.settle_steps),
+            "lift_steps": int(args.lift_steps),
+            "lift_height_m": float(args.lift_height_m),
+            "lift_success_threshold_m": float(args.lift_success_threshold_m),
+            "max_ik_position_error_m": float(args.max_final_position_error_m),
+            "max_ik_rotation_error_deg": float(args.max_final_rotation_error_deg),
+        },
     }
     complete.write_text(json.dumps(shard_metadata, indent=2, sort_keys=True) + "\n")
     (shard_root / "dataset.json").write_text(json.dumps(shard_metadata, indent=2, sort_keys=True) + "\n")
@@ -397,7 +365,7 @@ def _make_env(args, roots, target):
         obs_mode="state",
         control_mode="pd_ee_delta_pose",
         render_mode="rgb_array",
-        max_episode_steps=sum((args.move_steps, args.preshape_steps, args.approach_steps, args.close_steps, args.settle_steps, 1, args.lift_steps)) + 10,
+        max_episode_steps=args.settle_steps + args.lift_steps + 10,
     )
 
 
@@ -427,23 +395,43 @@ def _create_arrays(root: Path, count: int, args) -> dict[str, np.memmap]:
         "contact_binary_top": (count, args.num_points), "contact_binary_side": (count, args.num_points), "contact_binary_fused": (count, args.num_points),
         "full_points_world": (count, args.full_num_points, 3), "world_T_object": (count, 4, 4), "world_T_wrist": (count, 4, 4), "world_T_top_camera": (count, 4, 4), "world_T_side_camera": (count, 4, 4),
         "wrist_translation_world": (count, 3), "wrist_rotation_world": (count, 3, 3), "grasp_pose_world": (count, 6), "grasp_target_world": (count, 51), "mano_global_orient_world": (count, 3), "mano_root_translation_world": (count, 3), "mano_wrist_translation_world": (count, 3), "mano_hand_pose": (count, 45), "mano_betas": (count, 10), "hand_target": (count, 22), "hand_joint_positions": (count, 22), "scale": (count,),
-        "initial_object_height_m": (count,), "final_object_height_m": (count,), "max_object_height_m": (count,), "pregrasp_position_error_m": (count,), "pregrasp_rotation_error_deg": (count,), "grasp_position_error_m": (count,), "grasp_rotation_error_deg": (count,),
     }
-    int_shapes = {"point_semantic_top": (count, args.num_points), "point_semantic_side": (count, args.num_points), "point_semantic_fused": (count, args.num_points), "filter_row": (count,), "source_index": (count,), "object_index": (count,), "grasp_index": (count,), "split_id": (count,), "static_data_valid": (count,), "execution_status": (count,), "failure_reason": (count,), "trajectory_index": (count,), "rollout_success": (count,), "is_grasping_after_close": (count,), "is_grasping_after_lift": (count,)}
+    int_shapes = {"point_semantic_top": (count, args.num_points), "point_semantic_side": (count, args.num_points), "point_semantic_fused": (count, args.num_points), "filter_row": (count,), "source_index": (count,), "object_index": (count,), "grasp_index": (count,), "split_id": (count,), "static_data_valid": (count,), "rollout_success": (count,)}
     arrays = {name: _create_array(root / f"{name}.npy", np.float32, shape) for name, shape in shapes.items()}
     for name, shape in int_shapes.items():
-        dtype = np.int64 if name in {"filter_row", "source_index", "object_index", "grasp_index", "trajectory_index"} else np.uint8
+        dtype = np.int64 if name in {"filter_row", "source_index", "object_index", "grasp_index"} else np.uint8
         arrays[name] = _create_array(root / f"{name}.npy", dtype, shape)
-    arrays["trajectory_index"][:] = -1
     return arrays
 
 
-def _mano_world(target, source_index, world_t_object, cache, retargeter, model):
-    if cache is None:
-        result = retargeter.retarget_sample({"partial_points_object": np.zeros((1, 3), np.float32), "wrist_translation": target.wrist_translation, "wrist_rotation_matrix": target.wrist_rotation_matrix, "hand_joint_positions": target.hand_joint_positions, "hand_pose": target.hand_pose})
-        orient, hand, betas, root = result.mano_global_orient, result.mano_hand_pose, result.mano_betas, result.mano_root_translation
-    else:
-        orient = cache["mano_global_orient_object"][source_index]; hand = cache["hand_pose"][source_index]; betas = cache["mano_betas"][source_index]; root = cache["mano_root_translation_object"][source_index]
+def _retarget_batch(retargeter, targets):
+    samples = [
+        {
+            "partial_points_object": np.zeros((1, 3), np.float32),
+            "wrist_translation": target.wrist_translation,
+            "wrist_rotation_matrix": target.wrist_rotation_matrix,
+            "hand_joint_positions": target.hand_joint_positions,
+            "hand_pose": target.hand_pose,
+        }
+        for target in targets
+    ]
+    try:
+        return retargeter.retarget_samples(samples)
+    except Exception:
+        results = []
+        for sample in samples:
+            try:
+                results.append(retargeter.retarget_sample(sample))
+            except Exception as error:
+                results.append(error)
+        return results
+
+
+def _mano_world(result, world_t_object, model):
+    orient = result.mano_global_orient
+    hand = result.mano_hand_pose
+    betas = result.mano_betas
+    root = result.mano_root_translation
     rotation = Rotation.from_matrix(world_t_object[:3, :3]) * Rotation.from_rotvec(orient)
     root_world = _transform_points(world_t_object, np.asarray(root).reshape(1, 3))[0]
     output = model.forward(global_orient=rotation.as_rotvec().astype(np.float32), hand_pose=np.asarray(hand, np.float32), betas=np.asarray(betas, np.float32), transl=root_world)
@@ -496,20 +484,6 @@ def _compute_contact_maps(points, point_semantic, mano_surface_tree, *, sigma_m,
     )
 
 
-def _write_rollout_arrays(arrays, i, execution, success, status):
-    failure = execution.failure_reason or (None if success else "failed_grasp")
-    if failure is not None and failure not in FAILURE_NAMES:
-        failure = "environment_terminated_or_truncated"
-    arrays["rollout_success"][i] = success; arrays["execution_status"][i] = STATUS_NAMES.index(status); arrays["failure_reason"][i] = FAILURE_NAMES.index(failure or "none"); arrays["initial_object_height_m"][i] = execution.initial_object_height; arrays["final_object_height_m"][i] = execution.final_object_height; arrays["max_object_height_m"][i] = execution.max_object_height; arrays["is_grasping_after_close"][i] = execution.is_grasping_after_close; arrays["is_grasping_after_lift"][i] = execution.is_grasping_after_lift
-    records = {record["name"]: record for record in execution.phase_records}
-    for phase, prefix in (("move_to_pregrasp", "pregrasp"), ("approach_grasp", "grasp")):
-        record = records.get(phase, {}); arrays[f"{prefix}_position_error_m"][i] = record.get("final_position_error_m", np.nan); arrays[f"{prefix}_rotation_error_deg"][i] = record.get("final_rotation_error_deg", np.nan)
-
-
-def _execution_config(args):
-    return DexHandExecutionConfig(pregrasp_distance_m=args.pregrasp_distance_m, lift_height_m=args.lift_height_m, preshape_fraction=.5, move_steps=args.move_steps, preshape_steps=args.preshape_steps, approach_steps=args.approach_steps, close_steps=args.close_steps, settle_steps=args.settle_steps, contract_fraction=0.0, contract_steps=1, lift_steps=args.lift_steps, palm_offset_from_hand_root_m=0.0, require_pose_convergence=True, max_final_position_error_m=args.max_final_position_error_m, max_final_rotation_error_rad=np.deg2rad(args.max_final_rotation_error_deg), record_arm_trajectory=True)
-
-
 def _robodex_shadow_target(env, target):
     names = list(env.unwrapped.agent.right_hand_joint_names); values = {name: 0.0 for name in names}
     for source_name, value in zip(JOINT_NAMES, target.hand_joint_positions, strict=True):
@@ -523,12 +497,6 @@ def _load_specs(args, roots):
     lengths = [len(load_grasp_entries(roots.grasp_root / f"{code}.npy")) for code in codes]; offsets = np.cumsum([0, *lengths[:-1]], dtype=np.int64)
     count = len(oi) if args.max_samples is None else min(len(oi), int(args.max_samples))
     return [(row, int(oi[row]), int(gi[row]), int(offsets[int(oi[row])] + gi[row])) for row in range(count)], codes
-
-
-def _open_mano_cache(path):
-    if path is None: return None
-    root = path.expanduser().resolve() / "arrays"; keys = ("mano_global_orient_object", "mano_root_translation_object", "hand_pose", "mano_betas")
-    return {key: np.load(root / f"{key}.npy", mmap_mode="r") for key in keys}
 
 
 def _open_split_ids(path):
@@ -579,9 +547,6 @@ def write_dataset_manifest(args, shard_count):
         "num_samples": sum(row["num_samples"] for row in shards),
         "num_static_valid": sum(row.get("num_static_valid", 0) for row in shards),
         "num_success": sum(row["num_success"] for row in shards),
-        "status_names": list(STATUS_NAMES),
-        "failure_names": list(FAILURE_NAMES),
-        "phase_names": list(PHASE_NAMES),
         "split_names": ["train", "val"],
         "split_source_root": args.split_source_root.expanduser().resolve().as_posix(),
         "pointcloud_views": list(POINT_VIEWS),
@@ -604,11 +569,10 @@ def write_dataset_manifest(args, shard_count):
             "segmentation_cache_mode": "cache predicted object-only points and a bbox computed from those same predicted points",
             "runtime": "compute bbox from the online segmentation prediction; simulator GT fields are unavailable and forbidden",
         },
-        "trajectory_contract": {
-            "saved_for": "rollout_success == 1 only",
-            "joint_order": "See each shard's explicit arm_joint_names list.",
-            "joint_unit": "radian",
-            "arrays": ["arm_qpos", "phase_id", "offsets", "dataset_indices"],
+        "rollout_contract": {
+            "protocol": "direct grasp-pose IK, state write, settle, world +Z lift",
+            "saved_output": "rollout_success binary label only",
+            "arm_actions_saved": False,
         },
         "shards": shards,
     }
@@ -647,6 +611,10 @@ def _make_transform(rotation, translation):
 
 def _transform_points(transform, points):
     return (np.asarray(points) @ transform[:3, :3].T + transform[:3, 3]).astype(np.float32)
+
+
+def _finite_or_none(value):
+    return float(value) if np.isfinite(value) else None
 
 
 if __name__ == "__main__":

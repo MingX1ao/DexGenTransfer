@@ -296,8 +296,8 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.datasets.filter_dexgraspnet_grasps_by_workspace \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --output-root outputs/grasp_generator/dexgraspnet_workspace_filter \
-  --upward-cone-half-angle-deg 30 \
-  --negative-y-cone-half-angle-deg 45 \
+  --upward-cone-half-angle-deg 80 \
+  --negative-y-cone-half-angle-deg 80 \
   --overwrite
 ```
 
