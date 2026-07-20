@@ -20,6 +20,11 @@ from grasp_generator.datasets.packed_mano_dataset import (
     GraspTargetNormalizer,
     PackedDexGraspNetManoDataset,
 )
+from grasp_generator.datasets.robodex_world_rollout_dataset import (
+    FORMAT as ROBODEX_WORLD_FORMAT,
+    RoboDexWorldRolloutDataset,
+    is_robodex_world_rollout_dataset,
+)
 from grasp_generator.models import (
     DDPMSchedule,
     GraspGeneratorModel,
@@ -37,7 +42,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--packed-root",
         type=Path,
         required=True,
-        help="Packed paired MANO training dataset root.",
+        help="Packed paired MANO or sharded RoboDex world-rollout dataset root.",
+    )
+    parser.add_argument(
+        "--rollout-view",
+        choices=("top", "side", "fused"),
+        default=None,
+        help="World rollout view. Defaults to the dataset manifest (normally side).",
     )
     parser.add_argument(
         "--output-root",
@@ -61,7 +72,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="scene",
         help=(
             "Input source for the prior encoder. scene uses packed partial_points; "
-            "object uses v5/v6 object_partial_points_camera as an oracle clutter ablation; "
+            "object uses object_partial_points_world (or the legacy camera field) as an oracle clutter ablation; "
             "segmentation runs a frozen point-segmentation checkpoint online; "
             "segmentation_cache reads offline predictions."
         ),
@@ -82,11 +93,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--point-translation-normalization",
-        choices=("none", "object_partial_bbox"),
-        default="none",
+        choices=("auto", "none", "object_partial_bbox"),
+        default="auto",
         help=(
+            "auto selects object_partial_bbox for world rollout v8 and none for legacy datasets. "
             "Translate point clouds and wrist targets by an object-only partial-cloud center. "
-            "object_partial_bbox uses the bbox center of object_partial_points_camera, matching runtime segmentation output."
+            "object_partial_bbox uses the object-only partial-cloud bbox center, matching runtime segmentation output."
         ),
     )
     parser.add_argument("--learning-rate", type=float, default=1e-4)
@@ -203,6 +215,12 @@ def main() -> None:
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
     _validate_args(args)
+    if str(args.point_translation_normalization) == "auto":
+        args.point_translation_normalization = (
+            "object_partial_bbox"
+            if is_robodex_world_rollout_dataset(args.packed_root)
+            else "none"
+        )
     distributed = _distributed_requested(args)
     rank, local_rank, world_size = _distributed_info(distributed)
     device = resolve_device(args.device, local_rank=local_rank)
@@ -366,6 +384,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 ema=ema,
                 normalization=base_dataset.normalizer.config(),
                 target_normalization=target_normalizer.config(),
+                dataset_metadata=base_dataset.metadata,
             )
             torch.save(checkpoint, latest_checkpoint_path)
             if args.save_every > 0 and (epoch + 1) % args.save_every == 0:
@@ -700,8 +719,8 @@ def apply_partial_points_source(
                 threshold=float(args.segmentation_threshold),
             )
         batch["partial_points"] = object_points
-        batch["object_partial_points_camera"] = object_points
-        batch["object_partial_center_camera"] = _bbox_center(object_points)
+        batch["object_partial_points_world"] = object_points
+        batch["object_bbox_center_world"] = _bbox_center(object_points)
         return
     if source == "segmentation_cache":
         object_points = batch.get("partial_points")
@@ -713,15 +732,18 @@ def apply_partial_points_source(
                 "segmentation_cache input requires cached object points and centers"
             )
         batch["partial_points"] = object_points
-        batch["object_partial_points_camera"] = object_points
-        batch["object_partial_center_camera"] = object_center
+        batch["object_partial_points_world"] = object_points
+        batch["object_bbox_center_world"] = object_center
         return
     if source != "object":
         raise ValueError(f"unsupported partial points source: {source}")
-    object_points = batch.get("object_partial_points_camera")
+    object_points = batch.get("object_partial_points_world")
+    if not isinstance(object_points, torch.Tensor):
+        object_points = batch.get("object_partial_points_camera")
     if not isinstance(object_points, torch.Tensor):
         raise KeyError(
-            "--partial-points-source object requires object_partial_points_camera "
+            "--partial-points-source object requires object_partial_points_world "
+            "or the legacy object_partial_points_camera "
             "in the packed dataset"
         )
     batch["partial_points"] = object_points
@@ -734,8 +756,11 @@ def apply_point_translation_normalization(batch: dict[str, Any], *, args: argpar
     if mode != "object_partial_bbox":
         raise ValueError(f"unsupported point translation normalization: {mode}")
     center = _object_partial_center(batch)
-    batch["object_center_camera"] = center
-    for key in ("partial_points", "full_points", "object_partial_points_camera"):
+    batch["object_bbox_center_world"] = center
+    # Preserve the legacy alias for camera-frame packed checkpoints.
+    if "object_partial_center_camera" in batch:
+        batch["object_center_camera"] = center
+    for key in ("partial_points", "full_points", "object_partial_points_world", "object_partial_points_camera"):
         value = batch.get(key)
         if isinstance(value, torch.Tensor):
             batch[key] = value - center.unsqueeze(1)
@@ -757,14 +782,19 @@ def apply_point_translation_normalization(batch: dict[str, Any], *, args: argpar
 
 
 def _object_partial_center(batch: dict[str, Any]) -> torch.Tensor:
+    stored = batch.get("object_bbox_center_world")
+    if isinstance(stored, torch.Tensor):
+        return stored
     stored = batch.get("object_partial_center_camera")
     if isinstance(stored, torch.Tensor):
         return stored
-    object_points = batch.get("object_partial_points_camera")
+    object_points = batch.get("object_partial_points_world")
+    if not isinstance(object_points, torch.Tensor):
+        object_points = batch.get("object_partial_points_camera")
     if not isinstance(object_points, torch.Tensor):
         raise KeyError(
-            "object_partial_bbox normalization requires object_partial_points_camera "
-            "or object_partial_center_camera in the packed dataset"
+            "object_partial_bbox normalization requires world object points/center "
+            "or their legacy camera-frame equivalents"
         )
     return _bbox_center(object_points)
 
@@ -813,7 +843,15 @@ def load_segmentation_model(
 
 def build_training_dataset(
     args: argparse.Namespace,
-) -> PackedDexGraspNetManoDataset:
+) -> torch.utils.data.Dataset:
+    if is_robodex_world_rollout_dataset(args.packed_root):
+        return RoboDexWorldRolloutDataset(
+            args.packed_root,
+            view=args.rollout_view,
+            max_samples=args.max_samples,
+            include_debug_fields=_requires_debug_fields(args),
+            segmentation_cache_root=args.segmentation_cache_root,
+        )
     return PackedDexGraspNetManoDataset(
         args.packed_root,
         max_samples=args.max_samples,
@@ -825,6 +863,16 @@ def build_training_dataset(
 def build_train_val_datasets(
     args: argparse.Namespace,
 ) -> tuple[torch.utils.data.Dataset, torch.utils.data.Dataset, PackedDexGraspNetManoDataset, str]:
+    if is_robodex_world_rollout_dataset(args.packed_root):
+        common = {
+            "view": args.rollout_view,
+            "max_samples": args.max_samples,
+            "include_debug_fields": _requires_debug_fields(args),
+            "segmentation_cache_root": args.segmentation_cache_root,
+        }
+        train_dataset = RoboDexWorldRolloutDataset(args.packed_root, split="train", **common)
+        val_dataset = RoboDexWorldRolloutDataset(args.packed_root, split="val", **common)
+        return train_dataset, val_dataset, train_dataset, "packed_split_id"
     split_path = args.packed_root / "arrays" / "split_id.npy"
     if split_path.is_file():
         train_dataset = PackedDexGraspNetManoDataset(
@@ -871,6 +919,7 @@ def build_target_normalizer(
         "grasp_generator_paired_mano_wrist_scene_contact_packed_v5",
         "grasp_generator_paired_mano_wrist_scene_contact_packed_v6",
         "grasp_generator_paired_mano_world_scene_contact_packed_v7",
+        ROBODEX_WORLD_FORMAT,
     }
     default_wrist_scale = 0.3 if is_raw_meter_v5 else dataset.normalizer.wrist_translation_scale_m
     default_pose_scale = float(np.pi) if is_raw_meter_v5 else dataset.normalizer.mano_pose_scale_rad
@@ -963,6 +1012,7 @@ def make_checkpoint(
     ema: ExponentialMovingAverage,
     normalization: dict[str, float],
     target_normalization: dict[str, Any],
+    dataset_metadata: dict[str, Any],
 ) -> dict[str, Any]:
     return {
         "model_state_dict": model.state_dict(),
@@ -971,6 +1021,8 @@ def make_checkpoint(
         "args": vars(args),
         "normalization": normalization,
         "target_normalization": target_normalization,
+        "dataset_format": dataset_metadata.get("dataset_format"),
+        "coordinate_contract": dataset_metadata.get("coordinate_contract"),
         "epoch": epoch,
         "metrics": metrics,
         "model_class": "grasp_generator.models.GraspGeneratorModel",

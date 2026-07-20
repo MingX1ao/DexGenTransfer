@@ -201,14 +201,13 @@ def main() -> None:
         world_t_grasp_palm = world_target["world_T_wrist"]
         execution = execute_refined_dexhand_grasp(
             env,
-            world_t_policy_camera=np.eye(4, dtype=np.float32),
-            refined_hand_trans=world_t_grasp_palm[:3, 3],
-            refined_hand_global_orient=Rotation.from_matrix(
+            refined_hand_trans_world=world_t_grasp_palm[:3, 3],
+            refined_hand_global_orient_world=Rotation.from_matrix(
                 world_t_grasp_palm[:3, :3]
             ).as_rotvec().astype(np.float32),
             refined_hand_joints=shadow_joints,
             refined_hand_joint_names=shadow_joint_names,
-            object_center_camera=world_t_object[:3, 3],
+            object_center_world=world_t_object[:3, 3],
             camera_names=["recording_camera"],
             config=DexHandExecutionConfig(
                 pregrasp_distance_m=args.pregrasp_distance_m,

@@ -67,6 +67,10 @@ def select_object_grasps(
 
 def dataset_row_indices(dataset: Any) -> list[int]:
     """Return packed row indices in the dataset's current split order."""
+    row_indices = getattr(dataset, "row_indices", None)
+    if row_indices is not None:
+        values = row_indices
+        return [int(index) for index in values]
     indices = getattr(dataset, "_indices", None)
     if indices is None or len(indices) != len(dataset):
         raise ValueError("dataset does not expose a valid packed-row index mapping")

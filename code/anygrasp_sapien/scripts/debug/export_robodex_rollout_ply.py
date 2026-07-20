@@ -22,6 +22,7 @@ SUPPORTED_FORMATS = {
     "dexgraspnet_robodex_world_rollout_v1",
     "dexgraspnet_robodex_world_rollout_v2",
     "dexgraspnet_robodex_world_rollout_v3",
+    "grasp_generator_robodex_world_rollout_packed_v8",
 }
 POINT_VIEWS = ("top", "side", "fused")
 SPLIT_NAMES = ("train", "val")

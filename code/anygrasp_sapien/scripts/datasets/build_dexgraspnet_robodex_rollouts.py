@@ -38,7 +38,7 @@ from grasp_generator.mano_data_generation.shadow_to_mano import (
 from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
 
 
-FORMAT = "dexgraspnet_robodex_world_rollout_v3"
+FORMAT = "grasp_generator_robodex_world_rollout_packed_v8"
 POINT_SEMANTIC_OBJECT = 1
 POINT_VIEWS = ("top", "side", "fused")
 
@@ -535,15 +535,45 @@ def _forwarded_args(args):
 
 def write_dataset_manifest(args, shard_count):
     root = args.output_root.expanduser().resolve(); shards = [json.loads((root / "shards" / f"shard_{i:03d}" / "complete.json").read_text()) for i in range(shard_count)]
+    shard_offsets = np.cumsum(
+        [0, *[int(row["num_samples"]) for row in shards[:-1]]], dtype=np.int64
+    )
+    np.save(root / "shard_offsets.npy", shard_offsets)
+    metadata_path = root / "metadata.jsonl"
+    with metadata_path.open("w", encoding="utf-8") as output:
+        for shard_id in range(shard_count):
+            shard_metadata = root / "shards" / f"shard_{shard_id:03d}" / "metadata.jsonl"
+            with shard_metadata.open("r", encoding="utf-8") as source:
+                for line in source:
+                    row = json.loads(line)
+                    row["shard_id"] = shard_id
+                    row["shard_local_index"] = int(row["dataset_index"])
+                    row["dataset_index"] = int(shard_offsets[shard_id]) + int(
+                        row["shard_local_index"]
+                    )
+                    output.write(json.dumps(row, sort_keys=True) + "\n")
     payload = {
         "dataset_format": FORMAT,
+        "storage": "sharded_npy_memmap",
+        "default_training_view": "side",
+        "available_training_views": list(POINT_VIEWS),
+        "normalization": {
+            "point_scale_m": 1.0,
+            "wrist_translation_scale_m": 1.0,
+            "mano_pose_scale_rad": 1.0,
+            "hand_joint_scale_rad": float(np.pi),
+        },
         "coordinate_contract": {
-            "frame": "robodex_world_z_up",
+            "physical_frame": "robodex_world_z_up",
             "length_unit": "meter",
-            "point_arrays_normalized": False,
-            "world_frame_only": True,
+            "stored_points_normalized": False,
+            "stored_targets_normalized": False,
+            "bbox_translation": "object_partial_bbox_center_world",
+            "network_translation_frame": "world_axes",
+            "prediction_frame_after_restore": "robodex_world_z_up",
         },
         "num_shards": shard_count,
+        "shard_offsets_array": "shard_offsets.npy",
         "num_samples": sum(row["num_samples"] for row in shards),
         "num_static_valid": sum(row.get("num_static_valid", 0) for row in shards),
         "num_success": sum(row["num_success"] for row in shards),
@@ -553,6 +583,11 @@ def write_dataset_manifest(args, shard_count):
         "static_validity": {
             "array": "static_data_valid",
             "contract": "Only rows equal to 1 may be consumed as static training data.",
+        },
+        "rollout_filter": {
+            "require_static_data_valid": True,
+            "require_rollout_success": False,
+            "contract": "Both successful and failed valid rollouts are training samples.",
         },
         "segmentation_supervision": {
             "input": "partial_points_<view>_world",

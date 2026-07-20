@@ -278,7 +278,7 @@ def main() -> None:
             world_from_source=world_t_policy_camera,
             seed=args.seed,
         )
-        generated = runtime.run(pointcloud.raw_points)
+        generated = runtime.run(pointcloud.world_points)
         robot_spec = hand_adapter.create_spec(args.hand_assets_root)
         refiner = ContactRefiner(
             robot_spec=robot_spec,
@@ -291,7 +291,7 @@ def main() -> None:
         refined = refiner.refine(
             object_points=generated.contact_points,
             contact_scores=generated.contact_scores,
-            object_camera_position=np.zeros(3, dtype=np.float32),
+            object_camera_position=world_t_policy_camera[:3, 3],
             sdf_object_points=generated.object_points,
             seed_trans=generated.robot_trans,
             seed_global_orient=generated.robot_global_orient,
@@ -304,12 +304,11 @@ def main() -> None:
             try:
                 execution = execute_refined_dexhand_grasp(
                     env,
-                    world_t_policy_camera=world_t_policy_camera,
-                    refined_hand_trans=refined.robot_trans,
-                    refined_hand_global_orient=refined.robot_global_orient,
+                    refined_hand_trans_world=refined.robot_trans,
+                    refined_hand_global_orient_world=refined.robot_global_orient,
                     refined_hand_joints=refined.robot_joints,
                     refined_hand_joint_names=generated.robot_joint_names,
-                    object_center_camera=generated.object_center,
+                    object_center_world=generated.object_center,
                     camera_names=video_cameras,
                     config=DexHandExecutionConfig(
                         pregrasp_distance_m=args.pregrasp_distance_m,
@@ -398,8 +397,8 @@ def main() -> None:
             ],
             "seed": int(args.seed),
             "robodex_root": str(robodex_root),
-            "generator_frame": f"{policy_camera}_cv_frame",
-            "pointcloud_source_frame": f"{policy_camera}_cv_frame",
+            "generator_frame": "robodex_world_z_up",
+            "pointcloud_source_frame": "robodex_world_z_up",
             "world_T_policy_camera": world_t_policy_camera.astype(float).tolist(),
             "source_depth_filter_m": [0.0, float(args.source_max_depth_m)],
             "sampled_points_by_camera": {
@@ -410,7 +409,7 @@ def main() -> None:
             },
             "scene_point_stats": _pointcloud_stats(generated.scene_points),
             "segmented_object_point_stats": _pointcloud_stats(generated.object_points),
-            "segmented_object_center_side_camera": generated.object_center.astype(
+            "segmented_object_bbox_center_world": generated.object_center.astype(
                 float
             ).tolist(),
             "segmentation_score_stats": _score_stats(generated.segmentation_scores),
@@ -507,15 +506,15 @@ def _export_debug(
     )
     write_point_cloud_ply(
         output_dir / "segmented_object_points_world.ply",
-        transform_points(world_t_policy_camera, generated.object_points),
+        generated.object_points,
         (80, 170, 255),
     )
     write_colored_point_cloud_ply(
         output_dir / "scene_contact_scores_world.ply",
-        transform_points(world_t_policy_camera, generated.contact_points),
+        generated.contact_points,
         _heatmap_colors(generated.contact_scores),
     )
-    mano_vertices = transform_points(world_t_policy_camera, generated.mano_vertices)
+    mano_vertices = generated.mano_vertices
     write_colored_mesh_ply(
         output_dir / "mano_prior_world.ply",
         mano_vertices,
@@ -535,8 +534,6 @@ def _export_debug(
         trans=refined.robot_trans,
         global_orient=refined.robot_global_orient,
     )
-    seed_vertices = transform_points(world_t_policy_camera, seed_vertices)
-    refined_vertices = transform_points(world_t_policy_camera, refined_vertices)
     write_colored_mesh_ply(
         output_dir / "retargeted_hand_world.ply",
         seed_vertices,

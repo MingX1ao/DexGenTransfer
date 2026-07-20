@@ -13,7 +13,8 @@ import torch.distributed as dist
 from torch.utils.data import DataLoader, DistributedSampler
 from tqdm import tqdm
 
-from grasp_generator.datasets import PackedDexGraspNetManoDataset
+from grasp_generator.datasets import PackedDexGraspNetManoDataset, RoboDexWorldRolloutDataset
+from grasp_generator.datasets.robodex_world_rollout_dataset import is_robodex_world_rollout_dataset
 from grasp_generator.models import (
     PointNetPlusPlusSegmentation,
     resample_object_points_with_indices,
@@ -25,6 +26,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Cache frozen point-segmentation predictions by packed dataset row."
     )
     parser.add_argument("--packed-root", type=Path, required=True)
+    parser.add_argument("--rollout-view", choices=("top", "side", "fused"), default=None)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--threshold", type=float, default=0.5)
@@ -64,7 +66,12 @@ def cache_predictions(args: argparse.Namespace) -> dict[str, Any]:
         if not dist.is_initialized():
             dist.init_process_group(backend=str(args.backend))
 
-    dataset = PackedDexGraspNetManoDataset(args.packed_root)
+    is_world = is_robodex_world_rollout_dataset(args.packed_root)
+    dataset = (
+        RoboDexWorldRolloutDataset(args.packed_root, view=args.rollout_view)
+        if is_world
+        else PackedDexGraspNetManoDataset(args.packed_root)
+    )
     sampler = (
         DistributedSampler(
             dataset,
@@ -91,6 +98,7 @@ def cache_predictions(args: argparse.Namespace) -> dict[str, Any]:
 
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
     _validate_normalization(checkpoint, dataset.normalizer.point_scale_m)
+    _validate_coordinate_contract(checkpoint, dataset.metadata.get("coordinate_contract"))
     model = _make_model(checkpoint).to(device)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval().requires_grad_(False)
@@ -186,12 +194,16 @@ def _make_model(checkpoint: dict[str, Any]) -> PointNetPlusPlusSegmentation:
 
 def _metadata(
     args: argparse.Namespace,
-    dataset: PackedDexGraspNetManoDataset,
+    dataset: PackedDexGraspNetManoDataset | RoboDexWorldRolloutDataset,
     *,
     status: str,
 ) -> dict[str, Any]:
     return {
-        "cache_format": "grasp_generator_point_segmentation_cache_v1",
+        "cache_format": (
+            "grasp_generator_point_segmentation_cache_v2"
+            if isinstance(dataset, RoboDexWorldRolloutDataset)
+            else "grasp_generator_point_segmentation_cache_v1"
+        ),
         "status": status,
         "packed_root": args.packed_root.resolve().as_posix(),
         "checkpoint": args.checkpoint.resolve().as_posix(),
@@ -199,6 +211,8 @@ def _metadata(
         "point_count": int(args.point_count),
         "threshold": float(args.threshold),
         "point_scale_m": float(dataset.normalizer.point_scale_m),
+        "coordinate_contract": dataset.metadata.get("coordinate_contract"),
+        "rollout_view": getattr(dataset, "view", None),
     }
 
 
@@ -212,6 +226,18 @@ def _validate_normalization(checkpoint: dict[str, Any], point_scale_m: float) ->
             "segmentation checkpoint point_scale_m does not match packed dataset: "
             f"{checkpoint_scale} != {point_scale_m}"
         )
+
+
+def _validate_coordinate_contract(
+    checkpoint: dict[str, Any], dataset_contract: dict[str, Any] | None
+) -> None:
+    if dataset_contract is None:
+        return
+    checkpoint_contract = checkpoint.get("coordinate_contract")
+    if not isinstance(checkpoint_contract, dict):
+        raise ValueError("segmentation checkpoint has no coordinate_contract")
+    if checkpoint_contract.get("physical_frame") != dataset_contract.get("physical_frame"):
+        raise ValueError("segmentation checkpoint and dataset coordinate frames differ")
 
 
 def _validate_args(args: argparse.Namespace) -> None:

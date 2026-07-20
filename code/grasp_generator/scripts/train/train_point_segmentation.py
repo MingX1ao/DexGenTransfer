@@ -15,7 +15,8 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, DistributedSampler
 from tqdm import tqdm
 
-from grasp_generator.datasets import PackedDexGraspNetManoDataset
+from grasp_generator.datasets import PackedDexGraspNetManoDataset, RoboDexWorldRolloutDataset
+from grasp_generator.datasets.robodex_world_rollout_dataset import is_robodex_world_rollout_dataset
 from grasp_generator.models import PointNetPlusPlusSegmentation
 
 
@@ -25,6 +26,7 @@ OBJECT_SEMANTIC_ID = 1
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train PointNet++ object segmentation on packed v5/v6 scenes.")
     parser.add_argument("--packed-root", type=Path, required=True)
+    parser.add_argument("--rollout-view", choices=("top", "side", "fused"), default=None)
     parser.add_argument(
         "--output-root",
         type=Path,
@@ -76,17 +78,25 @@ def train_point_segmentation(args: argparse.Namespace) -> dict[str, Any]:
     np.random.seed(int(args.seed) + rank)
     _configure_torch_runtime(device)
 
-    train_dataset = PackedDexGraspNetManoDataset(
+    dataset_class = (
+        RoboDexWorldRolloutDataset
+        if is_robodex_world_rollout_dataset(args.packed_root)
+        else PackedDexGraspNetManoDataset
+    )
+    dataset_kwargs = {"view": args.rollout_view} if dataset_class is RoboDexWorldRolloutDataset else {}
+    train_dataset = dataset_class(
         args.packed_root,
         max_samples=args.max_samples,
         include_semantic_fields=True,
         split="train",
+        **dataset_kwargs,
     )
-    val_dataset = PackedDexGraspNetManoDataset(
+    val_dataset = dataset_class(
         args.packed_root,
         max_samples=args.max_samples,
         include_semantic_fields=True,
         split="val",
+        **dataset_kwargs,
     )
     train_sampler = None
     val_sampler = None
@@ -221,6 +231,7 @@ def train_point_segmentation(args: argparse.Namespace) -> dict[str, Any]:
                 epoch=epoch,
                 metrics=metrics,
                 normalization=train_dataset.normalizer.config(),
+                coordinate_contract=train_dataset.metadata.get("coordinate_contract"),
             )
             torch.save(checkpoint, latest_path)
             selection = float(metrics["val_iou"])
@@ -341,12 +352,14 @@ def _make_checkpoint(
     epoch: int,
     metrics: dict[str, Any],
     normalization: dict[str, float],
+    coordinate_contract: dict[str, Any] | None,
 ) -> dict[str, Any]:
     return {
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "args": vars(args),
         "normalization": normalization,
+        "coordinate_contract": coordinate_contract,
         "epoch": int(epoch),
         "metrics": metrics,
         "model_class": "grasp_generator.models.PointNetPlusPlusSegmentation",

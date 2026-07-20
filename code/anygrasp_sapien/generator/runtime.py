@@ -58,6 +58,10 @@ class GeneratorRuntimeOutput:
     retarget_fit_error: dict[str, float]
     metadata: dict[str, Any]
 
+    @property
+    def object_bbox_center_world(self) -> np.ndarray:
+        return self.object_center
+
 
 class GeneratorRuntime:
     """Online prior inference following the packed-dataset validation contracts."""
@@ -72,6 +76,9 @@ class GeneratorRuntime:
         contact_checkpoint = _load_checkpoint(config.contact_checkpoint, self.device)
         contact_backbone_path = _resolve_backbone_checkpoint_path(contact_checkpoint)
         segmentation_checkpoint = _load_checkpoint(config.segmentation_checkpoint, self.device)
+        _require_world_contract(generator_checkpoint, "generator")
+        _require_world_contract(segmentation_checkpoint, "segmentation")
+        _require_world_contract(contact_checkpoint, "contact")
         _validate_shared_backbone_contract(
             generator_checkpoint_path=config.generator_checkpoint,
             generator_checkpoint=generator_checkpoint,
@@ -154,12 +161,12 @@ class GeneratorRuntime:
             "seed": int(config.seed),
             "hand_type": hand_adapter.hand_type,
             "device": str(self.device),
-            "frame": "policy_camera_cv",
+            "frame": "robodex_world_z_up",
         }
 
     @torch.no_grad()
-    def run(self, scene_points: np.ndarray) -> GeneratorRuntimeOutput:
-        scene_raw = _validate_points(scene_points, "scene_points")
+    def run(self, scene_points_world: np.ndarray) -> GeneratorRuntimeOutput:
+        scene_raw = _validate_points(scene_points_world, "scene_points_world")
         scene_segmentation = self.segmentation_normalizer.normalize_points(scene_raw)
         scene_segmentation_t = torch.as_tensor(
             scene_segmentation, dtype=torch.float32, device=self.device
@@ -556,6 +563,15 @@ def _partial_points_source(checkpoint: dict[str, Any]) -> str:
 
 def _point_translation_normalization(checkpoint: dict[str, Any]) -> str:
     return _checkpoint_contract(checkpoint, "point_translation_normalization")
+
+
+def _require_world_contract(checkpoint: dict[str, Any], role: str) -> None:
+    contract = checkpoint.get("coordinate_contract")
+    if not isinstance(contract, dict):
+        raise ValueError(f"{role} checkpoint has no coordinate_contract")
+    frame = contract.get("physical_frame")
+    if frame != "robodex_world_z_up":
+        raise ValueError(f"{role} checkpoint is not world-frame compatible: {frame!r}")
 
 
 def _mano_translation_for_wrist(

@@ -169,12 +169,11 @@ class _ControllerContract:
 def execute_refined_dexhand_grasp(
     env,
     *,
-    world_t_policy_camera: np.ndarray,
-    refined_hand_trans: np.ndarray,
-    refined_hand_global_orient: np.ndarray,
+    refined_hand_trans_world: np.ndarray,
+    refined_hand_global_orient_world: np.ndarray,
     refined_hand_joints: np.ndarray,
     refined_hand_joint_names: list[str],
-    object_center_camera: np.ndarray,
+    object_center_world: np.ndarray,
     camera_names: list[str],
     config: DexHandExecutionConfig | None = None,
 ) -> DexHandExecutionResult:
@@ -188,14 +187,14 @@ def execute_refined_dexhand_grasp(
     hand_controller = contract.hand
 
     world_t_hand_root = _transform_pose(
-        world_t_policy_camera,
-        refined_hand_trans,
-        refined_hand_global_orient,
+        np.eye(4, dtype=np.float32),
+        refined_hand_trans_world,
+        refined_hand_global_orient_world,
     )
     hand_root_t_palm = np.eye(4, dtype=np.float32)
     hand_root_t_palm[2, 3] = float(config.palm_offset_from_hand_root_m)
     world_t_grasp_palm = (world_t_hand_root @ hand_root_t_palm).astype(np.float32)
-    object_center_world = _transform_point(world_t_policy_camera, object_center_camera)
+    object_center_world = np.asarray(object_center_world, dtype=np.float32).reshape(3)
     approach = _normalize(object_center_world - world_t_grasp_palm[:3, 3])
 
     world_t_pregrasp_palm = world_t_grasp_palm.copy()

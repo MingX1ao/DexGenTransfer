@@ -12,6 +12,10 @@ import torch
 from tqdm import tqdm
 
 from grasp_generator.datasets import PackedDexGraspNetManoDataset
+from grasp_generator.datasets.robodex_world_rollout_dataset import (
+    RoboDexWorldRolloutDataset,
+    is_robodex_world_rollout_dataset,
+)
 from grasp_generator.datasets.packed_mano_dataset import GraspDataNormalizer, GraspTargetNormalizer
 from grasp_generator.datasets.ply import (
     write_colored_mesh_ply,
@@ -152,16 +156,19 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
     training_args = _training_args_from_checkpoint(checkpoint)
     segmentation_cache_root = _resolve_segmentation_cache_root(args, training_args)
-    dataset = PackedDexGraspNetManoDataset(
-        args.packed_root,
-        include_metadata=True,
-        include_debug_fields=True,
-        include_contact_fields=True,
-        segmentation_cache_root=segmentation_cache_root,
-        split=None if args.split == "all" else args.split,
-    )
+    world_dataset = is_robodex_world_rollout_dataset(args.packed_root)
+    dataset_class = RoboDexWorldRolloutDataset if world_dataset else PackedDexGraspNetManoDataset
+    dataset_kwargs = {
+        "include_metadata": True,
+        "include_debug_fields": True,
+        "include_contact_fields": True,
+        "split": None if args.split == "all" else args.split,
+    }
+    if segmentation_cache_root is not None:
+        dataset_kwargs["segmentation_cache_root"] = segmentation_cache_root
+    dataset = dataset_class(args.packed_root, **dataset_kwargs)
     scene_dataset = (
-        PackedDexGraspNetManoDataset(
+        dataset_class(
             args.packed_root,
             include_debug_fields=True,
             include_contact_fields=True,
@@ -376,32 +383,44 @@ def _export_one_sample(
         target_normalizer=target_normalizer,
     )
 
-    object_center_camera = (
-        batch.get("object_center_camera", torch.zeros_like(batch["wrist_translation"]))[0]
+    object_center = (
+        batch.get(
+            "object_bbox_center_world",
+            batch.get("object_center_camera", torch.zeros_like(batch["wrist_translation"])),
+        )[0]
         .detach()
         .cpu()
         .numpy()
         .astype(np.float32)
     )
-    prior_wrist_raw += object_center_camera
-    posterior_wrist_raw += object_center_camera
+    prior_wrist_raw += object_center
+    posterior_wrist_raw += object_center
     gt_wrist_raw = (
         batch["wrist_translation"][0].detach().cpu().numpy().astype(np.float32)
-        + object_center_camera
+        + object_center
     )
     gt_orient_raw = sample["mano_orient_raw"].detach().cpu().numpy().astype(np.float32)
     gt_hand_pose_raw = sample["hand_pose_raw"].detach().cpu().numpy().astype(np.float32)
     mano_betas = sample["mano_betas"].detach().cpu().numpy().astype(np.float32)
 
-    object_t_camera = sample["object_T_camera"].detach().cpu().numpy().astype(np.float32)
-    camera_t_object = _invert_transform(object_t_camera)
-    partial_points_camera = (
-        sample["object_partial_points_camera"].detach().cpu().numpy().astype(np.float32)
-    )
-    partial_points_object = _transform_points(object_t_camera, partial_points_camera)
-    contact_points_camera = sample["partial_points_raw"].detach().cpu().numpy().astype(np.float32)
-    contact_points_object = _transform_points(object_t_camera, contact_points_camera)
-    sdf_points_object = sample["full_points_object"].detach().cpu().numpy().astype(np.float32)
+    is_world = "object_partial_points_world" in sample
+    if is_world:
+        export_frame = "world"
+        frame_transform = np.eye(4, dtype=np.float32)
+        partial_points_export = _sample_numpy(sample, "object_partial_points_world")
+        contact_points_export = _sample_numpy(sample, "partial_points_raw")
+        sdf_points_export = _sample_numpy(sample, "full_points_world")
+    else:
+        export_frame = "object"
+        object_t_camera = _sample_numpy(sample, "object_T_camera")
+        frame_transform = _invert_transform(object_t_camera)
+        partial_points_export = _transform_points(
+            object_t_camera, _sample_numpy(sample, "object_partial_points_camera")
+        )
+        contact_points_export = _transform_points(
+            object_t_camera, _sample_numpy(sample, "partial_points_raw")
+        )
+        sdf_points_export = _sample_numpy(sample, "full_points_object")
     # `sample` may use the generator's 2048-point segmentation cache, while a
     # scene contact head predicts the original 8192 points.
     contact_target_sample = (
@@ -423,21 +442,12 @@ def _export_one_sample(
             f"source={contact_training_args.partial_points_source}"
         )
 
-    gt_global_orient = _mano_orient_camera_to_object(
-        object_t_camera,
-        gt_orient_raw,
-    )
-    prior_global_orient = _mano_orient_camera_to_object(
-        object_t_camera,
-        prior_orient_raw,
-    )
-    posterior_global_orient = _mano_orient_camera_to_object(
-        object_t_camera,
-        posterior_orient_raw,
-    )
+    gt_global_orient = gt_orient_raw if is_world else _mano_orient_camera_to_object(object_t_camera, gt_orient_raw)
+    prior_global_orient = prior_orient_raw if is_world else _mano_orient_camera_to_object(object_t_camera, prior_orient_raw)
+    posterior_global_orient = posterior_orient_raw if is_world else _mano_orient_camera_to_object(object_t_camera, posterior_orient_raw)
     gt_translation = _mano_translation_for_wrist_camera(
         mano_model=mano_model,
-        object_t_camera=object_t_camera,
+        object_t_camera=np.eye(4, dtype=np.float32) if is_world else object_t_camera,
         wrist_translation_camera=gt_wrist_raw,
         global_orient=gt_global_orient,
         hand_pose=gt_hand_pose_raw,
@@ -445,7 +455,7 @@ def _export_one_sample(
     )
     prior_translation = _mano_translation_for_wrist_camera(
         mano_model=mano_model,
-        object_t_camera=object_t_camera,
+        object_t_camera=np.eye(4, dtype=np.float32) if is_world else object_t_camera,
         wrist_translation_camera=prior_wrist_raw,
         global_orient=prior_global_orient,
         hand_pose=prior_hand_pose_raw,
@@ -453,7 +463,7 @@ def _export_one_sample(
     )
     posterior_translation = _mano_translation_for_wrist_camera(
         mano_model=mano_model,
-        object_t_camera=object_t_camera,
+        object_t_camera=np.eye(4, dtype=np.float32) if is_world else object_t_camera,
         wrist_translation_camera=posterior_wrist_raw,
         global_orient=posterior_global_orient,
         hand_pose=posterior_hand_pose_raw,
@@ -481,29 +491,30 @@ def _export_one_sample(
         betas=mano_betas,
         transl=posterior_translation,
     )
-    partial_object_path = output_dir / "object_partial_points_object.ply"
-    gt_object_path = output_dir / "mano_gt_object.ply"
-    prior_object_path = output_dir / "mano_prior_object.ply"
-    posterior_object_path = output_dir / "mano_posterior_object.ply"
+    partial_object_path = output_dir / f"object_partial_points_{export_frame}.ply"
+    gt_object_path = output_dir / f"mano_gt_{export_frame}.ply"
+    prior_object_path = output_dir / f"mano_prior_{export_frame}.ply"
+    posterior_object_path = output_dir / f"mano_posterior_{export_frame}.ply"
     contact_paths = {
-        "contact_gt_object": output_dir / "contact_gt_object.ply",
-        "contact_pred_object": output_dir / "contact_pred_object.ply",
-        "contact_abs_error_object": output_dir / "contact_abs_error_object.ply",
+        f"contact_gt_{export_frame}": output_dir / f"contact_gt_{export_frame}.ply",
+        f"contact_pred_{export_frame}": output_dir / f"contact_pred_{export_frame}.ply",
+        f"contact_abs_error_{export_frame}": output_dir / f"contact_abs_error_{export_frame}.ply",
     }
-    write_point_cloud_ply(partial_object_path, partial_points_object, rgb=OBJECT_COLOR)
+    contact_path_values = list(contact_paths.values())
+    write_point_cloud_ply(partial_object_path, partial_points_export, rgb=OBJECT_COLOR)
     write_colored_point_cloud_ply(
-        contact_paths["contact_gt_object"],
-        contact_points_object,
+        contact_path_values[0],
+        contact_points_export,
         _heatmap_colors(contact_target),
     )
     write_colored_point_cloud_ply(
-        contact_paths["contact_pred_object"],
-        contact_points_object,
+        contact_path_values[1],
+        contact_points_export,
         _heatmap_colors(contact_scores),
     )
     write_colored_point_cloud_ply(
-        contact_paths["contact_abs_error_object"],
-        contact_points_object,
+        contact_path_values[2],
+        contact_points_export,
         _heatmap_colors(np.abs(contact_scores - contact_target)),
     )
     write_colored_mesh_ply(
@@ -535,7 +546,7 @@ def _export_one_sample(
         )
         retargeted = hand_exporter.retarget_prediction(
             prediction=prediction,
-            gripper_t_object=camera_t_object,
+            gripper_t_object=frame_transform,
         )
         hand_metadata = {
             "hand_type": hand_exporter.debug_spec.hand_type,
@@ -554,10 +565,14 @@ def _export_one_sample(
             raise RuntimeError("contact_refiner is required when hand retargeting is enabled")
         with torch.enable_grad():
             refined = contact_refiner.refine(
-                object_points=contact_points_object,
+                object_points=contact_points_export,
                 contact_scores=contact_scores,
-                object_camera_position=object_t_camera[:3, 3],
-                sdf_object_points=sdf_points_object,
+                object_camera_position=(
+                    _sample_numpy(sample, "view_origin_world")
+                    if is_world
+                    else object_t_camera[:3, 3]
+                ),
+                sdf_object_points=sdf_points_export,
                 seed_trans=retargeted.robot_trans,
                 seed_global_orient=retargeted.robot_global_orient,
                 seed_joints=retargeted.robot_joints,
@@ -586,16 +601,16 @@ def _export_one_sample(
         "object_code": str(sample["object_code"]),
         "grasp_index": int(sample["grasp_index"]),
         "frame_contract": (
-            "Training uses partial_points/full_points in the camera frame; "
-            "object_partial_center_camera is subtracted before inference and restored "
-            "on predicted wrist translations before export; object_T_camera then maps "
-            "the camera frame into the object frame."
+            "World-frame inputs and wrist targets subtract object_bbox_center_world at "
+            "the network boundary and restore it on prediction."
+            if is_world
+            else "Legacy camera-frame packed contract exported in the object frame."
         ),
-        "object_partial_center_camera": object_center_camera.tolist(),
-        "object_partial_points_object_ply": partial_object_path.as_posix(),
-        "mano_gt_object_ply": gt_object_path.as_posix(),
-        "mano_prior_object_ply": prior_object_path.as_posix(),
-        "mano_posterior_object_ply": posterior_object_path.as_posix(),
+        f"object_bbox_center_{'world' if is_world else 'camera'}": object_center.tolist(),
+        f"object_partial_points_{export_frame}_ply": partial_object_path.as_posix(),
+        f"mano_gt_{export_frame}_ply": gt_object_path.as_posix(),
+        f"mano_prior_{export_frame}_ply": prior_object_path.as_posix(),
+        f"mano_posterior_{export_frame}_ply": posterior_object_path.as_posix(),
         "contact_ply_files": {
             key: path.as_posix() for key, path in sorted(contact_paths.items())
         },
@@ -604,20 +619,15 @@ def _export_one_sample(
         "contact_logit_min": float(contact_logits.min()),
         "contact_logit_max": float(contact_logits.max()),
         **hand_metadata,
-        "gt_wrist_translation_camera_raw": gt_wrist_raw.tolist(),
-        "prior_wrist_translation_camera_raw": prior_wrist_raw.tolist(),
-        "posterior_wrist_translation_camera_raw": posterior_wrist_raw.tolist(),
-        "gt_mano_global_orient_object": gt_global_orient.tolist(),
-        "prior_mano_global_orient_object": prior_global_orient.tolist(),
-        "posterior_mano_global_orient_object": posterior_global_orient.tolist(),
-        "gt_mano_translation_object": gt_translation.tolist(),
-        "prior_mano_translation_object": prior_translation.tolist(),
-        "posterior_mano_translation_object": posterior_translation.tolist(),
-        "gt_mano_translation_camera": gt_wrist_raw[:3].tolist(),
-        "prior_mano_translation_camera": prior_wrist_raw[:3].tolist(),
-        "posterior_mano_translation_camera": posterior_wrist_raw[:3].tolist(),
-        "camera_offset_m": float(_sample_numpy(sample, "camera_offset_m")),
-        "view_jitter_rotvec": _sample_numpy(sample, "view_jitter_rotvec").astype(float).tolist(),
+        f"gt_wrist_translation_{export_frame}": gt_wrist_raw.tolist(),
+        f"prior_wrist_translation_{export_frame}": prior_wrist_raw.tolist(),
+        f"posterior_wrist_translation_{export_frame}": posterior_wrist_raw.tolist(),
+        f"gt_mano_global_orient_{export_frame}": gt_global_orient.tolist(),
+        f"prior_mano_global_orient_{export_frame}": prior_global_orient.tolist(),
+        f"posterior_mano_global_orient_{export_frame}": posterior_global_orient.tolist(),
+        f"gt_mano_translation_{export_frame}": gt_translation.tolist(),
+        f"prior_mano_translation_{export_frame}": prior_translation.tolist(),
+        f"posterior_mano_translation_{export_frame}": posterior_translation.tolist(),
         "prior_metrics": _prediction_metrics(
             wrist_raw=prior_wrist_raw,
             mano_orient_raw=prior_orient_raw,
@@ -635,6 +645,11 @@ def _export_one_sample(
             gt_hand_pose_raw=gt_hand_pose_raw,
         ),
     }
+    if not is_world:
+        metadata["camera_offset_m"] = float(_sample_numpy(sample, "camera_offset_m"))
+        metadata["view_jitter_rotvec"] = _sample_numpy(
+            sample, "view_jitter_rotvec"
+        ).astype(float).tolist()
     _write_json(output_dir / "metadata.json", metadata)
     return metadata
 
@@ -669,7 +684,10 @@ def _predict_contact_scores(
     apply_partial_points_source(batch, args=training_args)
     if str(training_args.point_translation_normalization) != "none":
         apply_point_translation_normalization(batch, args=training_args)
-        contact_points = contact_points - batch["object_center_camera"].unsqueeze(1)
+        center = batch.get("object_bbox_center_world", batch.get("object_center_camera"))
+        if not isinstance(center, torch.Tensor):
+            raise KeyError("bbox translation requires a stored object center")
+        contact_points = contact_points - center.unsqueeze(1)
     backbone_points = batch["partial_points"].to(device)
     contact_points = contact_points.to(device)
     encoded = backbone.encoder(backbone_points)

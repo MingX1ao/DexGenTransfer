@@ -15,7 +15,8 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, DistributedSampler
 from tqdm import tqdm
 
-from grasp_generator.datasets import PackedDexGraspNetManoDataset
+from grasp_generator.datasets import PackedDexGraspNetManoDataset, RoboDexWorldRolloutDataset
+from grasp_generator.datasets.robodex_world_rollout_dataset import is_robodex_world_rollout_dataset
 from grasp_generator.models import ContactMapHead, GraspGeneratorModel
 from grasp_generator.scripts.train.train_grasp_generator import (
     apply_partial_points_source,
@@ -160,21 +161,27 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
         point_translation_normalization == "object_partial_bbox"
         or partial_points_source == "object"
     )
-    train_dataset = PackedDexGraspNetManoDataset(
-        args.packed_root,
-        max_samples=args.max_samples,
-        include_contact_fields=True,
-        include_debug_fields=include_debug_fields,
-        segmentation_cache_root=args.segmentation_cache_root,
-        split="train",
+    dataset_class = (
+        RoboDexWorldRolloutDataset
+        if is_robodex_world_rollout_dataset(args.packed_root)
+        else PackedDexGraspNetManoDataset
     )
-    val_dataset = PackedDexGraspNetManoDataset(
+    dataset_kwargs = {"segmentation_cache_root": args.segmentation_cache_root}
+    train_dataset = dataset_class(
         args.packed_root,
         max_samples=args.max_samples,
         include_contact_fields=True,
         include_debug_fields=include_debug_fields,
-        segmentation_cache_root=args.segmentation_cache_root,
+        split="train",
+        **dataset_kwargs,
+    )
+    val_dataset = dataset_class(
+        args.packed_root,
+        max_samples=args.max_samples,
+        include_contact_fields=True,
+        include_debug_fields=include_debug_fields,
         split="val",
+        **dataset_kwargs,
     )
     train_sampler = None
     val_sampler = None
@@ -330,6 +337,7 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
                 posterior_conditioning=posterior_conditioning,
                 partial_points_source=partial_points_source,
                 point_translation_normalization=point_translation_normalization,
+                coordinate_contract=train_dataset.metadata.get("coordinate_contract"),
             )
             torch.save(checkpoint_payload, latest_path)
             selection = float(metrics["val_heatmap_correlation"]) + float(metrics["val_topk_recall"])
@@ -569,6 +577,7 @@ def _make_checkpoint(
     posterior_conditioning: str,
     partial_points_source: str,
     point_translation_normalization: str,
+    coordinate_contract: dict[str, Any] | None,
 ) -> dict[str, Any]:
     stored_args = dict(vars(args))
     stored_args["partial_points_source"] = str(partial_points_source)
@@ -586,6 +595,7 @@ def _make_checkpoint(
         "posterior_conditioning": posterior_conditioning,
         "partial_points_source": str(partial_points_source),
         "point_translation_normalization": str(point_translation_normalization),
+        "coordinate_contract": coordinate_contract,
         "contact_head_config": {
             "hidden_dim": int(args.hidden_dim),
             "num_layers": int(args.num_layers),
