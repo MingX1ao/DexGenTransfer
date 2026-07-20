@@ -284,31 +284,30 @@ OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
 
 ## Cheap DexGraspNet Workspace Filter
 
-Filter raw free-hand poses before MANO fitting or scene generation, using only
-batched wrist orientation, wrist/pregrasp height, and coarse robot workspace
-constraints. This does not run IK, load meshes, or start a simulator:
+Filter raw free-hand poses before MANO fitting or scene generation using only
+the wrist orientation. This does not run IK, load meshes, or start a simulator.
+The default filter keeps wrist directions facing world/object `+X`, rejects
+palms within 30 degrees of `+Z`, and rejects palms inside a 90-degree-wide cone
+around `-Y` (45-degree cone half-angle). The palm direction follows the Shadow
+Hand convention and is wrist-local `-Y`:
 
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.datasets.filter_dexgraspnet_grasps_by_workspace \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --output-root outputs/grasp_generator/dexgraspnet_workspace_filter \
-  --robot-base-position -0.615 0.0 0.0 \
-  --pregrasp-distance-m 0.10 \
-  --approach-azimuth-min-deg -60 \
-  --approach-azimuth-max-deg 60 \
-  --approach-elevation-min-deg -20 \
-  --approach-elevation-max-deg 35 \
-  --max-palm-down-angle-deg 55 \
-  --min-wrist-height-m 0.05 \
-  --max-wrist-height-m 0.45 \
-  --min-base-distance-m 0.25 \
-  --max-base-distance-m 0.85 \
+  --upward-cone-half-angle-deg 30 \
+  --negative-y-cone-half-angle-deg 45 \
   --overwrite
 ```
 
+Omitting the two cone arguments uses the same defaults. The command above is a
+full-dataset run; use `--max-objects` or `--max-grasps-per-object` only for
+smoke tests.
+
 `filter.json` reports independent and sequential pass rates for tuning the
-thresholds. For kept row `i`, use
+orientation thresholds, including `palm_negative_y_angle_deg` quantiles. For
+kept row `i`, use
 `object_codes[kept_object_indices[i]]` and `kept_grasp_indices[i]` to identify
 the raw DexGraspNet grasp. The filter assumes the raw DexGraspNet frame is the
 intended world frame; apply any independent object placement transform before

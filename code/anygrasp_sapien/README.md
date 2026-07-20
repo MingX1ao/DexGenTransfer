@@ -66,6 +66,237 @@ export CUDA_VISIBLE_DEVICES=0
 The scripts require SAPIEN/ManiSkill CUDA rendering. In this workspace they must
 be run outside the restricted sandbox.
 
+### DexGraspNet RoboDex Rollout Dataset
+
+The rollout builder reads the retained candidates from the DexGraspNet
+orientation prefilter and writes independent GPU shards. Every candidate keeps
+world-frame static data, including top-camera, randomized right-side-camera,
+and balanced fused point clouds. Cameras are rendered only once at the initial
+state. Rollout steps use state observations and do not save images or point
+clouds. Successful grasps additionally store the complete right-arm joint-angle
+trajectory and phase IDs.
+
+For each view the dataset stores both the partial scene cloud and an object-only
+partial cloud derived from simulator instance segmentation. The GT object-only
+bbox arrays (`min`, `max`, `center`, and `extent`) support generator training in
+`object` mode. They are not the runtime bbox contract: online runtime first runs
+the segmentation model on the scene cloud and computes the bbox center from its
+predicted object-only cloud. Likewise, `segmentation_cache` training uses the
+predicted points and center written by the segmentation cache, not these GT bbox
+arrays.
+
+All point, bbox, transform, and grasp-target arrays use the RoboDex world frame
+and meter units without point normalization. Consume a row as static training
+data only when `static_data_valid.npy` is 1; this prevents a preprocessing or
+rendering exception from exposing its zero-initialized array slots as data.
+
+Run all commands from the repository root after activating the environment:
+
+```bash
+cd /data/home/wjh/Gripper-Hand-Adapter
+conda activate grasp-generator
+
+export PYTHONPATH=/data/home/wjh/Gripper-Hand-Adapter/code
+export MPLCONFIGDIR=/tmp/matplotlib-cache
+```
+
+First run a real single-GPU small-sample test. This uses the normal rollout
+phase lengths while reducing the number of candidates and point-cloud sizes:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 \
+python code/anygrasp_sapien/scripts/datasets/build_dexgraspnet_robodex_rollouts.py \
+  --filter-root outputs/grasp_generator/dexgraspnet_workspace_filter \
+  --output-root /tmp/dexgraspnet_robodex_rollout_smoke \
+  --shard-id 0 \
+  --shard-count 1 \
+  --max-samples 10 \
+  --num-points 512 \
+  --full-num-points 512 \
+  --surface-sample-count 1024 \
+  --camera-width 160 \
+  --camera-height 120 \
+  --overwrite
+```
+
+Inspect the smoke-test result with:
+
+```bash
+cat /tmp/dexgraspnet_robodex_rollout_smoke/shards/shard_000/dataset.json
+head -n 10 /tmp/dexgraspnet_robodex_rollout_smoke/shards/shard_000/metadata.jsonl
+```
+
+Before starting a long job, verify the eight-worker launch, candidate
+partitioning, shard schemas, and final manifest without initializing SAPIEN:
+
+```bash
+python code/anygrasp_sapien/scripts/datasets/build_dexgraspnet_robodex_rollouts.py \
+  --filter-root outputs/grasp_generator/dexgraspnet_workspace_filter \
+  --output-root outputs/anygrasp_sapien/dexgraspnet_robodex_rollout \
+  --gpu-ids 0,1,2,3,4,5,6,7 \
+  --max-samples 8 \
+  --overwrite \
+  --no-progress
+```
+
+Run the complete 8-GPU build with the default 8192-point partial clouds and
+2048-point full clouds:
+
+```bash
+python code/anygrasp_sapien/scripts/datasets/build_dexgraspnet_robodex_rollouts.py \
+  --filter-root outputs/grasp_generator/dexgraspnet_workspace_filter \
+  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts \
+  --gpu-ids 0,1,2,3,4,5,6,7
+```
+
+The launcher binds one worker to each listed GPU through
+`CUDA_VISIBLE_DEVICES`. Candidates are assigned by object index so grasps for
+one object stay in one shard and can reuse the loaded environment. Worker logs
+are written to:
+
+```text
+<output-root>/worker_000.log
+...
+<output-root>/worker_007.log
+```
+
+Monitor a running build with:
+
+```bash
+watch -n 2 nvidia-smi
+tail -f /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts/worker_000.log
+```
+
+Export randomly selected successful rollout samples to world-frame PLY files:
+
+```bash
+PYTHONPATH=code python -m anygrasp_sapien.scripts.debug.export_robodex_rollout_ply \
+  --rollout-root outputs/anygrasp_sapien/dexgraspnet_robodex_rollout \
+  --output-dir outputs/anygrasp_sapien/rollout_ply_debug \
+  --status all \
+  --view all \
+  --num-objects 16 \
+  --grasps-per-object 2 \
+  --overwrite
+```
+
+Each sample directory contains semantic, soft-contact, binary-contact,
+object-only, full-object, MANO mesh, and combined-scene PLY files. In semantic
+PLYs, object points are blue and the remaining scene is gray. Contact heatmaps
+range from cyan/purple at zero to red at one. Use `--status failure` to inspect
+failed grasps, `--split train|val` to select a split, or `--skip-mano` when MANO
+assets are unavailable.
+
+Each completed shard contains fixed-size arrays and sparse successful
+trajectories:
+
+```text
+<output-root>/
+├── dataset.json
+├── worker_000.log
+└── shards/
+    └── shard_000/
+        ├── dataset.json
+        ├── complete.json
+        ├── metadata.jsonl
+        ├── arrays/
+        │   ├── partial_points_top_world.npy
+        │   ├── partial_points_side_world.npy
+        │   ├── partial_points_fused_world.npy
+        │   ├── object_partial_points_top_world.npy
+        │   ├── object_partial_points_side_world.npy
+        │   ├── object_partial_points_fused_world.npy
+        │   ├── object_partial_bbox_center_top_world.npy
+        │   ├── object_partial_bbox_center_side_world.npy
+        │   ├── object_partial_bbox_center_fused_world.npy
+        │   ├── static_data_valid.npy
+        │   ├── split_id.npy
+        │   ├── full_points_world.npy
+        │   ├── contact_target_top.npy
+        │   ├── rollout_success.npy
+        │   └── ...
+        └── trajectories/
+            ├── arm_qpos.npy
+            ├── phase_id.npy
+            ├── offsets.npy
+            └── dataset_indices.npy
+```
+
+If an incomplete shard directory already exists, the worker stops rather than
+silently replacing it. Pass `--overwrite` only when that shard should be
+rebuilt. A shard with `complete.json` is skipped when `--overwrite` is absent.
+
+### Load One Filtered DexGraspNet Grasp
+
+Load one retained DexGraspNet grasp into RoboDex's dual-Panda + Shadow Hand
+scene. The right arm executes the grasp while the left arm stays at reset:
+
+```bash
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/debug/load_dexgraspnet_grasp.py \
+  --filter-root outputs/grasp_generator/dexgraspnet_workspace_filter \
+  --filter-row 0 \
+  --seed 0 \
+  --object-spawn-center-xy 0.0 0.0 \
+  --object-spawn-half-extent-xy 0.1 0.1 \
+  --shadow-to-mano-fit-steps 50 \
+  --fps 20 \
+  --output-dir outputs/anygrasp_sapien/load_dexgraspnet_grasp/row_00000
+```
+
+`--filter-row` indexes the paired `kept_object_indices.npy` and
+`kept_grasp_indices.npy` arrays. To bypass the filter index, select a raw grasp
+directly:
+
+```bash
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/debug/load_dexgraspnet_grasp.py \
+  --object-code core-bottle-1071fa4cddb2da2fc8724d5673a063a6 \
+  --grasp-index 76 \
+  --seed 0 \
+  --output-dir outputs/anygrasp_sapien/load_dexgraspnet_grasp/bottle_grasp_076
+```
+
+The object uses the selected grasp's DexGraspNet scale. The environment defaults
+to fixed world XY `(0, 0)`, zero yaw, and zero robot reset noise. The debug
+command above explicitly enables XY spawn half extents of `0.1 m`. Object yaw
+remains zero. The script reads the resulting simulator `world_T_object` and
+transforms the raw Shadow pose into RoboDex world.
+
+The label path performs only the existing Shadow-to-MANO semantic landmark fit;
+it does not run MANO-to-Sharpa fitting. Execution maps the original DexGraspNet
+Shadow joints into RoboDex's right Shadow Hand and moves the right Panda through
+pregrasp, grasp, close, and lift phases. When the fitted MANO pose is rotated
+from object to world, its translation is
+corrected using the fitted MANO wrist joint as the anchor; `summary.json`
+records the correction and a per-landmark Shadow/MANO world-frame audit.
+
+Expected outputs include:
+
+```text
+summary.json
+world_T_object.npy
+world_T_dexgraspnet_wrist.npy
+object_world.ply
+shadow_hand_world.ply
+mano_world.ply
+grasp_scene_world.ply
+base_camera_points_world.ply
+side_camera_points_world.ply
+execution_recording_camera.mp4
+recording_camera_final_grasp.png
+```
+
+The script does not create `base_camera/` or `side_camera/` RGB-D asset
+directories. All PLY files describe the initial frame and exclude the simulated
+robot: `grasp_scene_world.ply` contains only the gray object, orange raw Shadow
+Hand target, and green fitted MANO target; base/side point clouds remove pixels
+belonging to robot links using simulator segmentation. `summary.json` contains
+the actual object spawn pose, source grasp index and scale, initial and phase arm
+qpos, target Shadow qpos, MANO root/wrist world positions, fit RMSE, and
+per-landmark errors. The recording-camera MP4 contains the full arm motion and
+the PNG stores its final frame.
+
 ### Grasp Generator Dex-Hand Planning
 
 Runs learned point segmentation, the MANO grasp generator, and the contact head

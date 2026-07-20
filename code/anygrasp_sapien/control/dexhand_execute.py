@@ -31,6 +31,10 @@ class DexHandExecutionConfig:
     position_deadband_m: float = 5e-4
     rotation_deadband_rad: float = np.deg2rad(0.5)
     pose_target_hold_fraction: float = 0.2
+    require_pose_convergence: bool = False
+    max_final_position_error_m: float = 0.01
+    max_final_rotation_error_rad: float = np.deg2rad(10.0)
+    record_arm_trajectory: bool = False
 
 
 @dataclass(frozen=True)
@@ -47,6 +51,10 @@ class DexHandExecutionResult:
     final_palm_world: list[float]
     is_grasping_after_close: bool
     is_grasping_after_lift: bool
+    execution_status: str
+    failure_reason: str | None
+    arm_qpos_trajectory: np.ndarray
+    trajectory_phase_ids: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -117,7 +125,15 @@ def execute_refined_dexhand_grasp(
     initial_object_height = _object_height(env)
     object_heights = [initial_object_height]
     phase_records: list[dict[str, Any]] = []
+    arm_trajectory = (
+        [_current_arm_qpos(agent, arm_controller)]
+        if config.record_arm_trajectory
+        else None
+    )
+    trajectory_phase_ids = [0] if config.record_arm_trajectory else None
     terminated = False
+    execution_status = "completed"
+    failure_reason = None
 
     terminated = _run_pose_phase(
         env,
@@ -132,8 +148,18 @@ def execute_refined_dexhand_grasp(
         frames_by_camera=frames_by_camera,
         object_heights=object_heights,
         phase_records=phase_records,
+        arm_trajectory=arm_trajectory,
+        trajectory_phase_ids=trajectory_phase_ids,
+        phase_id=1,
     )
     pregrasp_arm_qpos = _current_arm_qpos(agent, arm_controller)
+    if terminated:
+        execution_status = "terminated_early"
+        failure_reason = "environment_terminated_or_truncated_during_pregrasp"
+    elif config.require_pose_convergence and not _last_pose_phase_valid(phase_records):
+        terminated = True
+        execution_status = "rejected_pregrasp_pose"
+        failure_reason = _pose_failure_reason("pregrasp", phase_records[-1])
     if not terminated:
         terminated = _run_phase(
             env,
@@ -146,6 +172,9 @@ def execute_refined_dexhand_grasp(
             frames_by_camera=frames_by_camera,
             object_heights=object_heights,
             phase_records=phase_records,
+            arm_trajectory=arm_trajectory,
+            trajectory_phase_ids=trajectory_phase_ids,
+            phase_id=2,
         )
     if not terminated:
         terminated = _run_pose_phase(
@@ -161,8 +190,19 @@ def execute_refined_dexhand_grasp(
             frames_by_camera=frames_by_camera,
             object_heights=object_heights,
             phase_records=phase_records,
+            arm_trajectory=arm_trajectory,
+            trajectory_phase_ids=trajectory_phase_ids,
+            phase_id=3,
         )
     grasp_arm_qpos = _current_arm_qpos(agent, arm_controller)
+    if (
+        not terminated
+        and config.require_pose_convergence
+        and not _last_pose_phase_valid(phase_records)
+    ):
+        terminated = True
+        execution_status = "rejected_grasp_pose"
+        failure_reason = _pose_failure_reason("grasp", phase_records[-1])
     if not terminated:
         terminated = _run_phase(
             env,
@@ -175,8 +215,11 @@ def execute_refined_dexhand_grasp(
             frames_by_camera=frames_by_camera,
             object_heights=object_heights,
             phase_records=phase_records,
+            arm_trajectory=arm_trajectory,
+            trajectory_phase_ids=trajectory_phase_ids,
+            phase_id=4,
         )
-    is_grasping_after_close = _is_grasping(env)
+    is_grasping_after_close = not terminated and _is_grasping(env)
     if not terminated:
         terminated = _run_phase(
             env,
@@ -189,6 +232,9 @@ def execute_refined_dexhand_grasp(
             frames_by_camera=frames_by_camera,
             object_heights=object_heights,
             phase_records=phase_records,
+            arm_trajectory=arm_trajectory,
+            trajectory_phase_ids=trajectory_phase_ids,
+            phase_id=5,
         )
     if not terminated:
         terminated = _run_phase(
@@ -202,9 +248,12 @@ def execute_refined_dexhand_grasp(
             frames_by_camera=frames_by_camera,
             object_heights=object_heights,
             phase_records=phase_records,
+            arm_trajectory=arm_trajectory,
+            trajectory_phase_ids=trajectory_phase_ids,
+            phase_id=6,
         )
     if not terminated:
-        _run_pose_phase(
+        terminated = _run_pose_phase(
             env,
             name="lift",
             target_palm_world=world_t_lift_palm,
@@ -217,7 +266,19 @@ def execute_refined_dexhand_grasp(
             frames_by_camera=frames_by_camera,
             object_heights=object_heights,
             phase_records=phase_records,
+            arm_trajectory=arm_trajectory,
+            trajectory_phase_ids=trajectory_phase_ids,
+            phase_id=7,
         )
+        if terminated:
+            execution_status = "terminated_early"
+            failure_reason = "environment_terminated_or_truncated_during_lift"
+        elif config.require_pose_convergence and not _last_pose_phase_valid(phase_records):
+            execution_status = "rejected_lift_pose"
+            failure_reason = _pose_failure_reason("lift", phase_records[-1])
+    if terminated and execution_status == "completed":
+        execution_status = "terminated_early"
+        failure_reason = "environment_terminated_or_truncated"
     lift_arm_qpos = _current_arm_qpos(agent, arm_controller)
     phase_records.insert(
         0,
@@ -230,7 +291,7 @@ def execute_refined_dexhand_grasp(
             "clamped_hand_joint_count": clamped_hand_joint_count,
         },
     )
-    is_grasping_after_lift = _is_grasping(env) and (
+    is_grasping_after_lift = execution_status == "completed" and _is_grasping(env) and (
         object_heights[-1] - initial_object_height
         >= float(config.lift_success_threshold_m)
     )
@@ -249,6 +310,18 @@ def execute_refined_dexhand_grasp(
         )[0].astype(float).tolist(),
         is_grasping_after_close=is_grasping_after_close,
         is_grasping_after_lift=is_grasping_after_lift,
+        execution_status=execution_status,
+        failure_reason=failure_reason,
+        arm_qpos_trajectory=(
+            np.stack(arm_trajectory).astype(np.float32)
+            if arm_trajectory is not None
+            else np.empty((0, 7), dtype=np.float32)
+        ),
+        trajectory_phase_ids=(
+            np.asarray(trajectory_phase_ids, dtype=np.uint8)
+            if trajectory_phase_ids is not None
+            else np.empty((0,), dtype=np.uint8)
+        ),
     )
 
 
@@ -347,6 +420,9 @@ def _run_phase(
     frames_by_camera,
     object_heights,
     phase_records,
+    arm_trajectory,
+    trajectory_phase_ids,
+    phase_id,
 ) -> bool:
     terminated_early = False
     completed_steps = 0
@@ -362,6 +438,11 @@ def _run_phase(
                 np.clip(frame.rgb * 255.0, 0, 255).astype(np.uint8)
             )
         object_heights.append(_object_height(env))
+        if arm_trajectory is not None:
+            arm_trajectory.append(
+                _current_arm_qpos(env.unwrapped.agent, controller_contract.arm)
+            )
+            trajectory_phase_ids.append(int(phase_id))
         completed_steps += 1
         if bool(np.asarray(terminated).item()) or bool(np.asarray(truncated).item()):
             terminated_early = True
@@ -387,6 +468,9 @@ def _run_pose_phase(
     frames_by_camera,
     object_heights,
     phase_records,
+    arm_trajectory,
+    trajectory_phase_ids,
+    phase_id,
 ) -> bool:
     terminated_early = False
     completed_steps = 0
@@ -432,6 +516,11 @@ def _run_pose_phase(
                 np.clip(frame.rgb * 255.0, 0, 255).astype(np.uint8)
             )
         object_heights.append(_object_height(env))
+        if arm_trajectory is not None:
+            arm_trajectory.append(
+                _current_arm_qpos(env.unwrapped.agent, controller_contract.arm)
+            )
+            trajectory_phase_ids.append(int(phase_id))
         completed_steps += 1
         if bool(np.asarray(terminated).item()) or bool(np.asarray(truncated).item()):
             terminated_early = True
@@ -439,6 +528,14 @@ def _run_pose_phase(
     current = _current_palm_world(env.unwrapped.agent)
     _, position_error_m, rotation_error_rad = _pose_servo_delta(
         env.unwrapped.agent, current, target_palm_world
+    )
+    arm_qpos = _current_arm_qpos(env.unwrapped.agent, controller_contract.arm)
+    joint_limit_margins = _joint_limit_margins(
+        controller_contract.arm, arm_qpos
+    )
+    pose_valid = (
+        position_error_m <= float(pose_config.max_final_position_error_m)
+        and rotation_error_rad <= float(pose_config.max_final_rotation_error_rad)
     )
     phase_records.append(
         {
@@ -452,6 +549,17 @@ def _run_pose_phase(
             ),
             "final_position_error_m": position_error_m,
             "final_rotation_error_deg": float(np.rad2deg(rotation_error_rad)),
+            "pose_valid": bool(pose_valid),
+            "max_allowed_position_error_m": float(
+                pose_config.max_final_position_error_m
+            ),
+            "max_allowed_rotation_error_deg": float(
+                np.rad2deg(pose_config.max_final_rotation_error_rad)
+            ),
+            "achieved_palm_world": current.astype(float).tolist(),
+            "arm_qpos": arm_qpos.astype(float).tolist(),
+            "joint_limit_margins_rad": joint_limit_margins.astype(float).tolist(),
+            "min_joint_limit_margin_rad": float(joint_limit_margins.min()),
             "max_commanded_position_step_m": max_commanded_position_step_m,
             "max_commanded_rotation_step_deg": float(
                 np.rad2deg(max_commanded_rotation_step_rad)
@@ -461,6 +569,39 @@ def _run_pose_phase(
         }
     )
     return terminated_early
+
+
+def _last_pose_phase_valid(phase_records: list[dict[str, Any]]) -> bool:
+    return bool(phase_records and phase_records[-1].get("pose_valid", False))
+
+
+def _pose_failure_reason(phase: str, record: dict[str, Any]) -> str:
+    position_failed = record["final_position_error_m"] > record[
+        "max_allowed_position_error_m"
+    ]
+    rotation_failed = record["final_rotation_error_deg"] > record[
+        "max_allowed_rotation_error_deg"
+    ]
+    if position_failed and rotation_failed:
+        suffix = "position_and_rotation_not_converged"
+    elif position_failed:
+        suffix = "position_not_converged"
+    else:
+        suffix = "rotation_not_converged"
+    return f"{phase}_{suffix}"
+
+
+def _joint_limit_margins(controller, qpos: np.ndarray) -> np.ndarray:
+    limits = np.stack(
+        [to_numpy(joint.get_limits())[0].astype(np.float32) for joint in controller.joints],
+        axis=0,
+    )
+    qpos = np.asarray(qpos, dtype=np.float32).reshape(-1)
+    if limits.shape != (qpos.size, 2):
+        raise RuntimeError(
+            f"arm joint limits have shape {limits.shape}, expected {(qpos.size, 2)}"
+        )
+    return np.minimum(qpos - limits[:, 0], limits[:, 1] - qpos).astype(np.float32)
 
 
 def _pose_servo_delta(
@@ -653,6 +794,10 @@ def _validate_config(config):
         raise ValueError("pose command deadbands must be non-negative")
     if not 0.0 <= config.pose_target_hold_fraction < 1.0:
         raise ValueError("pose_target_hold_fraction must be in [0, 1)")
+    if config.max_final_position_error_m <= 0.0:
+        raise ValueError("max_final_position_error_m must be positive")
+    if config.max_final_rotation_error_rad <= 0.0:
+        raise ValueError("max_final_rotation_error_rad must be positive")
     for name in ("move_steps", "preshape_steps", "approach_steps", "close_steps", "settle_steps", "contract_steps", "lift_steps"):
         if int(getattr(config, name)) <= 0:
             raise ValueError(f"{name} must be positive")

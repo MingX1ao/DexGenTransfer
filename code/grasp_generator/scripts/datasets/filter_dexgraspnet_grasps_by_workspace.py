@@ -11,7 +11,6 @@ import transforms3d.euler
 
 from grasp_generator.datasets.dexgraspnet import (
     ROTATION_NAMES,
-    TRANSLATION_NAMES,
     list_grasp_files,
     load_grasp_entries,
 )
@@ -19,21 +18,17 @@ from grasp_generator.datasets.dexgraspnet import (
 
 CRITERION_NAMES = (
     "finite",
-    "approach_azimuth",
-    "approach_elevation",
-    "palm_down",
-    "wrist_height",
-    "wrist_base_distance",
-    "pregrasp_height",
-    "pregrasp_base_distance",
+    "wrist_not_backward",
+    "palm_not_upward",
+    "palm_not_negative_y",
 )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Filter raw DexGraspNet free-hand poses using cheap orientation and "
-            "workspace constraints. This script does not run IK or simulation."
+            "Coarsely filter raw DexGraspNet free-hand poses by wrist and palm "
+            "orientation. This script does not run IK or simulation."
         )
     )
     parser.add_argument(
@@ -47,27 +42,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
     parser.add_argument(
-        "--robot-base-position",
+        "--upward-cone-half-angle-deg",
         type=float,
-        nargs=3,
-        default=(-0.615, 0.0, 0.0),
-        metavar=("X", "Y", "Z"),
-        help="Robot-base position in the raw DexGraspNet object/world frame.",
+        default=30.0,
+        help=(
+            "Reject palms inside this cone around world +Z. The default 30-degree "
+            "half-angle gives a 60-degree-wide forbidden upward cone."
+        ),
     )
-    parser.add_argument("--pregrasp-distance-m", type=float, default=0.10)
-    parser.add_argument("--min-wrist-height-m", type=float, default=0.05)
-    parser.add_argument("--max-wrist-height-m", type=float, default=0.45)
-    parser.add_argument("--min-base-distance-m", type=float, default=0.25)
-    parser.add_argument("--max-base-distance-m", type=float, default=0.85)
-    parser.add_argument("--approach-azimuth-min-deg", type=float, default=-60.0)
-    parser.add_argument("--approach-azimuth-max-deg", type=float, default=60.0)
-    parser.add_argument("--approach-elevation-min-deg", type=float, default=-20.0)
-    parser.add_argument("--approach-elevation-max-deg", type=float, default=35.0)
     parser.add_argument(
-        "--max-palm-down-angle-deg",
+        "--negative-y-cone-half-angle-deg",
         type=float,
-        default=55.0,
-        help="Maximum angle between the Shadow palm direction (local -Y) and world -Z.",
+        default=45.0,
+        help=(
+            "Reject palm directions inside this cone around world/object -Y. "
+            "The palm direction is Shadow wrist local -Y; the default 45-degree "
+            "half-angle gives a 90-degree-wide forbidden cone."
+        ),
     )
     return parser
 
@@ -95,17 +86,16 @@ def filter_dexgraspnet_grasps(args: argparse.Namespace) -> dict[str, Any]:
     pass_counts = {name: 0 for name in CRITERION_NAMES}
     sequential_counts = {"input": 0, **{name: 0 for name in CRITERION_NAMES}}
     angle_parts: dict[str, list[np.ndarray]] = {
-        "approach_azimuth_deg": [],
-        "approach_elevation_deg": [],
-        "palm_down_angle_deg": [],
+        "wrist_azimuth_deg": [],
+        "palm_up_angle_deg": [],
+        "palm_negative_y_angle_deg": [],
     }
     total_count = 0
     kept_count = 0
-    robot_base = np.asarray(args.robot_base_position, dtype=np.float32)
     iterator = tqdm(
         enumerate(grasp_files),
         total=len(grasp_files),
-        desc="DexGraspNet workspace filter",
+        desc="DexGraspNet orientation prefilter",
         unit="object",
         disable=bool(args.no_progress),
     )
@@ -114,11 +104,9 @@ def filter_dexgraspnet_grasps(args: argparse.Namespace) -> dict[str, Any]:
         count = len(entries)
         if args.max_grasps_per_object is not None:
             count = min(count, int(args.max_grasps_per_object))
-        wrist, rotation = _extract_wrist_poses(entries[:count], grasp_path.stem)
+        rotation = _extract_wrist_rotations(entries[:count], grasp_path.stem)
         keep, criteria, angles = _evaluate(
-            wrist=wrist,
             rotation=rotation,
-            robot_base=robot_base,
             args=args,
         )
         grasp_indices = np.flatnonzero(keep).astype(np.int64)
@@ -156,7 +144,7 @@ def filter_dexgraspnet_grasps(args: argparse.Namespace) -> dict[str, Any]:
             handle.write(json.dumps(row, sort_keys=True) + "\n")
 
     report = {
-        "format": "dexgraspnet_geometric_workspace_filter_v1",
+        "format": "dexgraspnet_orientation_prefilter_v3",
         "dexgraspnet_root": dexgraspnet_root.as_posix(),
         "object_count": len(grasp_files),
         "input_grasps": total_count,
@@ -194,98 +182,56 @@ def filter_dexgraspnet_grasps(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
-def _extract_wrist_poses(
-    entries: np.ndarray, object_code: str
-) -> tuple[np.ndarray, np.ndarray]:
+def _extract_wrist_rotations(entries: np.ndarray, object_code: str) -> np.ndarray:
     count = len(entries)
-    wrist = np.empty((count, 3), dtype=np.float32)
     rotation = np.empty((count, 3, 3), dtype=np.float32)
     for index, entry in enumerate(entries):
         if not isinstance(entry, dict) or not isinstance(entry.get("qpos"), dict):
             raise TypeError(f"{object_code}[{index}] is not a DexGraspNet grasp dict")
         qpos = entry["qpos"]
-        wrist[index] = [float(qpos[name]) for name in TRANSLATION_NAMES]
         euler = [float(qpos[name]) for name in ROTATION_NAMES]
         rotation[index] = transforms3d.euler.euler2mat(*euler)
-    return wrist, rotation
+    return rotation
 
 
 def _evaluate(
     *,
-    wrist: np.ndarray,
     rotation: np.ndarray,
-    robot_base: np.ndarray,
     args: argparse.Namespace,
 ) -> tuple[np.ndarray, dict[str, np.ndarray], dict[str, np.ndarray]]:
-    # Shadow wrist local +Z is the approach axis; choose its sign toward the object origin.
-    raw_approach = rotation[:, :, 2]
-    signs = np.where(np.sum(raw_approach * -wrist, axis=1) < 0.0, -1.0, 1.0)
-    approach = _normalize_rows(raw_approach * signs[:, None])
+    wrist_direction = _normalize_rows(rotation[:, :, 2])
     palm = _normalize_rows(-rotation[:, :, 1])
-    pregrasp = wrist - np.float32(args.pregrasp_distance_m) * approach
-    azimuth = np.rad2deg(np.arctan2(approach[:, 1], approach[:, 0]))
-    elevation = np.rad2deg(np.arcsin(np.clip(approach[:, 2], -1.0, 1.0)))
-    palm_down = np.rad2deg(np.arccos(np.clip(-palm[:, 2], -1.0, 1.0)))
-    wrist_distance = np.linalg.norm(wrist - robot_base[None, :], axis=1)
-    pregrasp_distance = np.linalg.norm(pregrasp - robot_base[None, :], axis=1)
+    wrist_azimuth = np.rad2deg(
+        np.arctan2(wrist_direction[:, 1], wrist_direction[:, 0])
+    )
+    palm_up_angle = np.rad2deg(
+        np.arccos(np.clip(palm[:, 2], -1.0, 1.0))
+    )
+    palm_negative_y_angle = np.rad2deg(
+        np.arccos(np.clip(-palm[:, 1], -1.0, 1.0))
+    )
     criteria = {
-        "finite": np.all(np.isfinite(wrist), axis=1)
-        & np.all(np.isfinite(rotation), axis=(1, 2)),
-        "approach_azimuth": _angle_in_interval(
-            azimuth,
-            float(args.approach_azimuth_min_deg),
-            float(args.approach_azimuth_max_deg),
-        ),
-        "approach_elevation": (
-            (elevation >= float(args.approach_elevation_min_deg))
-            & (elevation <= float(args.approach_elevation_max_deg))
-        ),
-        "palm_down": palm_down <= float(args.max_palm_down_angle_deg),
-        "wrist_height": (wrist[:, 2] >= float(args.min_wrist_height_m))
-        & (wrist[:, 2] <= float(args.max_wrist_height_m)),
-        "wrist_base_distance": (
-            (wrist_distance >= float(args.min_base_distance_m))
-            & (wrist_distance <= float(args.max_base_distance_m))
-        ),
-        "pregrasp_height": (pregrasp[:, 2] >= float(args.min_wrist_height_m))
-        & (pregrasp[:, 2] <= float(args.max_wrist_height_m)),
-        "pregrasp_base_distance": (
-            (pregrasp_distance >= float(args.min_base_distance_m))
-            & (pregrasp_distance <= float(args.max_base_distance_m))
-        ),
+        "finite": np.all(np.isfinite(rotation), axis=(1, 2)),
+        "wrist_not_backward": wrist_direction[:, 0] >= 0.0,
+        "palm_not_upward": palm_up_angle
+        >= float(args.upward_cone_half_angle_deg),
+        "palm_not_negative_y": palm_negative_y_angle
+        > float(args.negative_y_cone_half_angle_deg),
     }
     keep = np.logical_and.reduce([criteria[name] for name in CRITERION_NAMES])
     return keep, criteria, {
-        "approach_azimuth_deg": azimuth,
-        "approach_elevation_deg": elevation,
-        "palm_down_angle_deg": palm_down,
+        "wrist_azimuth_deg": wrist_azimuth,
+        "palm_up_angle_deg": palm_up_angle,
+        "palm_negative_y_angle_deg": palm_negative_y_angle,
     }
 
 
 def _criteria_config(args: argparse.Namespace) -> dict[str, Any]:
     keys = (
-        "robot_base_position",
-        "pregrasp_distance_m",
-        "min_wrist_height_m",
-        "max_wrist_height_m",
-        "min_base_distance_m",
-        "max_base_distance_m",
-        "approach_azimuth_min_deg",
-        "approach_azimuth_max_deg",
-        "approach_elevation_min_deg",
-        "approach_elevation_max_deg",
-        "max_palm_down_angle_deg",
+        "upward_cone_half_angle_deg",
+        "negative_y_cone_half_angle_deg",
     )
     return {key: getattr(args, key) for key in keys}
-
-
-def _angle_in_interval(values: np.ndarray, low: float, high: float) -> np.ndarray:
-    values = (np.asarray(values) + 180.0) % 360.0 - 180.0
-    low = (float(low) + 180.0) % 360.0 - 180.0
-    high = (float(high) + 180.0) % 360.0 - 180.0
-    if low <= high:
-        return (values >= low) & (values <= high)
-    return (values >= low) | (values <= high)
 
 
 def _normalize_rows(vectors: np.ndarray) -> np.ndarray:
@@ -310,16 +256,10 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--max-objects must be positive")
     if args.max_grasps_per_object is not None and args.max_grasps_per_object <= 0:
         raise ValueError("--max-grasps-per-object must be positive")
-    if args.pregrasp_distance_m < 0.0:
-        raise ValueError("--pregrasp-distance-m must be non-negative")
-    if args.min_wrist_height_m > args.max_wrist_height_m:
-        raise ValueError("wrist height limits must be ordered")
-    if args.min_base_distance_m < 0.0 or args.min_base_distance_m > args.max_base_distance_m:
-        raise ValueError("base distance limits must be non-negative and ordered")
-    if args.approach_elevation_min_deg > args.approach_elevation_max_deg:
-        raise ValueError("approach elevation limits must be ordered")
-    if not 0.0 <= args.max_palm_down_angle_deg <= 180.0:
-        raise ValueError("--max-palm-down-angle-deg must be in [0, 180]")
+    if not 0.0 <= args.upward_cone_half_angle_deg <= 180.0:
+        raise ValueError("--upward-cone-half-angle-deg must be in [0, 180]")
+    if not 0.0 <= args.negative_y_cone_half_angle_deg <= 180.0:
+        raise ValueError("--negative-y-cone-half-angle-deg must be in [0, 180]")
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:

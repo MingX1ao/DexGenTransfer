@@ -6,6 +6,9 @@ from pathlib import Path
 import gymnasium as gym
 
 
+_ORIGINAL_AGENT_SENSOR_CONFIGS: dict[type, object] = {}
+
+
 def add_robodex_to_path(robodex_root: str | Path) -> Path:
     root = Path(robodex_root).expanduser().resolve()
     if not (root / "task" / "grasping.py").is_file():
@@ -20,9 +23,17 @@ def make_grasping_env(
     robot_uids: str = "panda_wristcam",
     dexgraspnet_mesh_root: str | Path | None = None,
     dexgraspnet_mesh_scale: float = 0.1,
+    dexgraspnet_object_code: str | None = None,
+    robot_init_qpos_noise: float | None = None,
+    reconfiguration_freq: int | None = None,
     object_spawn_center_xy: tuple[float, float] = (0.0, 0.0),
+    object_spawn_half_extent_xy: tuple[float, float] = (0.0, 0.0),
     head_camera_eye: tuple[float, float, float] | None = None,
     head_camera_target: tuple[float, float, float] | None = None,
+    side_camera_eye: tuple[float, float, float] = (0.0, -0.30, 0.40),
+    side_camera_target: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    enabled_scene_cameras: tuple[str, ...] | None = None,
+    enable_agent_cameras: bool = True,
     recording_camera_eye: tuple[float, float, float] | None = None,
     recording_camera_target: tuple[float, float, float] | None = None,
     camera_width: int | None = None,
@@ -49,6 +60,15 @@ def make_grasping_env(
         if dexgraspnet_mesh_root is not None:
             env_kwargs["dexgraspnet_mesh_root"] = str(dexgraspnet_mesh_root)
         env_kwargs["dexgraspnet_mesh_scale"] = float(dexgraspnet_mesh_scale)
+        env_kwargs["object_spawn_half_extent_xy"] = tuple(
+            float(value) for value in object_spawn_half_extent_xy
+        )
+        if dexgraspnet_object_code is not None:
+            env_kwargs["dexgraspnet_object_code"] = str(dexgraspnet_object_code)
+        if robot_init_qpos_noise is not None:
+            env_kwargs["robot_init_qpos_noise"] = float(robot_init_qpos_noise)
+        if reconfiguration_freq is not None:
+            env_kwargs["reconfiguration_freq"] = int(reconfiguration_freq)
 
     if dexhand_arm_init_qpos is not None:
         _override_dexhand_arm_init_qpos(robot_uids, dexhand_arm_init_qpos)
@@ -61,15 +81,40 @@ def make_grasping_env(
             camera_height=camera_height,
             fov_deg=dexhand_wrist_camera_fov_deg,
         )
+    elif not enable_agent_cameras:
+        _disable_agent_cameras(robot_uids)
+    else:
+        _restore_agent_cameras(robot_uids)
 
     if head_camera_eye is not None:
         grasping.DexPickSingleYCBEnv.head_camera_eye = list(head_camera_eye)
     if head_camera_target is not None:
         grasping.DexPickSingleYCBEnv.head_camera_target = list(head_camera_target)
-    if camera_width is not None or camera_height is not None:
-        width = int(camera_width if camera_width is not None else 320)
-        height = int(camera_height if camera_height is not None else 240)
+    width = int(camera_width if camera_width is not None else 320)
+    height = int(camera_height if camera_height is not None else 240)
+    enabled_scene_camera_set = (
+        {"base_camera", "side_camera"}
+        if enabled_scene_cameras is None
+        else set(enabled_scene_cameras)
+    )
+    if (
+        enabled_scene_cameras is None
+        and recording_camera_eye is not None
+        and recording_camera_target is not None
+    ):
+        enabled_scene_camera_set.add("recording_camera")
+    valid_scene_cameras = {
+        "base_camera",
+        "side_camera",
+        "recording_camera",
+    }
+    unknown_scene_cameras = enabled_scene_camera_set - valid_scene_cameras
+    if unknown_scene_cameras:
+        raise ValueError(
+            f"unknown enabled scene cameras: {sorted(unknown_scene_cameras)}"
+        )
 
+    if camera_width is not None or camera_height is not None:
         if robot_uids == "panda_wristcam":
             from mani_skill.agents.robots.panda.panda_wristcam import PandaWristCam
             import sapien
@@ -91,38 +136,46 @@ def make_grasping_env(
 
             PandaWristCam._sensor_configs = _sensor_configs
 
-        @property
-        def _default_sensor_configs(self):
-            base_pose = sapien_utils.look_at(eye=self.head_camera_eye, target=self.head_camera_target)
-            side_pose = sapien_utils.look_at(
-                eye=[0.00, -0.30, 0.40],
-                target=[0.00, 0.00, 0.00],
+    @property
+    def _default_sensor_configs(self):
+        configs = []
+        camera_specs = {
+            "base_camera": (self.head_camera_eye, self.head_camera_target),
+            "side_camera": (side_camera_eye, side_camera_target),
+        }
+        for name in ("base_camera", "side_camera"):
+            if name not in enabled_scene_camera_set:
+                continue
+            eye, target = camera_specs[name]
+            pose = sapien_utils.look_at(eye=eye, target=target)
+            configs.append(
+                CameraConfig(
+                    name, pose, width, height, np.deg2rad(58), 0.01, 100
+                )
             )
-            external_pose = sapien_utils.look_at(eye=[-0.4, 0.35, 0.7], target=[0.0, 0.0, 0.05])
-            configs = [
-                CameraConfig("base_camera", base_pose, width, height, np.deg2rad(58), 0.01, 100),
-                CameraConfig("side_camera", side_pose, width, height, np.deg2rad(58), 0.01, 100),
-                CameraConfig("external_camera", external_pose, width, height, np.deg2rad(58), 0.01, 100),
-            ]
-            if recording_camera_eye is not None and recording_camera_target is not None:
-                recording_pose = sapien_utils.look_at(
-                    eye=recording_camera_eye,
-                    target=recording_camera_target,
+        if "recording_camera" in enabled_scene_camera_set:
+            if recording_camera_eye is None or recording_camera_target is None:
+                raise ValueError(
+                    "recording_camera requires recording_camera_eye and "
+                    "recording_camera_target"
                 )
-                configs.append(
-                    CameraConfig(
-                        "recording_camera",
-                        recording_pose,
-                        width,
-                        height,
-                        np.deg2rad(58),
-                        0.01,
-                        100,
-                    )
+            pose = sapien_utils.look_at(
+                eye=recording_camera_eye, target=recording_camera_target
+            )
+            configs.append(
+                CameraConfig(
+                    "recording_camera",
+                    pose,
+                    width,
+                    height,
+                    np.deg2rad(58),
+                    0.01,
+                    100,
                 )
-            return configs
+            )
+        return configs
 
-        grasping.DexPickSingleYCBEnv._default_sensor_configs = _default_sensor_configs
+    grasping.DexPickSingleYCBEnv._default_sensor_configs = _default_sensor_configs
 
     make_kwargs = dict(
         num_envs=1,
@@ -174,6 +227,9 @@ def _override_dexhand_arm_init_qpos(
 
 
 def _dexhand_robot_classes() -> dict[str, object]:
+    from task.robots.panda_dual_shadow_hand_trapezoid_base import (
+        PandaDualShadowHandTrapezoidBase,
+    )
     from task.robots.panda_dual_sharpa_hand_trapezoid_base import (
         PandaDualSharpaHandTrapezoidBase,
     )
@@ -189,6 +245,7 @@ def _dexhand_robot_classes() -> dict[str, object]:
         "panda_soft_hand_right_reduced": PandaSoftHandRightReduced,
         "panda_sharpa_hand_right": PandaSharpaHandRight,
         "panda_wuji_hand_right": PandaWujiHandRight,
+        "panda_dual_shadow_hand_trapezoid_base": PandaDualShadowHandTrapezoidBase,
         "panda_dual_sharpa_hand_trapezoid_base": PandaDualSharpaHandTrapezoidBase,
     }
 
@@ -210,6 +267,7 @@ def _override_dexhand_wrist_camera(
     robot_class = robot_classes.get(str(robot_uids))
     if robot_class is None:
         return
+    _remember_agent_camera_config(robot_class)
     default_pose = robot_class.wrist_camera_pose
     p = np.asarray(
         camera_p if camera_p is not None else default_pose.p,
@@ -263,3 +321,29 @@ def _override_dexhand_wrist_camera(
         ]
 
     robot_class._sensor_configs = _sensor_configs
+
+
+def _disable_agent_cameras(robot_uids: str) -> None:
+    robot_class = _dexhand_robot_classes().get(str(robot_uids))
+    if robot_class is None:
+        return
+    _remember_agent_camera_config(robot_class)
+
+    @property
+    def _sensor_configs(self):
+        return []
+
+    robot_class._sensor_configs = _sensor_configs
+
+
+def _remember_agent_camera_config(robot_class: type) -> None:
+    _ORIGINAL_AGENT_SENSOR_CONFIGS.setdefault(
+        robot_class, robot_class.__dict__["_sensor_configs"]
+    )
+
+
+def _restore_agent_cameras(robot_uids: str) -> None:
+    robot_class = _dexhand_robot_classes().get(str(robot_uids))
+    original = _ORIGINAL_AGENT_SENSOR_CONFIGS.get(robot_class)
+    if original is not None:
+        robot_class._sensor_configs = original

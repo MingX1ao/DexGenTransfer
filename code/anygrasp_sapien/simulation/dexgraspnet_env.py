@@ -76,13 +76,15 @@ def _install_env_class() -> None:
             self,
             *args,
             robot_uids="panda_wristcam",
-            robot_init_qpos_noise=0.02,
+            robot_init_qpos_noise=0.0,
             obj_id=-1,
             object_spawn_center_xy=(0.0, 0.0),
+            object_spawn_half_extent_xy=(0.0, 0.0),
             num_envs=1,
             reconfiguration_freq=None,
             dexgraspnet_mesh_root="data/githubRepo/DexGraspNet/meshdata",
             dexgraspnet_mesh_scale=0.1,
+            dexgraspnet_object_code=None,
             **kwargs,
         ):
             self.dexgraspnet_mesh_root = Path(dexgraspnet_mesh_root).expanduser().resolve()
@@ -91,10 +93,23 @@ def _install_env_class() -> None:
             self.object_spawn_center_xy = torch.tensor(
                 object_spawn_center_xy, dtype=torch.float32
             ).reshape(2)
+            self.object_spawn_half_extent_xy = torch.tensor(
+                object_spawn_half_extent_xy, dtype=torch.float32
+            ).reshape(2)
+            if torch.any(self.object_spawn_half_extent_xy < 0.0):
+                raise ValueError("object_spawn_half_extent_xy must be non-negative")
             self.model_id = None
             self.all_model_ids = np.array(dexgraspnet_model_ids(self.dexgraspnet_mesh_root))
             self.available_model_ids = self.all_model_ids.copy()
-            if obj_id != -1:
+            if dexgraspnet_object_code is not None:
+                model_id = str(dexgraspnet_object_code)
+                if model_id not in self.all_model_ids:
+                    raise ValueError(
+                        f"DexGraspNet object code is not available: {model_id}"
+                    )
+                print(f"Use specific DexGraspNet object {model_id}")
+                self.available_model_ids = np.array([model_id])
+            elif obj_id != -1:
                 model_id = dexgraspnet_model_id_from_obj_id(self.dexgraspnet_mesh_root, obj_id)
                 print(f"Use specific DexGraspNet object {model_id}")
                 self.available_model_ids = np.array([model_id])
@@ -158,18 +173,20 @@ def _install_env_class() -> None:
                 b = len(env_idx)
                 self.table_scene.initialize(env_idx)
                 xyz = torch.zeros((b, 3))
-                xyz[:, :2] = (
-                    torch.rand((b, 2)) * 0.2
-                    - 0.1
-                    + self.object_spawn_center_xy.to(self.device)
+                spawn_jitter = (
+                    (torch.rand((b, 2)) * 2.0 - 1.0)
+                    * self.object_spawn_half_extent_xy.to(self.device)
+                )
+                xyz[:, :2] = spawn_jitter + self.object_spawn_center_xy.to(
+                    self.device
                 )
                 xyz[:, 2] = self.object_zs[env_idx]
-                qs = grasping.random_quaternions(b, lock_x=True, lock_y=True)
+                qs = torch.zeros((b, 4))
+                qs[:, 0] = 1.0
                 self.obj.set_pose(Pose.create_from_pq(p=xyz, q=qs))
 
-                goal_xyz = torch.zeros((b, 3))
-                goal_xyz[:, :2] = torch.rand((b, 2)) * 0.2 - 0.1
-                goal_xyz[:, 2] = (torch.rand((b)) + 1.0) / 2 * 0.3 + xyz[:, 2]
+                goal_xyz = xyz.clone()
+                goal_xyz[:, 2] += 0.30
                 self.goal_site.set_pose(Pose.create_from_pq(goal_xyz))
 
                 if self.robot_uids == "panda" or self.robot_uids == "panda_wristcam":
