@@ -20,8 +20,7 @@ from anygrasp_sapien.control.dexhand_execute import (
 from anygrasp_sapien.generator.hand_registry import get_hand_adapter, supported_hand_types
 from anygrasp_sapien.generator.runtime import GeneratorRuntime, GeneratorRuntimeConfig
 from anygrasp_sapien.perception.generator_points import (
-    build_generator_pointcloud,
-    transform_points,
+    build_world_fused_generator_pointcloud,
 )
 from anygrasp_sapien.perception.rgbd import copy_rgbd_frame, extract_base_camera_rgbd
 from anygrasp_sapien.refinement.contact_refiner import ContactRefinementConfig, ContactRefiner
@@ -215,6 +214,7 @@ def main() -> None:
     hand_adapter = get_hand_adapter(args.hand_type)
     robot_uid = args.robot_uid or hand_adapter.robodex_robot_uid
     policy_camera = "side_camera"
+    pointcloud_cameras = ("base_camera", "side_camera")
     robodex_root = add_robodex_to_path(args.robodex_root)
     arm_init_qpos = _resolve_arm_init_qpos(args)
     max_episode_steps = _resolve_max_episode_steps(args)
@@ -242,7 +242,11 @@ def main() -> None:
     )
     try:
         obs, _ = env.reset(seed=args.seed)
-        frame = copy_rgbd_frame(extract_base_camera_rgbd(obs, policy_camera))
+        frames = {
+            name: copy_rgbd_frame(extract_base_camera_rgbd(obs, name))
+            for name in pointcloud_cameras
+        }
+        frame = frames[policy_camera]
         video_cameras = _video_cameras(args.video_cameras, policy_camera)
         video_frames = _static_video_frames(
             obs=obs,
@@ -270,12 +274,11 @@ def main() -> None:
             ),
             hand_adapter=hand_adapter,
         )
-        pointcloud = build_generator_pointcloud(
-            frame,
+        pointcloud = build_world_fused_generator_pointcloud(
+            frames,
             num_points=args.num_points,
-            min_depth_m=0.0,
-            max_depth_m=args.source_max_depth_m,
-            world_from_source=world_t_policy_camera,
+            source_min_depth_m=0.0,
+            source_max_depth_m=args.source_max_depth_m,
             seed=args.seed,
         )
         generated = runtime.run(pointcloud.world_points)
@@ -364,7 +367,7 @@ def main() -> None:
             ),
             "hand_type": args.hand_type,
             "policy_camera": policy_camera,
-            "pointcloud_cameras": [policy_camera],
+            "pointcloud_cameras": list(pointcloud_cameras),
             "video_cameras": video_cameras,
             "recording_camera": {
                 "policy_input": False,
@@ -402,10 +405,12 @@ def main() -> None:
             "world_T_policy_camera": world_t_policy_camera.astype(float).tolist(),
             "source_depth_filter_m": [0.0, float(args.source_max_depth_m)],
             "sampled_points_by_camera": {
-                policy_camera: int(pointcloud.raw_points.shape[0])
+                name: int(np.count_nonzero(pointcloud.source_names == name))
+                for name in pointcloud_cameras
             },
             "filtered_points_by_camera": {
-                policy_camera: int(pointcloud.filtered_points_by_source["source"].shape[0])
+                name: int(pointcloud.filtered_points_by_source[name].shape[0])
+                for name in pointcloud_cameras
             },
             "scene_point_stats": _pointcloud_stats(generated.scene_points),
             "segmented_object_point_stats": _pointcloud_stats(generated.object_points),
@@ -498,12 +503,12 @@ def _export_debug(
         pointcloud.world_points,
         (180, 180, 180),
     )
-    side_points = pointcloud.filtered_points_by_source["source"]
-    write_point_cloud_ply(
-        output_dir / "side_camera_points_after_depth_filter_world.ply",
-        transform_points(world_t_policy_camera, side_points),
-        (180, 180, 180),
-    )
+    for camera_name, camera_points in pointcloud.filtered_points_by_source.items():
+        write_point_cloud_ply(
+            output_dir / f"{camera_name}_points_after_depth_filter_world.ply",
+            camera_points,
+            (180, 180, 180),
+        )
     write_point_cloud_ply(
         output_dir / "segmented_object_points_world.ply",
         generated.object_points,

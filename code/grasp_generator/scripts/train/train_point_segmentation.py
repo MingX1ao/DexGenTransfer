@@ -63,6 +63,8 @@ def main() -> None:
 
 def train_point_segmentation(args: argparse.Namespace) -> dict[str, Any]:
     _validate_args(args)
+    if is_robodex_world_rollout_dataset(args.packed_root) and args.rollout_view is None:
+        args.rollout_view = "fused"
     distributed = _distributed_requested(args)
     rank, local_rank, world_size = _distributed_info(distributed)
     device = _resolve_device(str(args.device), local_rank=local_rank)
@@ -83,7 +85,11 @@ def train_point_segmentation(args: argparse.Namespace) -> dict[str, Any]:
         if is_robodex_world_rollout_dataset(args.packed_root)
         else PackedDexGraspNetManoDataset
     )
-    dataset_kwargs = {"view": args.rollout_view} if dataset_class is RoboDexWorldRolloutDataset else {}
+    dataset_kwargs = (
+        {"view": args.rollout_view, "segmentation_only": True}
+        if dataset_class is RoboDexWorldRolloutDataset
+        else {}
+    )
     train_dataset = dataset_class(
         args.packed_root,
         max_samples=args.max_samples,
@@ -360,6 +366,7 @@ def _make_checkpoint(
         "args": vars(args),
         "normalization": normalization,
         "coordinate_contract": coordinate_contract,
+        "pointcloud_view": getattr(args, "rollout_view", None),
         "epoch": int(epoch),
         "metrics": metrics,
         "model_class": "grasp_generator.models.PointNetPlusPlusSegmentation",

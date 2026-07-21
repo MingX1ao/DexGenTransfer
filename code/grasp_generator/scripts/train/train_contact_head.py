@@ -582,6 +582,7 @@ def _make_checkpoint(
     stored_args = dict(vars(args))
     stored_args["partial_points_source"] = str(partial_points_source)
     stored_args["point_translation_normalization"] = str(point_translation_normalization)
+    pointcloud_view = "fused" if is_robodex_world_rollout_dataset(args.packed_root) else None
     payload = {
         "contact_head_state_dict": head.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
@@ -596,6 +597,7 @@ def _make_checkpoint(
         "partial_points_source": str(partial_points_source),
         "point_translation_normalization": str(point_translation_normalization),
         "coordinate_contract": coordinate_contract,
+        "pointcloud_view": pointcloud_view,
         "contact_head_config": {
             "hidden_dim": int(args.hidden_dim),
             "num_layers": int(args.num_layers),

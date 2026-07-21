@@ -144,7 +144,7 @@ def resample_object_points(
     point_count: int,
     threshold: float = 0.5,
 ) -> torch.Tensor:
-    """Select predicted object points and randomly resample them to a fixed size."""
+    """Select predicted object points and resample them to a fixed size."""
     sampled_points, _ = resample_object_points_with_indices(
         points,
         scores,
@@ -161,7 +161,7 @@ def resample_object_points_with_indices(
     point_count: int,
     threshold: float = 0.5,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Resample predicted object points and return their source-point indices."""
+    """Resample object points and return nearest source indices for supervision."""
 
     if points.ndim != 3 or points.shape[-1] != 3:
         raise ValueError(f"points must have shape (B, N, 3), got {tuple(points.shape)}")
@@ -169,18 +169,53 @@ def resample_object_points_with_indices(
         raise ValueError("scores must have shape (B, N)")
     if point_count <= 0:
         raise ValueError("point_count must be positive")
+    batch_points = []
     batch_indices = []
-    for sample_scores in scores:
+    for sample_points, sample_scores in zip(points, scores):
         selected = torch.nonzero(sample_scores >= float(threshold), as_tuple=False).flatten()
         if selected.shape[0] == 0:
             selected = torch.argmax(sample_scores).reshape(1)
         if selected.shape[0] >= point_count:
             order = torch.randperm(selected.shape[0], device=selected.device)[:point_count]
             selected = selected[order]
+            sampled = sample_points[selected]
+        elif selected.shape[0] == 1:
+            # A single selected point has no distinct neighbour to interpolate with.
+            selected = selected.expand(point_count)
+            sampled = sample_points[selected]
         else:
-            repeat = (point_count + selected.shape[0] - 1) // selected.shape[0]
-            selected = selected.repeat(repeat)[:point_count]
+            selected_points = sample_points[selected]
+            distances = torch.cdist(selected_points, selected_points)
+            distances.fill_diagonal_(torch.inf)
+            nearest_positions = distances.argmin(dim=1)
+
+            extra_count = point_count - selected.shape[0]
+            anchor_positions = torch.arange(extra_count, device=selected.device)
+            anchor_positions = anchor_positions.remainder(selected.shape[0])
+            neighbour_positions = nearest_positions[anchor_positions]
+            weights = torch.rand(
+                extra_count,
+                1,
+                device=sample_points.device,
+                dtype=sample_points.dtype,
+            )
+            interpolated = torch.lerp(
+                selected_points[anchor_positions],
+                selected_points[neighbour_positions],
+                weights,
+            )
+            sampled = torch.cat([selected_points, interpolated], dim=0)
+
+            # Existing consumers use these indices to fetch point-wise targets.
+            # Associate each interpolated point with its nearer endpoint.
+            interpolation_indices = torch.where(
+                weights.squeeze(-1) <= 0.5,
+                selected[anchor_positions],
+                selected[neighbour_positions],
+            )
+            selected = torch.cat([selected, interpolation_indices], dim=0)
+        batch_points.append(sampled)
         batch_indices.append(selected)
     indices = torch.stack(batch_indices, dim=0)
-    sampled_points = torch.gather(points, 1, indices.unsqueeze(-1).expand(-1, -1, 3))
+    sampled_points = torch.stack(batch_points, dim=0)
     return sampled_points, indices

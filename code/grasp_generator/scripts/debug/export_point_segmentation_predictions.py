@@ -10,7 +10,8 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from grasp_generator.datasets import PackedDexGraspNetManoDataset
+from grasp_generator.datasets import PackedDexGraspNetManoDataset, RoboDexWorldRolloutDataset
+from grasp_generator.datasets.robodex_world_rollout_dataset import is_robodex_world_rollout_dataset
 from grasp_generator.datasets.ply import write_colored_point_cloud_ply
 from grasp_generator.models import PointNetPlusPlusSegmentation, resample_object_points
 from grasp_generator.scripts.debug.sample_selection import (
@@ -58,8 +59,11 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
     output_dir.mkdir(parents=True)
 
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
-    dataset = PackedDexGraspNetManoDataset(
+    world_dataset = is_robodex_world_rollout_dataset(args.packed_root)
+    dataset_class = RoboDexWorldRolloutDataset if world_dataset else PackedDexGraspNetManoDataset
+    dataset = dataset_class(
         args.packed_root,
+        **({"view": "fused"} if world_dataset else {}),
         include_debug_fields=True,
         include_semantic_fields=True,
         split=None if args.split == "all" else str(args.split),
@@ -124,7 +128,11 @@ def _export_one_sample(
     labels = (sample["point_semantic"].detach().cpu().numpy().astype(np.int64) == 1)
     predictions = scores >= float(threshold)
     scene_points = sample["partial_points_raw"].detach().cpu().numpy().astype(np.float32)
-    object_oracle = sample["object_partial_points_camera"].detach().cpu().numpy().astype(np.float32)
+    object_oracle = sample[
+        "gt_object_partial_points_world"
+        if "gt_object_partial_points_world" in sample
+        else "object_partial_points_camera"
+    ].detach().cpu().numpy().astype(np.float32)
     resampled = resample_object_points(
         points,
         output.scores,
@@ -165,6 +173,7 @@ def _export_one_sample(
         "object_ratio": float(np.mean(labels.astype(np.float32))) if labels.size else 0.0,
         "predicted_object_ratio": float(np.mean(predictions.astype(np.float32))) if predictions.size else 0.0,
         "metrics": metrics,
+        "pointcloud_view": "fused" if "partial_points_world" in sample else "legacy",
         "ply_files": {key: path.as_posix() for key, path in sorted(paths.items())},
     }
     _write_json(output_dir / "metadata.json", metadata)

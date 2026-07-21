@@ -10,7 +10,8 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from grasp_generator.datasets import PackedDexGraspNetManoDataset
+from grasp_generator.datasets import PackedDexGraspNetManoDataset, RoboDexWorldRolloutDataset
+from grasp_generator.datasets.robodex_world_rollout_dataset import is_robodex_world_rollout_dataset
 from grasp_generator.datasets.ply import write_colored_point_cloud_ply
 from grasp_generator.scripts.debug.sample_selection import (
     dataset_row_indices,
@@ -59,14 +60,18 @@ def export_cache_plys(args: argparse.Namespace) -> dict[str, Any]:
     output_dir.mkdir(parents=True)
 
     split = None if args.split == "all" else str(args.split)
-    cached_dataset = PackedDexGraspNetManoDataset(
+    world_dataset = is_robodex_world_rollout_dataset(args.packed_root)
+    dataset_class = RoboDexWorldRolloutDataset if world_dataset else PackedDexGraspNetManoDataset
+    world_kwargs = {"view": "fused"} if world_dataset else {}
+    cached_dataset = dataset_class(
         args.packed_root,
+        **world_kwargs,
         include_metadata=True,
         include_contact_fields=True,
         segmentation_cache_root=args.segmentation_cache_root,
         split=split,
     )
-    scene_dataset = PackedDexGraspNetManoDataset(args.packed_root, split=split)
+    scene_dataset = dataset_class(args.packed_root, split=split, **world_kwargs)
     if not np.array_equal(cached_dataset.row_indices, scene_dataset.row_indices):
         raise RuntimeError("cached and scene dataset row indices do not match")
 
@@ -121,18 +126,22 @@ def _export_sample(
     distance_max_m: float,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True)
-    cached_points = normalizer.denormalize_points(_numpy(cached_sample["partial_points"]))
-    scene_points = normalizer.denormalize_points(_numpy(scene_sample["partial_points"]))
+    is_world = "partial_points_world" in cached_sample
+    cached_points = _numpy(cached_sample["partial_points"])
+    scene_points = _numpy(scene_sample["partial_points"])
+    if not is_world:
+        cached_points = normalizer.denormalize_points(cached_points)
+        scene_points = normalizer.denormalize_points(scene_points)
     contact_target = _numpy(cached_sample["contact_target"])
     contact_binary = _numpy(cached_sample.get("contact_binary", contact_target > 0.5))
     contact_distance = cached_sample.get("contact_distance_m")
 
     paths = {
-        "scene": output_dir / "scene_partial_points_camera.ply",
-        "cached": output_dir / "cached_partial_points_camera.ply",
-        "comparison": output_dir / "scene_and_cached_points_camera.ply",
-        "contact_target": output_dir / "cached_contact_target_camera.ply",
-        "contact_binary": output_dir / "cached_contact_binary_camera.ply",
+        "scene": output_dir / f"scene_partial_points_{'world' if is_world else 'camera'}.ply",
+        "cached": output_dir / f"cached_partial_points_{'world' if is_world else 'camera'}.ply",
+        "comparison": output_dir / f"scene_and_cached_points_{'world' if is_world else 'camera'}.ply",
+        "contact_target": output_dir / f"cached_contact_target_{'world' if is_world else 'camera'}.ply",
+        "contact_binary": output_dir / f"cached_contact_binary_{'world' if is_world else 'camera'}.ply",
     }
     write_colored_point_cloud_ply(
         paths["scene"], scene_points, _solid_colors(len(scene_points), SCENE_COLOR)
@@ -162,7 +171,7 @@ def _export_sample(
     if isinstance(contact_distance, torch.Tensor):
         distance = _numpy(contact_distance)
         proximity = 1.0 - np.clip(distance / distance_max_m, 0.0, 1.0)
-        paths["contact_distance"] = output_dir / "cached_contact_distance_camera.ply"
+        paths["contact_distance"] = output_dir / f"cached_contact_distance_{'world' if is_world else 'camera'}.ply"
         write_colored_point_cloud_ply(
             paths["contact_distance"], cached_points, _heatmap_colors(proximity)
         )
@@ -175,6 +184,7 @@ def _export_sample(
         "contact_target_stats": _stats(contact_target),
         "contact_positive_count": int(np.count_nonzero(contact_binary > 0.5)),
         "contact_distance_m_stats": distance_stats,
+        "pointcloud_view": "fused" if is_world else "legacy",
         "files": {name: path.name for name, path in paths.items()},
     }
     _write_json(output_dir / "sample.json", record)

@@ -253,7 +253,7 @@ Train PointNet++ to separate object points (`1`) from table/background points
 ```bash
 OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   -m grasp_generator.scripts.train.train_point_segmentation \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts \
   --output-root outputs/grasp_generator/train_point_segmentation \
   --batch-size 128 \
   --num-workers 8 \

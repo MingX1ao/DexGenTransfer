@@ -36,8 +36,9 @@ def build_generator_pointcloud(
     points, colors = build_camera_pointcloud(frame, min_depth_m, max_depth_m)
     if points.shape[0] == 0:
         raise ValueError("no valid points remain for grasp generator input")
-    selected = sample_point_indices(points.shape[0], num_points, seed=seed)
-    scene = points[selected].astype(np.float32)
+    scene, sampled_colors, selected = sample_or_interpolate_points(
+        points, colors, num_points, seed=seed
+    )
     world = (
         transform_points(world_from_source, scene)
         if world_from_source is not None
@@ -46,7 +47,7 @@ def build_generator_pointcloud(
     return GeneratorPointCloud(
         raw_points=scene,
         world_points=world.astype(np.float32),
-        colors=colors[selected].astype(np.float32),
+        colors=sampled_colors,
         selected_indices=selected.astype(np.int64),
         source_names=np.full(scene.shape[0], "source", dtype=object),
         filtered_points_by_source={"source": points.astype(np.float32)},
@@ -112,11 +113,14 @@ def build_fused_generator_pointcloud(
     camera_quotas = zip(camera_names, quotas, strict=True)
     for source_index, (camera_name, quota) in enumerate(camera_quotas):
         points = filtered_by_source[camera_name]
-        indices = sample_point_indices(
-            len(points), quota, seed=int(seed) + source_index
+        sampled, sampled_source_colors, indices = sample_or_interpolate_points(
+            points,
+            colors_by_source[camera_name],
+            quota,
+            seed=int(seed) + source_index,
         )
-        sampled_points.append(points[indices])
-        sampled_colors.append(colors_by_source[camera_name][indices])
+        sampled_points.append(sampled)
+        sampled_colors.append(sampled_source_colors)
         sampled_indices.append(indices)
         sampled_sources.append(np.full(quota, camera_name, dtype=object))
 
@@ -146,6 +150,71 @@ def build_fused_generator_pointcloud(
     )
 
 
+def build_world_fused_generator_pointcloud(
+    frames: dict[str, RgbdFrame],
+    *,
+    num_points: int = 2048,
+    source_min_depth_m: float = 0.01,
+    source_max_depth_m: float = 5.0,
+    seed: int = 0,
+) -> GeneratorPointCloud:
+    """Project every RGB-D source directly into world coordinates, then fuse."""
+    if not frames:
+        raise ValueError("at least one RGB-D frame is required")
+    world_points_by_source: dict[str, np.ndarray] = {}
+    colors_by_source: dict[str, np.ndarray] = {}
+    for camera_name, frame in frames.items():
+        camera_points, camera_colors = build_camera_pointcloud(
+            frame, source_min_depth_m, source_max_depth_m
+        )
+        if not len(camera_points):
+            raise ValueError(f"no valid points remain for camera {camera_name!r}")
+        world_from_camera = _invert_rigid_transform(
+            _as_homogeneous_extrinsic(frame.extrinsic_cv)
+        )
+        world_points_by_source[camera_name] = transform_points(
+            world_from_camera, camera_points
+        )
+        colors_by_source[camera_name] = camera_colors
+
+    camera_names = list(frames)
+    quotas = _balanced_quotas(num_points, len(camera_names))
+    points_parts: list[np.ndarray] = []
+    color_parts: list[np.ndarray] = []
+    index_parts: list[np.ndarray] = []
+    source_parts: list[np.ndarray] = []
+    for source_index, (camera_name, quota) in enumerate(
+        zip(camera_names, quotas, strict=True)
+    ):
+        sampled, colors, indices = sample_or_interpolate_points(
+            world_points_by_source[camera_name],
+            colors_by_source[camera_name],
+            quota,
+            seed=int(seed) + source_index,
+        )
+        points_parts.append(sampled)
+        color_parts.append(colors)
+        index_parts.append(indices)
+        source_parts.append(np.full(quota, camera_name, dtype=object))
+
+    scene_world = np.concatenate(points_parts, axis=0).astype(np.float32)
+    colors = np.concatenate(color_parts, axis=0).astype(np.float32)
+    indices = np.concatenate(index_parts, axis=0).astype(np.int64)
+    sources = np.concatenate(source_parts, axis=0)
+    permutation = np.random.default_rng(int(seed) + len(camera_names)).permutation(
+        len(scene_world)
+    )
+    scene_world = scene_world[permutation]
+    return GeneratorPointCloud(
+        raw_points=scene_world,
+        world_points=scene_world,
+        colors=colors[permutation],
+        selected_indices=indices[permutation],
+        source_names=sources[permutation],
+        filtered_points_by_source=world_points_by_source,
+    )
+
+
 def _balanced_quotas(total: int, source_count: int) -> list[int]:
     if total < source_count:
         raise ValueError("num_points must be at least the number of cameras")
@@ -161,6 +230,50 @@ def sample_point_indices(count: int, num_points: int, *, seed: int) -> np.ndarra
     rng = np.random.default_rng(int(seed))
     replace = count < int(num_points)
     return rng.choice(count, size=int(num_points), replace=replace)
+
+
+def sample_or_interpolate_points(
+    points: np.ndarray,
+    colors: np.ndarray,
+    num_points: int,
+    *,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Resize a colored cloud, interpolating local edges instead of duplicating points."""
+    points = np.asarray(points, dtype=np.float32)
+    colors = np.asarray(colors, dtype=np.float32)
+    if points.ndim != 2 or points.shape[1] != 3 or colors.shape != points.shape:
+        raise ValueError("points and colors must both have shape (N, 3)")
+    if not len(points) or num_points <= 0:
+        raise ValueError("point counts must be positive")
+    rng = np.random.default_rng(int(seed))
+    if len(points) >= int(num_points):
+        indices = rng.choice(len(points), size=int(num_points), replace=False)
+        return points[indices], colors[indices], indices.astype(np.int64)
+    if len(points) == 1:
+        indices = np.zeros(int(num_points), dtype=np.int64)
+        return points[indices], colors[indices], indices
+
+    missing = int(num_points) - len(points)
+    # Query a small local neighbourhood without constructing an NxN distance matrix.
+    from scipy.spatial import cKDTree
+
+    neighbor_count = min(9, len(points))
+    neighbors = cKDTree(points).query(points, k=neighbor_count, workers=1)[1]
+    neighbors = np.asarray(neighbors, dtype=np.int64)[:, 1:]
+    anchors = rng.permutation(len(points))
+    anchors = np.resize(anchors, missing)
+    slots = rng.integers(0, neighbors.shape[1], size=missing)
+    partners = neighbors[anchors, slots]
+    weights = rng.random((missing, 1), dtype=np.float32)
+    interpolated_points = points[anchors] + weights * (points[partners] - points[anchors])
+    interpolated_colors = colors[anchors] + weights * (colors[partners] - colors[anchors])
+    source_indices = np.where(weights[:, 0] <= 0.5, anchors, partners)
+    return (
+        np.concatenate([points, interpolated_points], axis=0).astype(np.float32),
+        np.concatenate([colors, interpolated_colors], axis=0).astype(np.float32),
+        np.concatenate([np.arange(len(points)), source_indices]).astype(np.int64),
+    )
 
 
 def build_camera_pointcloud(

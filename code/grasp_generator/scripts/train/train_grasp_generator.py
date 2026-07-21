@@ -221,6 +221,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             if is_robodex_world_rollout_dataset(args.packed_root)
             else "none"
         )
+    if is_robodex_world_rollout_dataset(args.packed_root) and args.rollout_view is None:
+        args.rollout_view = "fused"
     distributed = _distributed_requested(args)
     rank, local_rank, world_size = _distributed_info(distributed)
     device = resolve_device(args.device, local_rank=local_rank)
@@ -862,7 +864,12 @@ def build_training_dataset(
 
 def build_train_val_datasets(
     args: argparse.Namespace,
-) -> tuple[torch.utils.data.Dataset, torch.utils.data.Dataset, PackedDexGraspNetManoDataset, str]:
+) -> tuple[
+    torch.utils.data.Dataset,
+    torch.utils.data.Dataset,
+    PackedDexGraspNetManoDataset | RoboDexWorldRolloutDataset,
+    str,
+]:
     if is_robodex_world_rollout_dataset(args.packed_root):
         common = {
             "view": args.rollout_view,
@@ -912,7 +919,7 @@ def _requires_debug_fields(args: argparse.Namespace) -> bool:
 
 def build_target_normalizer(
     args: argparse.Namespace,
-    dataset: PackedDexGraspNetManoDataset,
+    dataset: PackedDexGraspNetManoDataset | RoboDexWorldRolloutDataset,
 ) -> GraspTargetNormalizer:
     dataset_format = str(dataset.metadata.get("dataset_format", ""))
     is_raw_meter_v5 = dataset_format in {
@@ -1023,6 +1030,7 @@ def make_checkpoint(
         "target_normalization": target_normalization,
         "dataset_format": dataset_metadata.get("dataset_format"),
         "coordinate_contract": dataset_metadata.get("coordinate_contract"),
+        "pointcloud_view": getattr(args, "rollout_view", None),
         "epoch": epoch,
         "metrics": metrics,
         "model_class": "grasp_generator.models.GraspGeneratorModel",

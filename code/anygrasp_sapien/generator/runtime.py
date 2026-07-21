@@ -572,6 +572,11 @@ def _require_world_contract(checkpoint: dict[str, Any], role: str) -> None:
     frame = contract.get("physical_frame")
     if frame != "robodex_world_z_up":
         raise ValueError(f"{role} checkpoint is not world-frame compatible: {frame!r}")
+    view = checkpoint.get("pointcloud_view")
+    if view is None and isinstance(checkpoint.get("args"), dict):
+        view = checkpoint["args"].get("rollout_view")
+    if view != "fused":
+        raise ValueError(f"{role} checkpoint is not fused-view compatible: {view!r}")
 
 
 def _mano_translation_for_wrist(

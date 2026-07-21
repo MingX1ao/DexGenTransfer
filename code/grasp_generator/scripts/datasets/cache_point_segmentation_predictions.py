@@ -55,6 +55,8 @@ def main() -> None:
 @torch.inference_mode()
 def cache_predictions(args: argparse.Namespace) -> dict[str, Any]:
     _validate_args(args)
+    if is_robodex_world_rollout_dataset(args.packed_root) and args.rollout_view is None:
+        args.rollout_view = "fused"
     distributed = bool(args.distributed or int(os.environ.get("WORLD_SIZE", "1")) > 1)
     rank = int(os.environ.get("RANK", "0")) if distributed else 0
     local_rank = int(os.environ.get("LOCAL_RANK", "0")) if distributed else 0
@@ -68,7 +70,11 @@ def cache_predictions(args: argparse.Namespace) -> dict[str, Any]:
 
     is_world = is_robodex_world_rollout_dataset(args.packed_root)
     dataset = (
-        RoboDexWorldRolloutDataset(args.packed_root, view=args.rollout_view)
+        RoboDexWorldRolloutDataset(
+            args.packed_root,
+            view=args.rollout_view,
+            segmentation_only=True,
+        )
         if is_world
         else PackedDexGraspNetManoDataset(args.packed_root)
     )

@@ -10,7 +10,8 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from grasp_generator.datasets import PackedDexGraspNetManoDataset
+from grasp_generator.datasets import PackedDexGraspNetManoDataset, RoboDexWorldRolloutDataset
+from grasp_generator.datasets.robodex_world_rollout_dataset import is_robodex_world_rollout_dataset
 from grasp_generator.datasets.ply import write_colored_point_cloud_ply
 from grasp_generator.models import ContactMapHead, GraspGeneratorModel
 from grasp_generator.scripts.train.train_grasp_generator import (
@@ -108,8 +109,11 @@ def export_contact_predictions(args: argparse.Namespace) -> dict[str, Any]:
         partial_points_source=partial_points_source,
     )
 
-    dataset = PackedDexGraspNetManoDataset(
+    world_dataset = is_robodex_world_rollout_dataset(args.packed_root)
+    dataset_class = RoboDexWorldRolloutDataset if world_dataset else PackedDexGraspNetManoDataset
+    dataset = dataset_class(
         args.packed_root,
+        **({"view": "fused"} if world_dataset else {}),
         include_metadata=True,
         include_debug_fields=True,
         include_contact_fields=True,
@@ -225,12 +229,16 @@ def _export_one_sample(
     logits = output.logits.squeeze(0).detach().cpu().numpy().astype(np.float32)
     target = sample["contact_target"].detach().cpu().numpy().astype(np.float32)
     distance = sample["contact_distance_m"].detach().cpu().numpy().astype(np.float32)
-    partial_camera = point_normalizer.denormalize_points(
-        sample["partial_points"].detach().cpu().numpy()
-    ).astype(np.float32)
-    object_t_camera = sample["object_T_camera"].detach().cpu().numpy().astype(np.float32)
-    partial_world = _transform_points(object_t_camera, partial_camera)
-    full_world = sample["full_points_object"].detach().cpu().numpy().astype(np.float32)
+    if "partial_points_world" in sample:
+        partial_world = sample["partial_points"].detach().cpu().numpy().astype(np.float32)
+        full_world = sample["full_points_world"].detach().cpu().numpy().astype(np.float32)
+    else:
+        partial_camera = point_normalizer.denormalize_points(
+            sample["partial_points"].detach().cpu().numpy()
+        ).astype(np.float32)
+        object_t_camera = sample["object_T_camera"].detach().cpu().numpy().astype(np.float32)
+        partial_world = _transform_points(object_t_camera, partial_camera)
+        full_world = sample["full_points_object"].detach().cpu().numpy().astype(np.float32)
 
     paths = {
         "partial_world": output_dir / "partial_points_world.ply",
@@ -271,6 +279,7 @@ def _export_one_sample(
         "backbone_point_count": int(backbone_points.shape[1]),
         "contact_point_count": int(contact_points.shape[1]),
         "ply_frame": "gravity_aligned_world",
+        "pointcloud_view": "fused" if "partial_points_world" in sample else "legacy",
         "score_min": float(np.min(scores)) if scores.size else 0.0,
         "score_max": float(np.max(scores)) if scores.size else 0.0,
         "score_mean": float(np.mean(scores)) if scores.size else 0.0,
