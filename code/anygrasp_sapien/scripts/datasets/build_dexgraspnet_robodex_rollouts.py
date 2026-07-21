@@ -71,17 +71,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--shard-count", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--max-samples", type=int, default=None)
-    parser.add_argument("--num-points", type=int, default=8192)
+    parser.add_argument("--num-points", type=int, default=16384)
     parser.add_argument("--object-num-points", type=int, default=2048)
     parser.add_argument("--full-num-points", type=int, default=2048)
     parser.add_argument("--surface-sample-count", type=int, default=4096)
     parser.add_argument("--contact-sigma-m", type=float, default=0.01)
     parser.add_argument("--contact-d-max-m", type=float, default=0.03)
     parser.add_argument("--contact-binary-threshold-m", type=float, default=0.005)
-    parser.add_argument("--camera-width", type=int, default=320)
-    parser.add_argument("--camera-height", type=int, default=240)
-    parser.add_argument("--min-depth-m", type=float, default=0.01)
-    parser.add_argument("--max-depth-m", type=float, default=1.5)
+    parser.add_argument("--camera-width", type=int, default=224)
+    parser.add_argument("--camera-height", type=int, default=224)
+    parser.add_argument("--min-depth-m", type=float, default=0.3)
+    parser.add_argument("--max-depth-m", type=float, default=0.9)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
@@ -93,12 +93,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lift-success-threshold-m", type=float, default=0.025)
     parser.add_argument("--max-final-position-error-m", type=float, default=0.01)
     parser.add_argument("--max-final-rotation-error-deg", type=float, default=10.0)
-    parser.add_argument("--side-eye-x-range", type=float, nargs=2, default=(-0.25, 0.25))
-    parser.add_argument("--side-eye-y-range", type=float, nargs=2, default=(-0.50, -0.25))
-    parser.add_argument("--side-eye-z-range", type=float, nargs=2, default=(0.25, 0.55))
+    parser.add_argument("--side-eye-x-range", type=float, nargs=2, default=(0.25, 0.35))
+    parser.add_argument("--side-eye-y-range", type=float, nargs=2, default=(-0.55, -0.45))
+    parser.add_argument("--side-eye-z-range", type=float, nargs=2, default=(0.25, 0.35))
     parser.add_argument("--side-target-x-range", type=float, nargs=2, default=(-0.06, 0.06))
     parser.add_argument("--side-target-y-range", type=float, nargs=2, default=(-0.06, 0.06))
-    parser.add_argument("--side-target-z-range", type=float, nargs=2, default=(0.00, 0.10))
+    parser.add_argument("--side-target-z-range", type=float, nargs=2, default=(0.00, 0.06))
     return parser.parse_args()
 
 
@@ -331,7 +331,7 @@ def build_shard(args: argparse.Namespace) -> None:
         "full_num_points": args.full_num_points,
         "object_partial_supervision": "simulator_instance_segmentation",
         "excluded_scene_entities": ["robot_links", "goal_site"],
-        "bbox_formula": "center=(min+max)/2; extent=max-min",
+        "bbox_center_formula": "center=(min+max)/2 over object-only points",
         "contact_schema": _contact_schema(args),
         "rollout_protocol": "direct_grasp_ik_settle_lift_label_only",
         "rollout_parameters": {
@@ -386,10 +386,7 @@ def _create_arrays(root: Path, count: int, args) -> dict[str, np.memmap]:
     shapes = {
         "partial_points_top_world": (count, args.num_points, 3), "partial_points_side_world": (count, args.num_points, 3), "partial_points_fused_world": (count, args.num_points, 3),
         "object_partial_points_top_world": (count, args.object_num_points, 3), "object_partial_points_side_world": (count, args.object_num_points, 3), "object_partial_points_fused_world": (count, args.object_num_points, 3),
-        "object_partial_bbox_min_top_world": (count, 3), "object_partial_bbox_min_side_world": (count, 3), "object_partial_bbox_min_fused_world": (count, 3),
-        "object_partial_bbox_max_top_world": (count, 3), "object_partial_bbox_max_side_world": (count, 3), "object_partial_bbox_max_fused_world": (count, 3),
         "object_partial_bbox_center_top_world": (count, 3), "object_partial_bbox_center_side_world": (count, 3), "object_partial_bbox_center_fused_world": (count, 3),
-        "object_partial_bbox_extent_top_world": (count, 3), "object_partial_bbox_extent_side_world": (count, 3), "object_partial_bbox_extent_fused_world": (count, 3),
         "contact_target_top": (count, args.num_points), "contact_target_side": (count, args.num_points), "contact_target_fused": (count, args.num_points),
         "contact_distance_m_top": (count, args.num_points), "contact_distance_m_side": (count, args.num_points), "contact_distance_m_fused": (count, args.num_points),
         "contact_binary_top": (count, args.num_points), "contact_binary_side": (count, args.num_points), "contact_binary_fused": (count, args.num_points),
@@ -458,12 +455,9 @@ def _write_static_arrays(arrays, i, filter_row, object_index, grasp_index, sourc
         bbox_min = object_points.min(axis=0).astype(np.float32)
         bbox_max = object_points.max(axis=0).astype(np.float32)
         arrays[f"object_partial_points_{name}_world"][i] = object_points
-        arrays[f"object_partial_bbox_min_{name}_world"][i] = bbox_min
-        arrays[f"object_partial_bbox_max_{name}_world"][i] = bbox_max
         arrays[f"object_partial_bbox_center_{name}_world"][i] = (
             bbox_min + bbox_max
         ) * np.float32(0.5)
-        arrays[f"object_partial_bbox_extent_{name}_world"][i] = bbox_max - bbox_min
     arrays["full_points_world"][i] = full_world; arrays["world_T_object"][i] = world_t_object; arrays["world_T_wrist"][i] = world_t_wrist; arrays["world_T_top_camera"][i] = camera_poses["base_camera"]; arrays["world_T_side_camera"][i] = camera_poses["side_camera"]
     grasp_pose = np.concatenate([mano["wrist"], mano["orient"]]).astype(np.float32)
     arrays["wrist_translation_world"][i] = mano["wrist"]; arrays["wrist_rotation_world"][i] = Rotation.from_rotvec(mano["orient"]).as_matrix().astype(np.float32); arrays["grasp_pose_world"][i] = grasp_pose; arrays["grasp_target_world"][i] = np.concatenate([grasp_pose, mano["hand"]]); arrays["mano_global_orient_world"][i] = mano["orient"]; arrays["mano_root_translation_world"][i] = mano["root"]; arrays["mano_wrist_translation_world"][i] = mano["wrist"]; arrays["mano_hand_pose"][i] = mano["hand"]; arrays["mano_betas"][i] = mano["betas"]; arrays["hand_target"][i] = target.hand_joint_positions / np.float32(np.pi); arrays["hand_joint_positions"][i] = target.hand_joint_positions; arrays["scale"][i] = target.scale
@@ -555,7 +549,7 @@ def write_dataset_manifest(args, shard_count):
     payload = {
         "dataset_format": FORMAT,
         "storage": "sharded_npy_memmap",
-        "default_training_view": "side",
+        "default_training_view": "fused",
         "available_training_views": list(POINT_VIEWS),
         "normalization": {
             "point_scale_m": 1.0,
@@ -598,11 +592,13 @@ def write_dataset_manifest(args, shard_count):
         },
         "contact_schema": _contact_schema(args),
         "bbox_contract": {
-            "formula": "min/max over the saved object_partial_points_<view>_world; center=(min+max)/2; extent=max-min",
-            "object_mode": "use the saved GT object-only points and their saved GT bbox",
-            "segmentation_mode": "compute bbox from the frozen segmentation model prediction; do not use the GT bbox",
-            "segmentation_cache_mode": "cache predicted object-only points and a bbox computed from those same predicted points",
-            "runtime": "compute bbox from the online segmentation prediction; simulator GT fields are unavailable and forbidden",
+            "saved_field": "object_partial_bbox_center_<view>_world only",
+            "formula": "center=(min+max)/2 over object_partial_points_<view>_world",
+            "default_view": "fused",
+            "object_mode": "use the saved fused GT object-only points and their saved center",
+            "segmentation_mode": "compute center from the frozen segmentation prediction; do not use the GT center",
+            "segmentation_cache_mode": "cache predicted object-only points and the center computed from those same points",
+            "runtime": "compute center from the online fused segmentation prediction; simulator GT fields are unavailable and forbidden",
         },
         "rollout_contract": {
             "protocol": "direct grasp-pose IK, state write, settle, world +Z lift",

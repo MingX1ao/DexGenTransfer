@@ -157,9 +157,6 @@ class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
                     "mano_orient_raw": orient_world,
                     "grasp_pose_raw": grasp_pose,
                     "hand_pose_raw": hand_pose,
-                    "object_bbox_min_world": _tensor(arrays[f"object_partial_bbox_min_{self.view}_world"][row_index]),
-                    "object_bbox_max_world": _tensor(arrays[f"object_partial_bbox_max_{self.view}_world"][row_index]),
-                    "object_bbox_extent_world": _tensor(arrays[f"object_partial_bbox_extent_{self.view}_world"][row_index]),
                     "world_T_object": _tensor(arrays["world_T_object"][row_index]),
                     "world_T_wrist": _tensor(arrays["world_T_wrist"][row_index]),
                     "view_origin_world": _tensor(

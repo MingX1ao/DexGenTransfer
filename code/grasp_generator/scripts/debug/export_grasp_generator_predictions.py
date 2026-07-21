@@ -228,6 +228,27 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
             "point_translation_normalization",
         ),
     )
+    contact_cache_root = _resolve_checkpoint_segmentation_cache_root(
+        override=args.segmentation_cache_root,
+        checkpoint_args=contact_checkpoint.get("args"),
+        partial_points_source=str(contact_training_args.partial_points_source),
+        role="contact",
+    )
+    if contact_cache_root is None:
+        contact_dataset = scene_dataset
+    elif (
+        segmentation_cache_root is not None
+        and contact_cache_root.resolve() == segmentation_cache_root.resolve()
+    ):
+        contact_dataset = dataset
+    else:
+        contact_dataset_kwargs = {
+            "include_debug_fields": True,
+            "include_contact_fields": True,
+            "segmentation_cache_root": contact_cache_root,
+            "split": None if args.split == "all" else args.split,
+        }
+        contact_dataset = dataset_class(args.packed_root, **contact_dataset_kwargs)
     diffusion_schedule = DDPMSchedule.create(num_steps=int(args.diffusion_steps), device=device)
     mano_model = ManoModel(
         ManoModelConfig(
@@ -268,10 +289,12 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
     for index in iterator:
         sample = dataset[index]
         scene_sample = scene_dataset[index]
+        contact_sample = contact_dataset[index]
         records.append(
             _export_one_sample(
                 sample=sample,
                 scene_sample=scene_sample,
+                contact_sample=contact_sample,
                 sample_index=index,
                 model=model,
                 contact_backbone=contact_backbone,
@@ -330,6 +353,7 @@ def _export_one_sample(
     *,
     sample: dict[str, Any],
     scene_sample: dict[str, Any],
+    contact_sample: dict[str, Any],
     sample_index: int,
     model: GraspGeneratorModel,
     contact_backbone: GraspGeneratorModel,
@@ -368,7 +392,7 @@ def _export_one_sample(
         sample_latent=False,
     )
     contact_scores, contact_logits = _predict_contact_scores(
-        sample=scene_sample,
+        sample=contact_sample,
         backbone=contact_backbone,
         head=contact_head,
         training_args=contact_training_args,
@@ -408,7 +432,7 @@ def _export_one_sample(
         export_frame = "world"
         frame_transform = np.eye(4, dtype=np.float32)
         partial_points_export = _sample_numpy(sample, "object_partial_points_world")
-        contact_points_export = _sample_numpy(sample, "partial_points_raw")
+        contact_points_export = _sample_numpy(contact_sample, "partial_points")
         sdf_points_export = _sample_numpy(sample, "full_points_world")
     else:
         export_frame = "object"
@@ -418,16 +442,13 @@ def _export_one_sample(
             object_t_camera, _sample_numpy(sample, "object_partial_points_camera")
         )
         contact_points_export = _transform_points(
-            object_t_camera, _sample_numpy(sample, "partial_points_raw")
+            object_t_camera,
+            _sample_numpy(contact_sample, "partial_points_raw"),
         )
         sdf_points_export = _sample_numpy(sample, "full_points_object")
     # `sample` may use the generator's 2048-point segmentation cache, while a
     # scene contact head predicts the original 8192 points.
-    contact_target_sample = (
-        scene_sample
-        if str(contact_training_args.partial_points_source) == "scene"
-        else sample
-    )
+    contact_target_sample = contact_sample
     contact_target = (
         contact_target_sample["contact_target"]
         .detach()
@@ -830,6 +851,30 @@ def _resolve_segmentation_cache_root(
         )
     if not cache_root.is_dir():
         raise FileNotFoundError(f"segmentation cache does not exist: {cache_root}")
+    return cache_root
+
+
+def _resolve_checkpoint_segmentation_cache_root(
+    *,
+    override: Path | None,
+    checkpoint_args: Any,
+    partial_points_source: str,
+    role: str,
+) -> Path | None:
+    if partial_points_source != "segmentation_cache":
+        return None
+    cache_root = override
+    if cache_root is None and isinstance(checkpoint_args, dict):
+        stored = checkpoint_args.get("segmentation_cache_root")
+        if stored is not None:
+            cache_root = Path(str(stored))
+    if cache_root is None:
+        raise ValueError(
+            f"{role} segmentation_cache checkpoint has no cache path; "
+            "pass --segmentation-cache-root"
+        )
+    if not cache_root.is_dir():
+        raise FileNotFoundError(f"{role} segmentation cache does not exist: {cache_root}")
     return cache_root
 
 

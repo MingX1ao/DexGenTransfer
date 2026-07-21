@@ -126,108 +126,104 @@ placed world frame, and each metadata row records
 
 `world_T_dexgraspnet_object`.
 
-### Build GRAB Post-training Data
+### Build GRAB Approach-Contact-Lift Data
 
-GRAB can be converted to the same packed v7 contract without unpacking its
-per-subject zip archives. The converter selects temporally separated frames
-with right-hand object contact, consumes GRAB's MANO pose directly, converts
-the ContactDB meshes from millimeters to meters, and keeps GRAB's original
-world frame without recentering or gravity-alignment. Each object mesh is
-transformed by its frame-specific GRAB rigid pose, while MANO uses GRAB's
-world-frame `global_orient` and `transl` directly. The synthetic table is an
-XY plane with normal `+Z` at the transformed object's minimum world `z`.
+The GRAB trajectory builder reads the per-subject ZIP archives directly and
+considers every motion intent. The first stable hand contact defines pre-grasp,
+the first stable 1 cm object elevation defines the complete grasp, and the
+first stable 5 cm elevation defines lift. Right-hand contact and every
+threshold must persist for 20
+frames. The extracted trajectory starts up to 3 seconds before pre-grasp and
+ends at lift. The first 60 source frames are always excluded because they
+contain GRAB's initial body-reset motion.
 
-Run an object-balanced smoke build first. `--smoke-objects` controls the number
-of distinct objects and `--smoke-grasps-per-object` controls the number of
-grasps retained for each object. Smoke mode uses reduced point counts and
-checks camera inverses, scene/camera point transforms, MANO wrist alignment,
-the unchanged GRAB MANO translation, and the XY support-plane contract:
+Run a small build first:
 
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.mano_data_generation.build_grab_mano_world_scene_packed_v7 \
-  --smoke-test \
-  --smoke-objects 4 \
-  --smoke-grasps-per-object 2 \
+  -m grasp_generator.scripts.mano_data_generation.build_grab_mano_approach_dataset \
   --grab-root data/githubRepo/GRAB \
   --mano-asset-root data/HandsAndObejects/mano \
-  --output-root outputs/grasp_generator/grab_mano_world_v7_smoke
-```
-
-Visualize the smoke output before starting a full build:
-
-```bash
-PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.debug.export_wrist_scene_packed_v5 \
-  --packed-root outputs/grasp_generator/grab_mano_world_v7_smoke \
-  --output-dir outputs/grasp_generator/grab_mano_world_v7_smoke_debug \
-  --mano-asset-root data/HandsAndObejects/mano \
-  --split all \
-  --num-objects 4 \
-  --grasps-per-object 2 \
+  --output-root outputs/grasp_generator/grab_mano_approach_smoke \
+  --max-sequences 20 \
   --overwrite
 ```
 
-After confirming the smoke visualization, run the full build:
+Build the complete dataset:
 
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.mano_data_generation.build_grab_mano_world_scene_packed_v7 \
+  -m grasp_generator.scripts.mano_data_generation.build_grab_mano_approach_dataset \
   --grab-root data/githubRepo/GRAB \
-  --output-root outputs/grasp_generator/grab_mano_world_scene_packed_v7 \
   --mano-asset-root data/HandsAndObejects/mano \
-  --frames-per-sequence 4 \
-  --min-right-contact-vertices 8 \
-  --scene-num-points 8192 \
-  --object-num-points 2048 \
-  --full-num-points 2048 \
+  --output-root outputs/grasp_generator/grab_mano_approach_v5 \
+  --grasp-height-m 0.01 \
+  --lift-height-m 0.05 \
+  --stable-frames 20 \
   --overwrite
 ```
 
-The default split holds out GRAB subjects rather than objects, preserving
-object coverage while preventing near-identical motion frames from leaking
-between train and validation. `hand_target` is a zero compatibility field;
-the grasp generator trains on the native 51D MANO `grasp_target`. Existing
-GRAB packed output created before this native-world-frame change must be
-rebuilt; the generator does not update packed arrays in place.
-
-Frame extraction detects stable grasp intervals instead of ranking isolated
-frames by contact count. A frame is stable when right-hand contact persists in
-a centered temporal window and the hand-to-object relative translation and
-rotation speeds remain below their thresholds. Nearby stable runs are merged,
-their boundaries are trimmed, and one minimum-motion representative is chosen
-per interval. Defaults at GRAB's 120 FPS are:
+The output contains one variable-length NPZ per accepted source sequence,
+plus `metadata.jsonl` and `summary.json`. Each NPZ stores both hands' MANO
+parameters, object and table trajectories, `pregrasp_index`, `grasp_index`,
+and `lift_index`. For each hand, `fullpose` is the complete 45D joint
+axis-angle pose and `hand_pose` preserves GRAB's original 24D PCA coefficients.
+The debug renderer reconstructs MANO directly from `fullpose` with PCA disabled.
+Each NPZ also provides rollout-ready static fields at `grasp_index` in the
+original GRAB world frame:
 
 ```text
---stable-window-frames 24
---min-stable-region-frames 24
---stable-boundary-trim-frames 6
---stable-region-merge-gap-frames 12
---min-contact-window-ratio 0.8
---max-relative-translation-speed-m-s 0.10
---max-relative-rotation-speed-rad-s 1.5
---frames-per-sequence 4
+wrist_translation_world       (3,)   MANO wrist joint, meters
+mano_global_orient_world      (3,)   axis-angle, radians
+mano_root_translation_world   (3,)   MANO root translation, meters
+mano_wrist_translation_world  (3,)   MANO wrist joint, meters
+mano_hand_pose                (45,)  full joint axis-angle pose
+mano_betas                    (10,)  zeros for the standard MANO template
+grasp_pose_world               (6,)  wrist translation + global orientation
+grasp_target_world            (51,)  grasp pose + 45D hand pose
+object_global_orient_world     (3,)  object axis-angle at grasp
+object_translation_world       (3,)  object translation at grasp
 ```
 
-Each `metadata.jsonl` row records the selected stable interval, its duration,
-contact-window ratio, and relative translation/rotation speeds. These fields
-are intended for tuning the thresholds when a selected frame looks wrong.
+`wrist_translation_world` is computed from MANO joint 0 and is not copied from
+the model root translation. This matches the 51D target convention used by the
+packed v7 grasp builder and the RoboDex rollout dataset.
+`object_contact_part_id` is copied without modification from GRAB's categorical
+object contact map at `grasp_index`: 0 means no contact and values 1 through
+55 identify the contacting SMPL-X body part. Right-hand IDs retain finger and
+phalanx semantics: palm 22, index 41-43, middle 44-46, pinky 47-49, ring
+50-52, and thumb 53-55.
 
-Inspect GRAB samples (the exporter detects GRAB and includes MANO but not the
-legacy DexGraspNet Shadow Hand):
+Render right-hand debug videos and contact-scene PLY files:
 
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
-  -m grasp_generator.scripts.debug.export_wrist_scene_packed_v5 \
-  --packed-root outputs/grasp_generator/grab_mano_world_scene_packed_v7 \
-  --output-dir outputs/grasp_generator/grab_mano_world_scene_packed_v7_debug \
+  -m grasp_generator.scripts.debug.render_grab_mano_approach_videos \
+  --dataset-root outputs/grasp_generator/grab_mano_approach_smoke \
+  --grab-root data/githubRepo/GRAB \
   --mano-asset-root data/HandsAndObejects/mano \
-  --split val \
-  --num-objects 16 \
-  --grasps-per-object 2 \
-  --seed 0 \
+  --output-dir outputs/grasp_generator/grab_mano_approach_v5_debug \
+  --num-samples 8 \
   --overwrite
 ```
+
+Select exact samples by repeating `--sample-id`:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.debug.render_grab_mano_approach_videos \
+  --dataset-root outputs/grasp_generator/grab_mano_approach_smoke \
+  --output-dir outputs/grasp_generator/grab_mano_approach_v5_debug \
+  --sample-id s1__airplane_fly_1 \
+  --sample-id s1__mug_lift \
+  --overwrite
+```
+
+The debug exporter writes `<sample_id>.mp4`, a combined hand-object
+`<sample_id>__contact.ply`, an unobstructed object-only
+`<sample_id>__object_contact.ply`, and `contact_color_legend.json`. Contact
+vertices are colored by GRAB's palm, finger, and phalanx IDs; non-contact
+object vertices are yellow and the MANO hand is orange.
 
 Inspect the packed scene:
 
@@ -272,9 +268,9 @@ Cache fixed-size object-only partial clouds for backbone training:
 ```bash
 OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   -m grasp_generator.scripts.datasets.cache_point_segmentation_predictions \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts \
   --checkpoint outputs/grasp_generator/train_point_segmentation/<run_id>/best.pt \
-  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v7 \
+  --output-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v8 \
   --threshold 0.5 \
   --point-count 2048 \
   --batch-size 32 \
@@ -340,9 +336,9 @@ Visualize cached partial points and their aligned contact targets as PLY files:
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.export_segmentation_cache_ply \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
-  --segmentation-cache-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v7 \
-  --output-dir outputs/grasp_generator/segmentation_cache_v7_debug \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts \
+  --segmentation-cache-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v8 \
+  --output-dir outputs/grasp_generator/segmentation_cache_v8_debug \
   --split val \
   --num-objects 16 \
   --grasps-per-object 2 \
@@ -381,8 +377,8 @@ center of the visible object partial cloud; scale is unchanged.
 ```bash
 OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   -m grasp_generator.scripts.train.train_grasp_generator \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
-  --segmentation-cache-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v7 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts \
+  --segmentation-cache-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v8 \
   --output-root outputs/grasp_generator/train_grasp_generator_packed \
   --batch-size 128 \
   --num-workers 8 \
@@ -406,9 +402,9 @@ backbone. The cache must be generated with the current cache script so that
 ```bash
 OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   -m grasp_generator.scripts.train.train_contact_head \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts \
   --backbone-checkpoint outputs/grasp_generator/train_grasp_generator_packed/<run_id>/best.pt \
-  --segmentation-cache-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v7 \
+  --segmentation-cache-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v8 \
   --output-root outputs/grasp_generator/train_contact_head \
   --epochs 20 \
   --batch-size 64 \
@@ -464,12 +460,12 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.export_grasp_generator_predictions \
   --checkpoint outputs/grasp_generator/train_grasp_generator_packed/<run_id>/best.pt \
   --contact-checkpoint outputs/grasp_generator/train_contact_head/<run_id>/best.pt \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts \
   --mano-asset-root data/HandsAndObejects/mano \
-  --output-dir outputs/grasp_generator/prediction_v7_debug \
+  --output-dir outputs/grasp_generator/prediction_v8_debug \
   --split val \
-  --num-objects 4 \
-  --grasps-per-object 4 \
+  --num-objects 16 \
+  --grasps-per-object 2 \
   --seed 0 \
   --diffusion-steps 100 \
   --device cuda:0 \
