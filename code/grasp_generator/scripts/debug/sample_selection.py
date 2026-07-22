@@ -39,9 +39,14 @@ def select_object_grasps(
             raise IndexError(
                 f"metadata row index {row_index} out of range for {len(metadata_rows)} rows"
             )
-        object_code = str(metadata_rows[row_index].get("object_code", ""))
+        metadata_row = metadata_rows[row_index]
+        object_code = str(
+            metadata_row.get("object_code") or metadata_row.get("object_name") or ""
+        )
         if not object_code:
-            raise ValueError(f"metadata row {row_index} has no object_code")
+            raise ValueError(
+                f"metadata row {row_index} has neither object_code nor object_name"
+            )
         positions_by_object[object_code].append(position)
 
     eligible_objects = sorted(

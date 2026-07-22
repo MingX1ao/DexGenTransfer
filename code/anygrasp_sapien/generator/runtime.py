@@ -16,7 +16,11 @@ from grasp_generator.models import (
     PointNetPlusPlusSegmentation,
 )
 from grasp_generator.retargeting import ManoToRobotRetargetConfig, ManoToRobotRetargeter
-from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
+from grasp_generator.retargeting.mano_model import (
+    ManoModel,
+    ManoModelConfig,
+    flat_hand_mean_from_contract,
+)
 
 
 @dataclass(frozen=True)
@@ -90,6 +94,7 @@ class GeneratorRuntime:
         self.generator_normalizer = _data_normalizer_from_checkpoint(generator_checkpoint)
         self.segmentation_normalizer = _data_normalizer_from_checkpoint(segmentation_checkpoint)
         self.target_normalizer = _target_normalizer_from_checkpoint(generator_checkpoint)
+        self.mano_flat_hand_mean = flat_hand_mean_from_contract(generator_checkpoint)
         self.generator_source = _partial_points_source(generator_checkpoint)
         self.generator_translation = _point_translation_normalization(generator_checkpoint)
         self.contact_source = _checkpoint_contract(contact_checkpoint, "partial_points_source")
@@ -126,7 +131,11 @@ class GeneratorRuntime:
             num_steps=int(config.diffusion_steps), device=self.device
         )
         self.mano_model = ManoModel(
-            ManoModelConfig(mano_root=Path(config.mano_root), mano_side=str(config.mano_side))
+            ManoModelConfig(
+                mano_root=Path(config.mano_root),
+                mano_side=str(config.mano_side),
+                flat_hand_mean=self.mano_flat_hand_mean,
+            )
         )
         robot_spec = hand_adapter.create_spec(config.hand_assets_root)
         self.retargeter = ManoToRobotRetargeter(
@@ -136,6 +145,7 @@ class GeneratorRuntime:
                 mano_side=str(config.mano_side),
                 device=str(config.device),
                 landmark_fit_steps=int(config.retarget_landmark_fit_steps),
+                flat_hand_mean=self.mano_flat_hand_mean,
             ),
         )
         self.metadata = {
@@ -155,6 +165,7 @@ class GeneratorRuntime:
             "generator_normalization": self.generator_normalizer.config(),
             "segmentation_normalization": self.segmentation_normalizer.config(),
             "target_normalization": self.target_normalizer.config(),
+            "mano_flat_hand_mean": self.mano_flat_hand_mean,
             "generator_posterior_conditioning": generator_conditioning,
             "diffusion_steps": int(config.diffusion_steps),
             "sample_latent": False,

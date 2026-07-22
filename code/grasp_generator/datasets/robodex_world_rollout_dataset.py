@@ -12,6 +12,8 @@ from .packed_mano_dataset import GraspDataNormalizer
 
 
 FORMAT = "grasp_generator_robodex_world_rollout_packed_v8"
+GRAB_FORMAT = "grasp_generator_grab_robodex_world_views_packed_v1"
+SUPPORTED_FORMATS = frozenset((FORMAT, GRAB_FORMAT))
 VIEWS = ("top", "side", "fused")
 SPLIT_NAMES = ("train", "val")
 
@@ -35,8 +37,15 @@ class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
     ) -> None:
         self.dataset_root = Path(dataset_root)
         self.metadata = _read_json(self.dataset_root / "dataset.json")
-        if self.metadata.get("dataset_format") != FORMAT:
+        if self.metadata.get("dataset_format") not in SUPPORTED_FORMATS:
             raise ValueError(f"unsupported RoboDex rollout dataset: {self.dataset_root}")
+        self.dataset_format = str(self.metadata["dataset_format"])
+        self.source_dataset = str(
+            self.metadata.get(
+                "source_dataset",
+                "GRAB" if self.dataset_format == GRAB_FORMAT else "DexGraspNet",
+            )
+        )
         # Consumer-side default is fused so existing rollout datasets need not be rebuilt.
         self.view = str(view or "fused")
         if self.view not in VIEWS:
@@ -170,7 +179,8 @@ class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
             )
         if self.include_metadata:
             row = self._metadata_rows(shard_id)[row_index]
-            sample["object_code"] = str(row["object_code"])
+            sample["object_code"] = _object_identifier(row)
+            sample["source_dataset"] = self.source_dataset
             sample["metadata"] = row
         return sample
 
@@ -269,7 +279,14 @@ def is_robodex_world_rollout_dataset(root: str | Path) -> bool:
     path = Path(root) / "dataset.json"
     if not path.is_file():
         return False
-    return _read_json(path).get("dataset_format") == FORMAT
+    return _read_json(path).get("dataset_format") in SUPPORTED_FORMATS
+
+
+def _object_identifier(row: dict[str, Any]) -> str:
+    value = row.get("object_code") or row.get("object_name")
+    if not value:
+        raise KeyError("rollout metadata row has neither object_code nor object_name")
+    return str(value)
 
 
 def _normalize_split(split: str | None) -> str | None:

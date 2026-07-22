@@ -24,6 +24,8 @@ def make_grasping_env(
     dexgraspnet_mesh_root: str | Path | None = None,
     dexgraspnet_mesh_scale: float = 0.1,
     dexgraspnet_object_code: str | None = None,
+    direct_object_mesh_path: str | Path | None = None,
+    direct_object_id: str | None = None,
     robot_init_qpos_noise: float | None = None,
     reconfiguration_freq: int | None = None,
     object_spawn_center_xy: tuple[float, float] = (0.0, 0.0),
@@ -65,6 +67,10 @@ def make_grasping_env(
         )
         if dexgraspnet_object_code is not None:
             env_kwargs["dexgraspnet_object_code"] = str(dexgraspnet_object_code)
+        if direct_object_mesh_path is not None:
+            env_kwargs["direct_object_mesh_path"] = str(direct_object_mesh_path)
+        if direct_object_id is not None:
+            env_kwargs["direct_object_id"] = str(direct_object_id)
         if robot_init_qpos_noise is not None:
             env_kwargs["robot_init_qpos_noise"] = float(robot_init_qpos_noise)
         if reconfiguration_freq is not None:

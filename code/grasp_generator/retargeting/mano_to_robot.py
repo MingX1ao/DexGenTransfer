@@ -23,6 +23,7 @@ class ManoToRobotRetargetConfig:
     mano_side: str = "right"
     device: str = "auto"
     landmark_fit_steps: int = 50
+    flat_hand_mean: bool = False
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,7 @@ class ManoToRobotRetargeter:
             ManoModelConfig(
                 mano_root=self.config.mano_root,
                 mano_side=self.config.mano_side,
+                flat_hand_mean=bool(self.config.flat_hand_mean),
             )
         )
         self._robot_model = RobotHandModel(robot_spec)

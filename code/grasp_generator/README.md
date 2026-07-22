@@ -139,6 +139,10 @@ contain GRAB's initial body-reset motion.
 
 Run a small build first:
 
+The GRAB release must include its personalized hand meshes. They can remain in
+`data/githubRepo/GRAB/data/tools__subject_meshes.zip`; extracted meshes under
+the paths recorded by each sequence are also supported.
+
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.mano_data_generation.build_grab_mano_approach_dataset \
@@ -156,18 +160,18 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.mano_data_generation.build_grab_mano_approach_dataset \
   --grab-root data/githubRepo/GRAB \
   --mano-asset-root data/HandsAndObejects/mano \
-  --output-root outputs/grasp_generator/grab_mano_approach_v5 \
-  --grasp-height-m 0.01 \
-  --lift-height-m 0.05 \
-  --stable-frames 20 \
+  --output-root outputs/grasp_generator/grab_mano_approach_v6 \
   --overwrite
 ```
 
-The output contains one variable-length NPZ per accepted source sequence,
-plus `metadata.jsonl` and `summary.json`. Each NPZ stores both hands' MANO
-parameters, object and table trajectories, `pregrasp_index`, `grasp_index`,
-and `lift_index`. For each hand, `fullpose` is the complete 45D joint
-axis-angle pose and `hand_pose` preserves GRAB's original 24D PCA coefficients.
+Only right-hand-only interactions are retained: a sequence is rejected if the
+left hand contacts the object at any time in the exported approach-through-lift
+segment. The output contains one variable-length NPZ per accepted source sequence,
+plus `metadata.jsonl` and `summary.json`. Each NPZ stores the right hand's MANO
+parameters, its personalized GRAB `v_template`, object and table trajectories,
+`pregrasp_index`, `grasp_index`, and `lift_index`. For the right hand, `fullpose`
+is the complete 45D joint axis-angle pose and `hand_pose` preserves GRAB's
+original 24D PCA coefficients.
 The debug renderer reconstructs MANO directly from `fullpose` with PCA disabled.
 Each NPZ also provides rollout-ready static fields at `grasp_index` in the
 original GRAB world frame:
@@ -178,7 +182,7 @@ mano_global_orient_world      (3,)   axis-angle, radians
 mano_root_translation_world   (3,)   MANO root translation, meters
 mano_wrist_translation_world  (3,)   MANO wrist joint, meters
 mano_hand_pose                (45,)  full joint axis-angle pose
-mano_betas                    (10,)  zeros for the standard MANO template
+mano_betas                    (10,)  zeros; shape is supplied by the personalized v_template
 grasp_pose_world               (6,)  wrist translation + global orientation
 grasp_target_world            (51,)  grasp pose + 45D hand pose
 object_global_orient_world     (3,)  object axis-angle at grasp
@@ -202,7 +206,7 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --dataset-root outputs/grasp_generator/grab_mano_approach_smoke \
   --grab-root data/githubRepo/GRAB \
   --mano-asset-root data/HandsAndObejects/mano \
-  --output-dir outputs/grasp_generator/grab_mano_approach_v5_debug \
+  --output-dir outputs/grasp_generator/grab_mano_approach_v6_debug \
   --num-samples 8 \
   --overwrite
 ```
@@ -213,7 +217,7 @@ Select exact samples by repeating `--sample-id`:
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.render_grab_mano_approach_videos \
   --dataset-root outputs/grasp_generator/grab_mano_approach_smoke \
-  --output-dir outputs/grasp_generator/grab_mano_approach_v5_debug \
+  --output-dir outputs/grasp_generator/grab_mano_approach_v6_debug \
   --sample-id s1__airplane_fly_1 \
   --sample-id s1__mug_lift \
   --overwrite
@@ -254,7 +258,7 @@ OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   --batch-size 128 \
   --num-workers 8 \
   --prefetch-factor 8 \
-  --epochs 50 \
+  --epochs 20 \
   --learning-rate 1e-4 \
   --weight-decay 1e-4 \
   --positive-weight 6.0 \
@@ -356,8 +360,8 @@ Export segmentation predictions:
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.export_point_segmentation_predictions \
   --checkpoint outputs/grasp_generator/train_point_segmentation/<run_id>/best.pt \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
-  --output-dir outputs/grasp_generator/point_segmentation_v7_debug \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts \
+  --output-dir outputs/grasp_generator/point_segmentation_v8_debug \
   --split val \
   --num-objects 4 \
   --grasps-per-object 4 \
@@ -382,7 +386,7 @@ OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   --output-root outputs/grasp_generator/train_grasp_generator_packed \
   --batch-size 128 \
   --num-workers 8 \
-  --epochs 200 \
+  --epochs 50 \
   --partial-points-source segmentation_cache \
   --point-translation-normalization object_partial_bbox \
   --seed 0
@@ -471,6 +475,16 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --device cuda:0 \
   --overwrite
 ```
+
+`--contact-checkpoint` is optional. When it is omitted, the exporter writes
+only the object partial cloud and the ground-truth, prior, and posterior MANO
+meshes. Contact heatmaps and contact-based robot-hand refinement are skipped.
+
+Grasp-generator checkpoints also store the MANO pose contract. GRAB uses a
+45D full joint axis-angle pose with `use_pca=false` and
+`flat_hand_mean=true`; DexGraspNet keeps `flat_hand_mean=false`. Prediction
+export and runtime retargeting require this contract and use the same setting.
+Checkpoints created before this contract was added are intentionally rejected.
 
 All debug exporters select distinct objects and then distinct grasps per object
 within the requested split. Selection is without replacement and reproducible

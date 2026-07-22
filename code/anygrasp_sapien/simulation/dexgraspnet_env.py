@@ -85,8 +85,18 @@ def _install_env_class() -> None:
             dexgraspnet_mesh_root="data/githubRepo/DexGraspNet/meshdata",
             dexgraspnet_mesh_scale=0.1,
             dexgraspnet_object_code=None,
+            direct_object_mesh_path=None,
+            direct_object_id=None,
             **kwargs,
         ):
+            self.direct_object_mesh_path = (
+                None
+                if direct_object_mesh_path is None
+                else Path(direct_object_mesh_path).expanduser().resolve()
+            )
+            self.direct_object_id = (
+                None if direct_object_id is None else str(direct_object_id)
+            )
             self.dexgraspnet_mesh_root = Path(dexgraspnet_mesh_root).expanduser().resolve()
             self.dexgraspnet_mesh_scale = float(dexgraspnet_mesh_scale)
             self.robot_init_qpos_noise = robot_init_qpos_noise
@@ -99,9 +109,26 @@ def _install_env_class() -> None:
             if torch.any(self.object_spawn_half_extent_xy < 0.0):
                 raise ValueError("object_spawn_half_extent_xy must be non-negative")
             self.model_id = None
-            self.all_model_ids = np.array(dexgraspnet_model_ids(self.dexgraspnet_mesh_root))
-            self.available_model_ids = self.all_model_ids.copy()
-            if dexgraspnet_object_code is not None:
+            if self.direct_object_mesh_path is not None:
+                if not self.direct_object_mesh_path.is_file():
+                    raise FileNotFoundError(
+                        f"direct object mesh not found: {self.direct_object_mesh_path}"
+                    )
+                if not self.direct_object_id:
+                    raise ValueError(
+                        "direct_object_id is required with direct_object_mesh_path"
+                    )
+                self.all_model_ids = np.array([self.direct_object_id])
+                self.available_model_ids = self.all_model_ids.copy()
+            else:
+                self.all_model_ids = np.array(
+                    dexgraspnet_model_ids(self.dexgraspnet_mesh_root)
+                )
+                self.available_model_ids = self.all_model_ids.copy()
+            if (
+                self.direct_object_mesh_path is None
+                and dexgraspnet_object_code is not None
+            ):
                 model_id = str(dexgraspnet_object_code)
                 if model_id not in self.all_model_ids:
                     raise ValueError(
@@ -136,16 +163,25 @@ def _install_env_class() -> None:
             self._objs: list[Actor] = []
             self.obj_heights = []
             for i, model_id in enumerate(model_ids):
-                model_dir = self.dexgraspnet_mesh_root / str(model_id)
                 builder = self.scene.create_actor_builder()
-                _add_dexgraspnet_meshes(
-                    builder,
-                    model_dir=model_dir,
-                    scale=self.dexgraspnet_mesh_scale,
-                )
+                if self.direct_object_mesh_path is None:
+                    model_dir = self.dexgraspnet_mesh_root / str(model_id)
+                    _add_dexgraspnet_meshes(
+                        builder,
+                        model_dir=model_dir,
+                        scale=self.dexgraspnet_mesh_scale,
+                    )
+                else:
+                    builder.add_visual_from_file(str(self.direct_object_mesh_path))
                 builder.initial_pose = sapien.Pose(p=[0, 0, 0])
                 builder.set_scene_idxs([i])
-                self._objs.append(builder.build(name=f"{model_id}-{i}"))
+                if self.direct_object_mesh_path is None:
+                    actor = builder.build(name=f"{model_id}-{i}")
+                else:
+                    # GRAB rollouts only render static views, so collision geometry
+                    # and dynamic simulation are deliberately unnecessary here.
+                    actor = builder.build_kinematic(name=f"{model_id}-{i}")
+                self._objs.append(actor)
                 self.remove_from_state_dict_registry(self._objs[-1])
             self.obj = Actor.merge(self._objs, name="dexgraspnet_object")
             self.add_to_state_dict_registry(self.obj)
@@ -162,6 +198,10 @@ def _install_env_class() -> None:
             self._hidden_objects.append(self.goal_site)
 
         def _after_reconfigure(self, options: dict):
+            if self.direct_object_mesh_path is not None:
+                self.object_zs = [0.0 for _ in self._objs]
+                self.object_zs = common.to_tensor(self.object_zs, device=self.device)
+                return
             self.object_zs = []
             for obj in self._objs:
                 collision_mesh = obj.get_first_collision_mesh()

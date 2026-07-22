@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import torch
 from tqdm import tqdm
 
 from grasp_generator.datasets.ply import (
@@ -15,7 +16,11 @@ from grasp_generator.datasets.ply import (
     write_colored_point_cloud_ply,
 )
 from grasp_generator.datasets.shadow_hand_mesh import ShadowHandMeshBuilder
-from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
+from grasp_generator.retargeting.mano_model import (
+    ManoModel,
+    ManoModelConfig,
+    create_mano_model_quietly,
+)
 
 
 SUPPORTED_FORMATS = {
@@ -23,7 +28,9 @@ SUPPORTED_FORMATS = {
     "dexgraspnet_robodex_world_rollout_v2",
     "dexgraspnet_robodex_world_rollout_v3",
     "grasp_generator_robodex_world_rollout_packed_v8",
+    "grasp_generator_grab_robodex_world_views_packed_v1",
 }
+GRAB_FORMAT = "grasp_generator_grab_robodex_world_views_packed_v1"
 POINT_VIEWS = ("top", "side", "fused")
 SPLIT_NAMES = ("train", "val")
 POINT_SEMANTIC_OBJECT = 1
@@ -99,12 +106,25 @@ def export_rollout_ply(args: argparse.Namespace) -> dict[str, Any]:
         seed=args.seed,
     )
     views = POINT_VIEWS if args.view == "all" else (args.view,)
+    is_grab = dataset_format == GRAB_FORMAT
+    if is_grab and args.status != "all":
+        raise ValueError("GRAB view datasets require --status all because no rollout is executed")
     mano_model = None
-    if not args.skip_mano:
+    if not args.skip_mano and not is_grab:
         mano_model = ManoModel(
             ManoModelConfig(mano_root=args.mano_root.expanduser().resolve(), device="cpu")
         )
-    shadow_builder = ShadowHandMeshBuilder(args.dexgraspnet_root.expanduser().resolve())
+    shadow_builder = (
+        None
+        if is_grab
+        else ShadowHandMeshBuilder(args.dexgraspnet_root.expanduser().resolve())
+    )
+    grab_source_root = (
+        Path(dataset_meta["source_root"]).expanduser().resolve()
+        if is_grab and not args.skip_mano
+        else None
+    )
+    grab_mano_cache = {}
 
     arrays_cache: dict[Path, dict[str, np.ndarray]] = {}
     records = []
@@ -128,6 +148,9 @@ def export_rollout_ply(args: argparse.Namespace) -> dict[str, Any]:
                 output_dir=output_dir,
                 mano_model=mano_model,
                 shadow_builder=shadow_builder,
+                grab_source_root=grab_source_root,
+                grab_mano_root=args.mano_root.expanduser().resolve(),
+                grab_mano_cache=grab_mano_cache,
                 axis_length_m=args.axis_length_m,
                 axis_points=args.axis_points,
             )
@@ -141,8 +164,8 @@ def export_rollout_ply(args: argparse.Namespace) -> dict[str, Any]:
         "split": args.split,
         "status": args.status,
         "seed": args.seed,
-        "mano_exported": mano_model is not None,
-        "shadow_hand_exported": True,
+        "mano_exported": not args.skip_mano,
+        "shadow_hand_exported": shadow_builder is not None,
         "records": records,
     }
     _write_json(output_dir / "debug_manifest.json", manifest)
@@ -191,7 +214,10 @@ def _select_rows(records, *, split, status, num_objects, grasps_per_object, seed
         candidates.append(record)
     by_object = defaultdict(list)
     for record in candidates:
-        object_code = str(record["metadata"].get("object_code", ""))
+        object_code = str(
+            record["metadata"].get("object_code")
+            or record["metadata"].get("object_name", "")
+        )
         if object_code:
             by_object[object_code].append(record)
     eligible = sorted(code for code, rows in by_object.items() if len(rows) >= grasps_per_object)
@@ -243,9 +269,12 @@ def _load_arrays(shard_root: Path) -> dict[str, np.ndarray]:
 
 def _export_sample(
     *, arrays, row, row_index, shard_id, selected_index, views, output_dir,
-    mano_model, shadow_builder, axis_length_m, axis_points,
+    mano_model, shadow_builder, grab_source_root, grab_mano_root, grab_mano_cache,
+    axis_length_m, axis_points,
 ):
-    object_code = str(row.get("object_code", "object")).replace("/", "_")
+    object_code = str(
+        row.get("object_code") or row.get("object_name", "object")
+    ).replace("/", "_")
     grasp_index = int(row.get("grasp_index", arrays["grasp_index"][row_index]))
     sample_dir = output_dir / (
         f"sample_{selected_index:04d}_shard_{shard_id:03d}_row_{row_index:06d}_"
@@ -260,23 +289,30 @@ def _export_sample(
     world_t_wrist = np.asarray(arrays["world_T_wrist"][row_index], np.float32)
     wrist_rotation = world_t_wrist[:3, :3]
     wrist_rot6d = wrist_rotation[:, :2].T.reshape(-1)
-    shadow_pose = np.concatenate(
-        [
-            world_t_wrist[:3, 3],
-            wrist_rot6d,
-            np.asarray(arrays["hand_joint_positions"][row_index], np.float32),
-        ]
-    )
-    shadow_mesh = shadow_builder.mesh_from_hand_pose(shadow_pose)
-    shadow_vertices = np.asarray(shadow_mesh.vertices, np.float32)
-    write_colored_mesh_ply(
-        sample_dir / "shadow_hand_gt_world.ply",
-        shadow_vertices,
-        shadow_mesh.faces,
-        _solid_colors(len(shadow_vertices), SHADOW_HAND_COLOR),
-    )
+    shadow_vertices = None
+    if shadow_builder is not None:
+        shadow_pose = np.concatenate(
+            [
+                world_t_wrist[:3, 3],
+                wrist_rot6d,
+                np.asarray(arrays["hand_joint_positions"][row_index], np.float32),
+            ]
+        )
+        shadow_mesh = shadow_builder.mesh_from_hand_pose(shadow_pose)
+        shadow_vertices = np.asarray(shadow_mesh.vertices, np.float32)
+        write_colored_mesh_ply(
+            sample_dir / "shadow_hand_gt_world.ply",
+            shadow_vertices,
+            shadow_mesh.faces,
+            _solid_colors(len(shadow_vertices), SHADOW_HAND_COLOR),
+        )
     mano_vertices = None
-    if mano_model is not None:
+    mano_faces = None
+    if grab_source_root is not None:
+        mano_vertices, mano_faces = _grab_mano_mesh(
+            arrays, row, row_index, grab_source_root, grab_mano_root, grab_mano_cache
+        )
+    elif mano_model is not None:
         mano_output = mano_model.forward(
             global_orient=np.asarray(arrays["mano_global_orient_world"][row_index], np.float32).copy(),
             hand_pose=np.asarray(arrays["mano_hand_pose"][row_index], np.float32).copy(),
@@ -284,10 +320,12 @@ def _export_sample(
             transl=np.asarray(arrays["mano_root_translation_world"][row_index], np.float32).copy(),
         )
         mano_vertices = np.asarray(mano_output["vertices"][0], np.float32)
+        mano_faces = mano_model.faces
+    if mano_vertices is not None:
         write_colored_mesh_ply(
             sample_dir / "mano_gt_world.ply",
             mano_vertices,
-            mano_model.faces,
+            mano_faces,
             _solid_colors(len(mano_vertices), MANO_COLOR),
         )
     write_colored_point_cloud_ply(
@@ -329,8 +367,9 @@ def _export_sample(
         )
         combined_points = [points, full_object]
         combined_colors = [_semantic_colors(semantic), _solid_colors(len(full_object), FULL_OBJECT_COLOR)]
-        combined_points.append(shadow_vertices)
-        combined_colors.append(_solid_colors(len(shadow_vertices), SHADOW_HAND_COLOR))
+        if shadow_vertices is not None:
+            combined_points.append(shadow_vertices)
+            combined_colors.append(_solid_colors(len(shadow_vertices), SHADOW_HAND_COLOR))
         if mano_vertices is not None:
             combined_points.append(mano_vertices)
             combined_colors.append(_solid_colors(len(mano_vertices), MANO_COLOR))
@@ -350,7 +389,7 @@ def _export_sample(
         "selected_index": selected_index,
         "shard_id": shard_id,
         "dataset_index_in_shard": row_index,
-        "object_code": str(row.get("object_code", "")),
+        "object_code": str(row.get("object_code") or row.get("object_name", "")),
         "grasp_index": grasp_index,
         "split": _split_name(int(arrays["split_id"][row_index])),
         "rollout_success": bool(arrays["rollout_success"][row_index]),
@@ -359,7 +398,11 @@ def _export_sample(
         "ik_rotation_error_deg": row.get("ik_rotation_error_deg"),
         "terminated_early": row.get("terminated_early"),
         "frame": "robodex_world_z_up",
-        "shadow_hand_file": (sample_dir / "shadow_hand_gt_world.ply").as_posix(),
+        "shadow_hand_file": (
+            None
+            if shadow_vertices is None
+            else (sample_dir / "shadow_hand_gt_world.ply").as_posix()
+        ),
         "mano_file": None if mano_vertices is None else (sample_dir / "mano_gt_world.ply").as_posix(),
         "hand_colors": {
             "shadow_hand": list(SHADOW_HAND_COLOR),
@@ -380,6 +423,59 @@ def _view_transforms(arrays, row_index, view):
     if view in ("side", "fused"):
         transforms.append(np.asarray(arrays["world_T_side_camera"][row_index], np.float32))
     return transforms
+
+
+def _grab_mano_mesh(
+    arrays,
+    row,
+    row_index,
+    source_root,
+    mano_root,
+    model_cache,
+):
+    sample_path = source_root / str(row["sample_path"])
+    with np.load(sample_path, allow_pickle=False) as sample:
+        subject_id = str(row["subject_id"])
+        model = model_cache.get(subject_id)
+        if model is None:
+            model = create_mano_model_quietly(
+                model_path=(mano_root / "models").as_posix(),
+                is_rhand=True,
+                use_pca=False,
+                flat_hand_mean=True,
+                batch_size=1,
+                v_template=torch.from_numpy(
+                    np.asarray(sample["right_vtemp_vertices"], dtype=np.float32)
+                ),
+            ).cpu().eval()
+            model_cache[subject_id] = model
+    with torch.no_grad():
+        output = model(
+            global_orient=torch.from_numpy(
+                np.asarray(
+                    arrays["mano_global_orient_world"][row_index], np.float32
+                ).reshape(1, 3).copy()
+            ),
+            hand_pose=torch.from_numpy(
+                np.asarray(arrays["mano_hand_pose"][row_index], np.float32).reshape(
+                    1, 45
+                ).copy()
+            ),
+            betas=torch.from_numpy(
+                np.asarray(arrays["mano_betas"][row_index], np.float32).reshape(
+                    1, 10
+                ).copy()
+            ),
+            transl=torch.from_numpy(
+                np.asarray(
+                    arrays["mano_root_translation_world"][row_index], np.float32
+                ).reshape(1, 3).copy()
+            ),
+        )
+    return (
+        np.asarray(output.vertices[0], np.float32),
+        np.asarray(model.faces, np.int64),
+    )
 
 
 def _axis_points(transform, length, count):

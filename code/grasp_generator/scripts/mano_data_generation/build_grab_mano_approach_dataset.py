@@ -10,11 +10,12 @@ import zipfile
 
 import numpy as np
 import torch
+import trimesh
 
 from grasp_generator.retargeting.mano_model import create_mano_model_quietly
 
 
-DATASET_FORMAT = "grab_mano_approach_pregrasp_grasp_lift_v5"
+DATASET_FORMAT = "grab_mano_approach_pregrasp_grasp_lift_v6"
 LEFT_HAND_CONTACT_IDS = np.asarray([21, *range(26, 41)], dtype=np.int8)
 RIGHT_HAND_CONTACT_IDS = np.asarray([22, *range(41, 56)], dtype=np.int8)
 MANO_PARAM_KEYS = ("global_orient", "hand_pose", "transl", "fullpose")
@@ -40,7 +41,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=Path("data/HandsAndObejects/mano"),
     )
     parser.add_argument("--approach-seconds", type=float, default=3.0)
-    parser.add_argument("--grasp-height-m", type=float, default=0.01)
+    parser.add_argument("--grasp-height-m", type=float, default=0.005)
     parser.add_argument("--lift-height-m", type=float, default=0.05)
     parser.add_argument("--stable-frames", type=int, default=20)
     parser.add_argument(
@@ -126,12 +127,8 @@ def detect_segment(
     post_lift_frames = int(round(post_lift_seconds * fps))
     segment_end = min(relative_height.size, lift_frame + post_lift_frames + 1)
 
-    left_score = int(left_contact[grasp_frame : grasp_frame + stable_frames].sum())
-    right_score = int(right_contact[grasp_frame : grasp_frame + stable_frames].sum())
-    if left_score and right_score:
-        active_hand = "both"
-    else:
-        active_hand = "right"
+    if left_contact[approach_start:segment_end].any():
+        return None, "left_hand_contact_during_interaction"
 
     return {
         "approach_start": approach_start,
@@ -142,7 +139,7 @@ def detect_segment(
         "pregrasp_index": pregrasp_frame - approach_start,
         "grasp_index": grasp_frame - approach_start,
         "lift_index": lift_frame - approach_start,
-        "active_hand": active_hand,
+        "active_hand": "right",
         "initial_relative_height_m": initial_height,
         "grasp_relative_height_m": float(relative_height[grasp_frame]),
         "lift_relative_height_m": float(relative_height[lift_frame]),
@@ -157,13 +154,55 @@ def load_sequence(raw_npz: bytes) -> dict[str, object]:
         }
 
 
-def create_right_mano_model(mano_asset_root: Path):
+def load_hand_vtemp_file(path: Path) -> np.ndarray:
+    mesh = trimesh.load(path, process=False)
+    return validate_hand_vtemp(mesh, path.as_posix())
+
+
+def validate_hand_vtemp(mesh, source: str) -> np.ndarray:
+    if isinstance(mesh, trimesh.Scene):
+        mesh = mesh.to_mesh()
+    vertices = np.asarray(mesh.vertices, dtype=np.float32)
+    if vertices.shape != (778, 3):
+        raise ValueError(f"invalid MANO v_template in {source}: {vertices.shape}")
+    return vertices
+
+
+def load_grab_hand_vtemp(grab_root: Path, relative_path: str) -> np.ndarray:
+    candidates = (grab_root / "data" / relative_path, grab_root / relative_path)
+    for path in candidates:
+        if path.is_file():
+            return load_hand_vtemp_file(path)
+
+    archive_path = grab_root / "data" / "tools__subject_meshes.zip"
+    member = f"subject_meshes/{Path(relative_path).name}"
+    if archive_path.is_file():
+        with zipfile.ZipFile(archive_path) as archive:
+            try:
+                payload = archive.read(member)
+            except KeyError as error:
+                raise FileNotFoundError(
+                    f"missing {member} in GRAB subject-mesh archive: {archive_path}"
+                ) from error
+        mesh = trimesh.load(BytesIO(payload), file_type="ply", process=False)
+        return validate_hand_vtemp(mesh, f"{archive_path}:{member}")
+
+    searched = ", ".join(path.as_posix() for path in candidates)
+    raise FileNotFoundError(
+        f"missing GRAB personalized hand template {relative_path!r}; searched: {searched} "
+        f"and {archive_path}. Download GRAB's subject_meshes assets before building "
+        "this dataset."
+    )
+
+
+def create_right_mano_model(mano_asset_root: Path, v_template: np.ndarray):
     return create_mano_model_quietly(
         model_path=(mano_asset_root / "models").as_posix(),
         is_rhand=True,
         use_pca=False,
         flat_hand_mean=True,
         batch_size=1,
+        v_template=torch.from_numpy(v_template),
     ).cpu()
 
 
@@ -210,6 +249,7 @@ def save_segment(
     sequence: dict[str, object],
     segment: dict[str, int | str | float],
     static_grasp: dict[str, np.ndarray],
+    right_vtemp: np.ndarray,
     *,
     source_archive: str,
     source_member: str,
@@ -217,10 +257,9 @@ def save_segment(
     start = int(segment["approach_start"])
     end = int(segment["segment_end"])
     arrays: dict[str, np.ndarray] = {}
-    for side in ("lhand", "rhand"):
-        params = sequence[side]["params"]
-        for key in MANO_PARAM_KEYS:
-            arrays[f"{side}_{key}"] = np.asarray(params[key][start:end], dtype=np.float32)
+    params = sequence["rhand"]["params"]
+    for key in MANO_PARAM_KEYS:
+        arrays[f"rhand_{key}"] = np.asarray(params[key][start:end], dtype=np.float32)
 
     arrays.update(
         {
@@ -246,8 +285,8 @@ def save_segment(
             "object_name": np.asarray(str(sequence["obj_name"])),
             "motion_intent": np.asarray(str(sequence["motion_intent"])),
             "active_hand": np.asarray(str(segment["active_hand"])),
-            "left_vtemp": np.asarray(str(sequence["lhand"]["vtemp"])),
             "right_vtemp": np.asarray(str(sequence["rhand"]["vtemp"])),
+            "right_vtemp_vertices": np.asarray(right_vtemp, dtype=np.float32),
             "object_mesh": np.asarray(str(sequence["object"]["object_mesh"])),
             "source_archive": np.asarray(source_archive),
             "source_member": np.asarray(source_member),
@@ -283,7 +322,6 @@ def build_dataset(args: argparse.Namespace) -> dict[str, object]:
     mano_model_path = mano_asset_root / "models" / "MANO_RIGHT.pkl"
     if not mano_model_path.is_file():
         raise FileNotFoundError(f"missing right MANO model: {mano_model_path}")
-    mano_model = create_right_mano_model(mano_asset_root)
     output_root = args.output_root.resolve()
     samples_root = output_root / "samples"
     if output_root.exists() and any(output_root.iterdir()):
@@ -297,6 +335,7 @@ def build_dataset(args: argparse.Namespace) -> dict[str, object]:
     counters: Counter[str] = Counter()
     intent_counts: Counter[str] = Counter()
     active_hand_counts: Counter[str] = Counter()
+    right_hand_templates: dict[str, tuple[np.ndarray, object]] = {}
 
     with metadata_path.open("w", encoding="utf-8") as metadata_file:
         for source_index, (archive_path, member, raw_npz) in enumerate(iter_sequence_members(grab_root)):
@@ -318,6 +357,16 @@ def build_dataset(args: argparse.Namespace) -> dict[str, object]:
                 continue
 
             subject_id = str(sequence["sbj_id"])
+            right_vtemp_relative = str(sequence["rhand"]["vtemp"])
+            if right_vtemp_relative not in right_hand_templates:
+                right_vtemp = load_grab_hand_vtemp(
+                    grab_root, right_vtemp_relative
+                )
+                right_hand_templates[right_vtemp_relative] = (
+                    right_vtemp,
+                    create_right_mano_model(mano_asset_root, right_vtemp),
+                )
+            right_vtemp, mano_model = right_hand_templates[right_vtemp_relative]
             source_stem = Path(member).stem
             sample_id = f"{subject_id}__{source_stem}"
             sample_path = samples_root / f"{sample_id}.npz"
@@ -328,6 +377,7 @@ def build_dataset(args: argparse.Namespace) -> dict[str, object]:
                 sequence,
                 segment,
                 static_grasp_data(sequence, segment, mano_model),
+                right_vtemp,
                 source_archive=archive_path.name,
                 source_member=member,
             )
@@ -387,7 +437,7 @@ def build_dataset(args: argparse.Namespace) -> dict[str, object]:
             "translation_units": "meters",
             "rotation_units": "axis-angle radians",
             "grasp_target_world": "wrist_translation(3) + global_orient(3) + hand_pose(45)",
-            "mano_shape": "standard MANO template with zero betas; personalized GRAB vtemp unavailable",
+            "mano_shape": "GRAB personalized right-hand v_template embedded in each sample",
         },
         "parameters": {
             "approach_seconds": float(args.approach_seconds),

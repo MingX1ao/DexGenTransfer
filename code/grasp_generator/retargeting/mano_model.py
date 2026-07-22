@@ -16,6 +16,7 @@ class ManoModelConfig:
     mano_root: Path
     mano_side: str = "right"
     device: str = "cpu"
+    flat_hand_mean: bool = False
 
 
 @dataclass(frozen=True)
@@ -86,7 +87,7 @@ class ManoModel:
             model_path=(self.config.mano_root / "models").as_posix(),
             is_rhand=self.config.mano_side == "right",
             use_pca=False,
-            flat_hand_mean=False,
+            flat_hand_mean=bool(self.config.flat_hand_mean),
             batch_size=1,
         )
         return model.to(self._device)
@@ -125,6 +126,38 @@ def create_mano_model_quietly(**kwargs: Any) -> Any:
 
     with contextlib.redirect_stdout(_SmplxShapeWarningFilter(sys.stdout)):
         return smplx.MANO(**kwargs)
+
+
+def flat_hand_mean_from_contract(payload: dict[str, Any]) -> bool:
+    contract = payload.get("mano_contract")
+    if not isinstance(contract, dict) or "flat_hand_mean" not in contract:
+        raise KeyError("checkpoint does not store mano_contract.flat_hand_mean")
+    expected = {
+        "pose_dimension": 45,
+        "pose_representation": "full_joint_axis_angle",
+        "use_pca": False,
+    }
+    for key, expected_value in expected.items():
+        if contract.get(key) != expected_value:
+            raise ValueError(
+                f"unsupported mano_contract.{key}: {contract.get(key)!r}; "
+                f"expected {expected_value!r}"
+            )
+    value = contract["flat_hand_mean"]
+    if not isinstance(value, bool):
+        raise TypeError("mano_contract.flat_hand_mean must be boolean")
+    return value
+
+
+def mano_contract_from_dataset_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    dataset_format = metadata.get("dataset_format")
+    return {
+        "pose_dimension": 45,
+        "pose_representation": "full_joint_axis_angle",
+        "use_pca": False,
+        "flat_hand_mean": dataset_format
+        == "grasp_generator_grab_robodex_world_views_packed_v1",
+    }
 
 
 class _SmplxShapeWarningFilter:

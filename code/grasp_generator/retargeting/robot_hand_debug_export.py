@@ -62,6 +62,7 @@ def create_robot_hand_debug_exporter(
     mano_side: str,
     device: str,
     landmark_fit_steps: int = 300,
+    flat_hand_mean: bool = False,
 ) -> RobotHandDebugExporter | None:
     if hand_type == "":
         return None
@@ -77,6 +78,7 @@ def create_robot_hand_debug_exporter(
             mano_side=mano_side,
             device=device,
             landmark_fit_steps=int(landmark_fit_steps),
+            flat_hand_mean=bool(flat_hand_mean),
         ),
     )
     return RobotHandDebugExporter(

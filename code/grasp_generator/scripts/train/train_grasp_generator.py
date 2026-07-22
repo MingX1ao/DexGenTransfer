@@ -22,6 +22,7 @@ from grasp_generator.datasets.packed_mano_dataset import (
 )
 from grasp_generator.datasets.robodex_world_rollout_dataset import (
     FORMAT as ROBODEX_WORLD_FORMAT,
+    GRAB_FORMAT as GRAB_ROBODEX_WORLD_FORMAT,
     RoboDexWorldRolloutDataset,
     is_robodex_world_rollout_dataset,
 )
@@ -31,6 +32,7 @@ from grasp_generator.models import (
     PointNetPlusPlusSegmentation,
     resample_object_points,
 )
+from grasp_generator.retargeting.mano_model import mano_contract_from_dataset_metadata
 from grasp_generator.training import ExponentialMovingAverage, compute_grasp_generator_loss
 
 
@@ -323,6 +325,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "normalization": base_dataset.normalizer.config(),
                 "target_normalization": target_normalizer.config(),
                 "dataset_format": base_dataset.metadata.get("dataset_format"),
+                "mano_contract": mano_contract_from_dataset_metadata(
+                    base_dataset.metadata
+                ),
                 "split_source": split_source,
                 "distributed": distributed,
                 "rank": rank,
@@ -927,6 +932,7 @@ def build_target_normalizer(
         "grasp_generator_paired_mano_wrist_scene_contact_packed_v6",
         "grasp_generator_paired_mano_world_scene_contact_packed_v7",
         ROBODEX_WORLD_FORMAT,
+        GRAB_ROBODEX_WORLD_FORMAT,
     }
     default_wrist_scale = 0.3 if is_raw_meter_v5 else dataset.normalizer.wrist_translation_scale_m
     default_pose_scale = float(np.pi) if is_raw_meter_v5 else dataset.normalizer.mano_pose_scale_rad
@@ -1029,6 +1035,7 @@ def make_checkpoint(
         "normalization": normalization,
         "target_normalization": target_normalization,
         "dataset_format": dataset_metadata.get("dataset_format"),
+        "mano_contract": mano_contract_from_dataset_metadata(dataset_metadata),
         "coordinate_contract": dataset_metadata.get("coordinate_contract"),
         "pointcloud_view": getattr(args, "rollout_view", None),
         "epoch": epoch,

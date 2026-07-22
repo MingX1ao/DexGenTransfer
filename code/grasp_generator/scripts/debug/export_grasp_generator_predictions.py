@@ -29,7 +29,11 @@ from grasp_generator.retargeting import (
     create_robot_hand_debug_exporter,
     supported_robot_hand_debug_types,
 )
-from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
+from grasp_generator.retargeting.mano_model import (
+    ManoModel,
+    ManoModelConfig,
+    flat_hand_mean_from_contract,
+)
 from grasp_generator.scripts.train.train_grasp_generator import (
     apply_partial_points_source,
     apply_point_translation_normalization,
@@ -58,7 +62,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Export grasp-generator prediction PLYs for validation."
     )
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--contact-checkpoint", type=Path, required=True)
+    parser.add_argument(
+        "--contact-checkpoint",
+        type=Path,
+        default=None,
+        help=(
+            "Optional contact-head checkpoint. When omitted, contact maps and "
+            "contact-based robot-hand refinement are not exported."
+        ),
+    )
     parser.add_argument(
         "--contact-backbone-checkpoint",
         type=Path,
@@ -144,6 +156,14 @@ def main() -> None:
 def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
     torch.manual_seed(int(args.seed))
     np.random.seed(int(args.seed))
+    contact_export_enabled = args.contact_checkpoint is not None
+    if not contact_export_enabled and (
+        args.contact_backbone_checkpoint is not None
+        or args.contact_backbone_weights is not None
+    ):
+        raise ValueError(
+            "contact backbone options require --contact-checkpoint"
+        )
 
     output_dir = args.output_dir.resolve()
     if output_dir.exists():
@@ -154,6 +174,7 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
 
     device = _resolve_device(args.device)
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    mano_flat_hand_mean = flat_hand_mean_from_contract(checkpoint)
     training_args = _training_args_from_checkpoint(checkpoint)
     segmentation_cache_root = _resolve_segmentation_cache_root(args, training_args)
     world_dataset = is_robodex_world_rollout_dataset(args.packed_root)
@@ -161,7 +182,7 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
     dataset_kwargs = {
         "include_metadata": True,
         "include_debug_fields": True,
-        "include_contact_fields": True,
+        "include_contact_fields": contact_export_enabled,
         "split": None if args.split == "all" else args.split,
     }
     if segmentation_cache_root is not None:
@@ -174,7 +195,7 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
             include_contact_fields=True,
             split=None if args.split == "all" else args.split,
         )
-        if segmentation_cache_root is not None
+        if contact_export_enabled and segmentation_cache_root is not None
         else dataset
     )
     target_normalizer = _target_normalizer_from_checkpoint(checkpoint)
@@ -187,73 +208,84 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
     ).to(device)
     _load_checkpoint(model, checkpoint, weights=args.weights)
     model.eval()
-    contact_checkpoint = torch.load(
-        args.contact_checkpoint,
-        map_location=device,
-        weights_only=False,
-    )
-    contact_backbone_path = _resolve_contact_backbone_checkpoint_path(
-        args,
-        contact_checkpoint,
-    )
-    contact_backbone_checkpoint = torch.load(
-        contact_backbone_path,
-        map_location=device,
-        weights_only=False,
-    )
-    contact_posterior_conditioning = _resolve_contact_posterior_conditioning(
-        contact_checkpoint,
-        contact_backbone_checkpoint,
-    )
-    contact_backbone_weights = _resolve_contact_backbone_weights(args, contact_checkpoint)
-    contact_backbone = GraspGeneratorModel(
-        posterior_conditioning=contact_posterior_conditioning,
-    ).to(device)
-    _load_checkpoint(
-        contact_backbone,
-        contact_backbone_checkpoint,
-        weights=contact_backbone_weights,
-    )
-    contact_backbone.eval()
-    contact_head = _make_contact_head(contact_checkpoint).to(device)
-    contact_head.load_state_dict(contact_checkpoint["contact_head_state_dict"])
-    contact_head.eval()
-    contact_training_args = argparse.Namespace(
-        partial_points_source=_checkpoint_contract(
+    contact_backbone_path = None
+    contact_backbone_weights = None
+    contact_posterior_conditioning = None
+    contact_backbone = None
+    contact_head = None
+    contact_training_args = None
+    contact_dataset = None
+    if contact_export_enabled:
+        contact_checkpoint = torch.load(
+            args.contact_checkpoint,
+            map_location=device,
+            weights_only=False,
+        )
+        contact_backbone_path = _resolve_contact_backbone_checkpoint_path(
+            args,
             contact_checkpoint,
-            "partial_points_source",
-        ),
-        point_translation_normalization=_checkpoint_contract(
+        )
+        contact_backbone_checkpoint = torch.load(
+            contact_backbone_path,
+            map_location=device,
+            weights_only=False,
+        )
+        contact_posterior_conditioning = _resolve_contact_posterior_conditioning(
             contact_checkpoint,
-            "point_translation_normalization",
-        ),
-    )
-    contact_cache_root = _resolve_checkpoint_segmentation_cache_root(
-        override=args.segmentation_cache_root,
-        checkpoint_args=contact_checkpoint.get("args"),
-        partial_points_source=str(contact_training_args.partial_points_source),
-        role="contact",
-    )
-    if contact_cache_root is None:
-        contact_dataset = scene_dataset
-    elif (
-        segmentation_cache_root is not None
-        and contact_cache_root.resolve() == segmentation_cache_root.resolve()
-    ):
-        contact_dataset = dataset
-    else:
-        contact_dataset_kwargs = {
-            "include_debug_fields": True,
-            "include_contact_fields": True,
-            "segmentation_cache_root": contact_cache_root,
-            "split": None if args.split == "all" else args.split,
-        }
-        contact_dataset = dataset_class(args.packed_root, **contact_dataset_kwargs)
+            contact_backbone_checkpoint,
+        )
+        contact_backbone_weights = _resolve_contact_backbone_weights(
+            args, contact_checkpoint
+        )
+        contact_backbone = GraspGeneratorModel(
+            posterior_conditioning=contact_posterior_conditioning,
+        ).to(device)
+        _load_checkpoint(
+            contact_backbone,
+            contact_backbone_checkpoint,
+            weights=contact_backbone_weights,
+        )
+        contact_backbone.eval()
+        contact_head = _make_contact_head(contact_checkpoint).to(device)
+        contact_head.load_state_dict(contact_checkpoint["contact_head_state_dict"])
+        contact_head.eval()
+        contact_training_args = argparse.Namespace(
+            partial_points_source=_checkpoint_contract(
+                contact_checkpoint,
+                "partial_points_source",
+            ),
+            point_translation_normalization=_checkpoint_contract(
+                contact_checkpoint,
+                "point_translation_normalization",
+            ),
+        )
+        contact_cache_root = _resolve_checkpoint_segmentation_cache_root(
+            override=args.segmentation_cache_root,
+            checkpoint_args=contact_checkpoint.get("args"),
+            partial_points_source=str(contact_training_args.partial_points_source),
+            role="contact",
+        )
+        if contact_cache_root is None:
+            contact_dataset = scene_dataset
+        elif (
+            segmentation_cache_root is not None
+            and contact_cache_root.resolve() == segmentation_cache_root.resolve()
+        ):
+            contact_dataset = dataset
+        else:
+            contact_dataset_kwargs = {
+                "include_debug_fields": True,
+                "include_contact_fields": True,
+                "segmentation_cache_root": contact_cache_root,
+                "split": None if args.split == "all" else args.split,
+            }
+            contact_dataset = dataset_class(args.packed_root, **contact_dataset_kwargs)
     diffusion_schedule = DDPMSchedule.create(num_steps=int(args.diffusion_steps), device=device)
     mano_model = ManoModel(
         ManoModelConfig(
             mano_root=args.mano_asset_root.resolve(),
             mano_side=args.mano_side,
+            flat_hand_mean=mano_flat_hand_mean,
         )
     )
     hand_exporter = create_robot_hand_debug_exporter(
@@ -262,10 +294,11 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         mano_side=args.mano_side,
         device=args.optimization_device,
         landmark_fit_steps=int(args.retarget_landmark_fit_steps),
+        flat_hand_mean=mano_flat_hand_mean,
     )
     contact_refiner = (
         None
-        if hand_exporter is None
+        if hand_exporter is None or contact_dataset is None
         else ContactRefiner(
             robot_spec=hand_exporter.robot_spec,
             config=ContactRefinementConfig(
@@ -289,7 +322,7 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
     for index in iterator:
         sample = dataset[index]
         scene_sample = scene_dataset[index]
-        contact_sample = contact_dataset[index]
+        contact_sample = contact_dataset[index] if contact_dataset is not None else None
         records.append(
             _export_one_sample(
                 sample=sample,
@@ -313,14 +346,24 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
 
     summary = {
         "checkpoint": args.checkpoint.resolve().as_posix(),
-        "contact_checkpoint": args.contact_checkpoint.resolve().as_posix(),
-        "contact_backbone_checkpoint": contact_backbone_path.resolve().as_posix(),
+        "contact_export_enabled": contact_export_enabled,
+        "contact_checkpoint": (
+            args.contact_checkpoint.resolve().as_posix()
+            if args.contact_checkpoint is not None
+            else None
+        ),
+        "contact_backbone_checkpoint": (
+            contact_backbone_path.resolve().as_posix()
+            if contact_backbone_path is not None
+            else None
+        ),
         "contact_backbone_weights": contact_backbone_weights,
         "contact_posterior_conditioning": contact_posterior_conditioning,
         "packed_root": args.packed_root.resolve().as_posix(),
         "split": args.split,
         "mano_asset_root": args.mano_asset_root.resolve().as_posix(),
         "mano_side": args.mano_side,
+        "mano_flat_hand_mean": mano_flat_hand_mean,
         "output_dir": output_dir.as_posix(),
         "num_objects": int(args.num_objects),
         "grasps_per_object": int(args.grasps_per_object),
@@ -353,16 +396,16 @@ def _export_one_sample(
     *,
     sample: dict[str, Any],
     scene_sample: dict[str, Any],
-    contact_sample: dict[str, Any],
+    contact_sample: dict[str, Any] | None,
     sample_index: int,
     model: GraspGeneratorModel,
-    contact_backbone: GraspGeneratorModel,
-    contact_head: ContactMapHead,
+    contact_backbone: GraspGeneratorModel | None,
+    contact_head: ContactMapHead | None,
     diffusion_schedule: DDPMSchedule,
     mano_model: ManoModel,
     target_normalizer: GraspTargetNormalizer,
     training_args: argparse.Namespace,
-    contact_training_args: argparse.Namespace,
+    contact_training_args: argparse.Namespace | None,
     output_dir: Path,
     device: torch.device,
     hand_exporter: RobotHandDebugExporter | None = None,
@@ -391,13 +434,22 @@ def _export_one_sample(
         diffusion_schedule=diffusion_schedule,
         sample_latent=False,
     )
-    contact_scores, contact_logits = _predict_contact_scores(
-        sample=contact_sample,
-        backbone=contact_backbone,
-        head=contact_head,
-        training_args=contact_training_args,
-        device=device,
-    )
+    contact_scores = None
+    contact_logits = None
+    if contact_sample is not None:
+        if (
+            contact_backbone is None
+            or contact_head is None
+            or contact_training_args is None
+        ):
+            raise RuntimeError("contact model components must be provided together")
+        contact_scores, contact_logits = _predict_contact_scores(
+            sample=contact_sample,
+            backbone=contact_backbone,
+            head=contact_head,
+            training_args=contact_training_args,
+            device=device,
+        )
     prior_wrist_raw, prior_orient_raw, prior_hand_pose_raw = _denormalized_prediction(
         prior_prediction,
         target_normalizer=target_normalizer,
@@ -432,7 +484,6 @@ def _export_one_sample(
         export_frame = "world"
         frame_transform = np.eye(4, dtype=np.float32)
         partial_points_export = _sample_numpy(sample, "object_partial_points_world")
-        contact_points_export = _sample_numpy(contact_sample, "partial_points")
         sdf_points_export = _sample_numpy(sample, "full_points_world")
     else:
         export_frame = "object"
@@ -441,27 +492,26 @@ def _export_one_sample(
         partial_points_export = _transform_points(
             object_t_camera, _sample_numpy(sample, "object_partial_points_camera")
         )
-        contact_points_export = _transform_points(
-            object_t_camera,
-            _sample_numpy(contact_sample, "partial_points_raw"),
-        )
         sdf_points_export = _sample_numpy(sample, "full_points_object")
-    # `sample` may use the generator's 2048-point segmentation cache, while a
-    # scene contact head predicts the original 8192 points.
-    contact_target_sample = contact_sample
-    contact_target = (
-        contact_target_sample["contact_target"]
-        .detach()
-        .cpu()
-        .numpy()
-        .astype(np.float32)
-    )
-    if contact_target.shape != contact_scores.shape:
-        raise ValueError(
-            "contact target/prediction shape mismatch: "
-            f"target={contact_target.shape}, prediction={contact_scores.shape}, "
-            f"source={contact_training_args.partial_points_source}"
+    contact_points_export = None
+    contact_target = None
+    if contact_sample is not None:
+        contact_points_export = (
+            _sample_numpy(contact_sample, "partial_points")
+            if is_world
+            else _transform_points(
+                object_t_camera,
+                _sample_numpy(contact_sample, "partial_points_raw"),
+            )
         )
+        contact_target = _sample_numpy(contact_sample, "contact_target")
+        if contact_scores is None or contact_target.shape != contact_scores.shape:
+            raise ValueError(
+                "contact target/prediction shape mismatch: "
+                f"target={contact_target.shape}, "
+                f"prediction={None if contact_scores is None else contact_scores.shape}, "
+                f"source={contact_training_args.partial_points_source}"
+            )
 
     gt_global_orient = gt_orient_raw if is_world else _mano_orient_camera_to_object(object_t_camera, gt_orient_raw)
     prior_global_orient = prior_orient_raw if is_world else _mano_orient_camera_to_object(object_t_camera, prior_orient_raw)
@@ -516,28 +566,28 @@ def _export_one_sample(
     gt_object_path = output_dir / f"mano_gt_{export_frame}.ply"
     prior_object_path = output_dir / f"mano_prior_{export_frame}.ply"
     posterior_object_path = output_dir / f"mano_posterior_{export_frame}.ply"
-    contact_paths = {
-        f"contact_gt_{export_frame}": output_dir / f"contact_gt_{export_frame}.ply",
-        f"contact_pred_{export_frame}": output_dir / f"contact_pred_{export_frame}.ply",
-        f"contact_abs_error_{export_frame}": output_dir / f"contact_abs_error_{export_frame}.ply",
-    }
-    contact_path_values = list(contact_paths.values())
+    contact_paths = {}
     write_point_cloud_ply(partial_object_path, partial_points_export, rgb=OBJECT_COLOR)
-    write_colored_point_cloud_ply(
-        contact_path_values[0],
-        contact_points_export,
-        _heatmap_colors(contact_target),
-    )
-    write_colored_point_cloud_ply(
-        contact_path_values[1],
-        contact_points_export,
-        _heatmap_colors(contact_scores),
-    )
-    write_colored_point_cloud_ply(
-        contact_path_values[2],
-        contact_points_export,
-        _heatmap_colors(np.abs(contact_scores - contact_target)),
-    )
+    if contact_points_export is not None:
+        if contact_target is None or contact_scores is None:
+            raise RuntimeError("contact outputs must be provided together")
+        contact_paths = {
+            f"contact_gt_{export_frame}": output_dir / f"contact_gt_{export_frame}.ply",
+            f"contact_pred_{export_frame}": output_dir / f"contact_pred_{export_frame}.ply",
+            f"contact_abs_error_{export_frame}": output_dir / f"contact_abs_error_{export_frame}.ply",
+        }
+        contact_path_values = list(contact_paths.values())
+        write_colored_point_cloud_ply(
+            contact_path_values[0], contact_points_export, _heatmap_colors(contact_target)
+        )
+        write_colored_point_cloud_ply(
+            contact_path_values[1], contact_points_export, _heatmap_colors(contact_scores)
+        )
+        write_colored_point_cloud_ply(
+            contact_path_values[2],
+            contact_points_export,
+            _heatmap_colors(np.abs(contact_scores - contact_target)),
+        )
     write_colored_mesh_ply(
         gt_object_path,
         gt_vertices,
@@ -582,37 +632,39 @@ def _export_one_sample(
                 export_gripper=False,
             ),
         }
-        if contact_refiner is None:
-            raise RuntimeError("contact_refiner is required when hand retargeting is enabled")
-        with torch.enable_grad():
-            refined = contact_refiner.refine(
-                object_points=contact_points_export,
-                contact_scores=contact_scores,
-                object_camera_position=(
-                    _sample_numpy(sample, "view_origin_world")
-                    if is_world
-                    else object_t_camera[:3, 3]
-                ),
-                sdf_object_points=sdf_points_export,
-                seed_trans=retargeted.robot_trans,
-                seed_global_orient=retargeted.robot_global_orient,
-                seed_joints=retargeted.robot_joints,
+        if contact_refiner is not None:
+            if contact_points_export is None or contact_scores is None:
+                raise RuntimeError("contact outputs are required for refinement")
+            with torch.enable_grad():
+                refined = contact_refiner.refine(
+                    object_points=contact_points_export,
+                    contact_scores=contact_scores,
+                    object_camera_position=(
+                        _sample_numpy(sample, "view_origin_world")
+                        if is_world
+                        else object_t_camera[:3, 3]
+                    ),
+                    sdf_object_points=sdf_points_export,
+                    seed_trans=retargeted.robot_trans,
+                    seed_global_orient=retargeted.robot_global_orient,
+                    seed_joints=retargeted.robot_joints,
+                )
+            hand_metadata.update(
+                hand_exporter.export_robot_pose(
+                    output_dir=output_dir,
+                    name="refined_prior",
+                    joint_names=retargeted.robot_joint_names,
+                    joints=refined.robot_joints,
+                    trans=refined.robot_trans,
+                    global_orient=refined.robot_global_orient,
+                    color=REFINED_HAND_COLOR,
+                    export_gripper=False,
+                )
             )
-        hand_metadata.update(
-            hand_exporter.export_robot_pose(
-                output_dir=output_dir,
-                name="refined_prior",
-                joint_names=retargeted.robot_joint_names,
-                joints=refined.robot_joints,
-                trans=refined.robot_trans,
-                global_orient=refined.robot_global_orient,
-                color=REFINED_HAND_COLOR,
-                export_gripper=False,
-            )
-        )
         prefix = hand_exporter.debug_spec.metadata_prefix
         hand_metadata[f"{prefix}_prior_fit_error"] = dict(retargeted.fit_error)
-        hand_metadata[f"{prefix}_refined_prior_metadata"] = refined.metadata
+        if contact_refiner is not None:
+            hand_metadata[f"{prefix}_refined_prior_metadata"] = refined.metadata
         hand_metadata[f"{prefix}_joint_names"] = retargeted.robot_joint_names
 
     metadata = {
@@ -632,13 +684,6 @@ def _export_one_sample(
         f"mano_gt_{export_frame}_ply": gt_object_path.as_posix(),
         f"mano_prior_{export_frame}_ply": prior_object_path.as_posix(),
         f"mano_posterior_{export_frame}_ply": posterior_object_path.as_posix(),
-        "contact_ply_files": {
-            key: path.as_posix() for key, path in sorted(contact_paths.items())
-        },
-        "contact_score_min": float(contact_scores.min()),
-        "contact_score_max": float(contact_scores.max()),
-        "contact_logit_min": float(contact_logits.min()),
-        "contact_logit_max": float(contact_logits.max()),
         **hand_metadata,
         f"gt_wrist_translation_{export_frame}": gt_wrist_raw.tolist(),
         f"prior_wrist_translation_{export_frame}": prior_wrist_raw.tolist(),
@@ -666,6 +711,18 @@ def _export_one_sample(
             gt_hand_pose_raw=gt_hand_pose_raw,
         ),
     }
+    if contact_scores is not None and contact_logits is not None:
+        metadata.update(
+            {
+                "contact_ply_files": {
+                    key: path.as_posix() for key, path in sorted(contact_paths.items())
+                },
+                "contact_score_min": float(contact_scores.min()),
+                "contact_score_max": float(contact_scores.max()),
+                "contact_logit_min": float(contact_logits.min()),
+                "contact_logit_max": float(contact_logits.max()),
+            }
+        )
     if not is_world:
         metadata["camera_offset_m"] = float(_sample_numpy(sample, "camera_offset_m"))
         metadata["view_jitter_rotvec"] = _sample_numpy(

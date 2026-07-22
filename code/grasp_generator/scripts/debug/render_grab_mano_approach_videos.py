@@ -108,12 +108,20 @@ def select_rows(
         missing = [sample_id for sample_id in sample_ids if sample_id not in by_id]
         if missing:
             raise KeyError(f"unknown sample IDs: {missing}")
-        return [by_id[sample_id] for sample_id in sample_ids]
+        selected = [by_id[sample_id] for sample_id in sample_ids]
+        invalid = [
+            str(row["sample_id"])
+            for row in selected
+            if str(row.get("active_hand")) != "right"
+        ]
+        if invalid:
+            raise ValueError(f"samples are not right-hand-only: {invalid}")
+        return selected
     if num_samples < 1:
         raise ValueError("num-samples must be positive")
-    rows = [row for row in rows if str(row.get("active_hand")) in ("right", "both")]
+    rows = [row for row in rows if str(row.get("active_hand")) == "right"]
     if not rows:
-        raise ValueError("dataset contains no right-hand or bimanual samples")
+        raise ValueError("dataset contains no right-hand-only samples")
     rng = np.random.default_rng(seed)
     selected = rng.choice(len(rows), size=min(num_samples, len(rows)), replace=False)
     return [rows[int(index)] for index in sorted(selected)]
@@ -135,13 +143,25 @@ def load_object_mesh(grab_root: Path, object_mesh: str) -> tuple[np.ndarray, np.
     return np.asarray(mesh.vertices, dtype=np.float32), np.asarray(mesh.faces, dtype=np.int64)
 
 
-def create_mano(side: str, mano_asset_root: Path, batch_size: int, device: str):
+def create_mano(
+    side: str,
+    mano_asset_root: Path,
+    batch_size: int,
+    device: str,
+    v_template: np.ndarray | None = None,
+):
+    template_kwargs = {}
+    if v_template is not None:
+        template_kwargs["v_template"] = torch.as_tensor(
+            v_template, dtype=torch.float32
+        )
     model = create_mano_model_quietly(
         model_path=(mano_asset_root / "models").as_posix(),
         is_rhand=side == "right",
         use_pca=False,
         flat_hand_mean=True,
         batch_size=batch_size,
+        **template_kwargs,
     )
     return model.to(torch.device(device))
 
@@ -164,7 +184,8 @@ def transform_object(
     vertices: np.ndarray, orientations: np.ndarray, translations: np.ndarray
 ) -> np.ndarray:
     matrices = Rotation.from_rotvec(orientations).as_matrix().astype(np.float32)
-    return np.einsum("tij,nj->tni", matrices, vertices) + translations[:, None, :]
+    # GRAB's ObjectModel uses row vectors: vertices @ rotation + translation.
+    return np.einsum("nj,tjk->tnk", vertices, matrices) + translations[:, None, :]
 
 
 def render_indices(num_frames: int, source_fps: float, video_fps: float, keyframes: list[int]) -> np.ndarray:
@@ -361,7 +382,17 @@ def render_sample(
     sample_path = dataset_root / str(row["sample_path"])
     with np.load(sample_path, allow_pickle=False) as sample:
         num_frames = len(sample["rhand_transl"])
-        right_model = create_mano("right", mano_asset_root, num_frames, device)
+        if "right_vtemp_vertices" not in sample:
+            raise KeyError(
+                f"{sample_path} has no right_vtemp_vertices; rebuild it with the v6 generator"
+            )
+        right_model = create_mano(
+            "right",
+            mano_asset_root,
+            num_frames,
+            device,
+            np.asarray(sample["right_vtemp_vertices"], dtype=np.float32),
+        )
         right_vertices = reconstruct_hand(sample, "right", right_model, device)
         hand_faces = np.asarray(right_model.faces, dtype=np.int64)
         object_template, object_faces = load_object_mesh(grab_root, str(sample["object_mesh"]))
