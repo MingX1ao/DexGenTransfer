@@ -16,16 +16,12 @@ from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 from tqdm import tqdm
 
-from anygrasp_sapien.control.dexhand_execute import (
-    execute_ik_lift_dexhand_grasp,
-)
 from anygrasp_sapien.perception.rollout_points import (
     capture_initial_world_pointclouds,
     set_world_camera_pose,
 )
 from anygrasp_sapien.simulation.robodex_env import add_robodex_to_path, make_grasping_env
 from grasp_generator.datasets.dexgraspnet import (
-    JOINT_NAMES,
     DexGraspNetRoots,
     load_grasp_entries,
     load_obj_mesh,
@@ -42,7 +38,7 @@ from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
 from grasp_generator.retargeting.mano_model import create_mano_model_quietly
 
 
-FORMAT = "grasp_generator_robodex_world_rollout_packed_v8"
+FORMAT = "grasp_generator_dexgraspnet_robodex_world_views_packed_v1"
 GRAB_FORMAT = "grasp_generator_grab_robodex_world_views_packed_v1"
 POINT_SEMANTIC_OBJECT = 1
 POINT_VIEWS = ("top", "side", "fused")
@@ -50,7 +46,7 @@ POINT_VIEWS = ("top", "side", "fused")
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build world-frame DexGraspNet RoboDex rollout shards."
+        description="Build world-frame RoboDex point-cloud view shards."
     )
     parser.add_argument(
         "--source-dataset",
@@ -72,35 +68,35 @@ def parse_args() -> argparse.Namespace:
         "--grab-root", type=Path, default=Path("data/githubRepo/GRAB")
     )
     parser.add_argument(
-        "--grab-yaw-deg",
+        "--approach-yaw-deg",
         type=float,
         default=None,
         help=(
-            "Optional fixed world-Z rotation applied to both the GRAB object "
-            "and MANO hand. By default each sample is aligned from its measured "
+            "Optional fixed world-Z rotation applied to both the object and "
+            "hand. By default each sample is aligned from its measured "
             "approach direction into the configured reachable azimuth sector."
         ),
     )
     parser.add_argument(
-        "--grab-approach-frame-offset",
+        "--approach-frame-offset",
         type=int,
         default=10,
         help="Frames before grasp used to estimate the horizontal wrist approach.",
     )
     parser.add_argument(
-        "--grab-approach-azimuth-center-deg",
+        "--approach-azimuth-center-deg",
         type=float,
         default=45.0,
         help="Center of the reachable world-XY grasp-facing sector.",
     )
     parser.add_argument(
-        "--grab-approach-azimuth-half-range-deg",
+        "--approach-azimuth-half-range-deg",
         type=float,
         default=35.0,
         help="Half-width of the reachable world-XY approach sector.",
     )
     parser.add_argument(
-        "--grab-min-approach-xy-m",
+        "--min-approach-xy-m",
         type=float,
         default=5e-4,
         help="Minimum horizontal displacement before an approach estimate is used.",
@@ -138,13 +134,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
     parser.add_argument("--flush-every", type=int, default=32)
-    parser.add_argument("--lift-height-m", type=float, default=0.20)
-    parser.add_argument("--settle-steps", type=int, default=20)
-    parser.add_argument("--lift-steps", type=int, default=100)
-    parser.add_argument("--ik-iterations", type=int, default=8)
-    parser.add_argument("--lift-success-threshold-m", type=float, default=0.025)
-    parser.add_argument("--max-final-position-error-m", type=float, default=0.01)
-    parser.add_argument("--max-final-rotation-error-deg", type=float, default=10.0)
     parser.add_argument("--side-eye-x-range", type=float, nargs=2, default=(0.25, 0.35))
     parser.add_argument("--side-eye-y-range", type=float, nargs=2, default=(-0.55, -0.45))
     parser.add_argument("--side-eye-z-range", type=float, nargs=2, default=(0.25, 0.35))
@@ -162,7 +151,7 @@ def main() -> None:
         if args.source_dataset == "grab":
             build_grab_shard(args)
         else:
-            build_shard(args)
+            build_dexgraspnet_shard(args)
 
 
 def launch_workers(args: argparse.Namespace) -> None:
@@ -194,11 +183,11 @@ def launch_workers(args: argparse.Namespace) -> None:
         if return_code:
             failed.append((shard_id, return_code))
     if failed:
-        raise RuntimeError(f"rollout workers failed: {failed}")
+        raise RuntimeError(f"dataset workers failed: {failed}")
     write_dataset_manifest(args, shard_count)
 
 
-def build_shard(args: argparse.Namespace) -> None:
+def build_dexgraspnet_shard(args: argparse.Namespace) -> None:
     if args.shard_count is None or not 0 <= args.shard_id < args.shard_count:
         raise ValueError("valid --shard-id and --shard-count are required")
     if args.flush_every <= 0:
@@ -207,10 +196,6 @@ def build_shard(args: argparse.Namespace) -> None:
         raise ValueError("--mano-landmark-fit-steps must be positive")
     if args.mano_retarget_batch_size <= 0:
         raise ValueError("--mano-retarget-batch-size must be positive")
-    if args.ik_iterations <= 0 or args.settle_steps < 0 or args.lift_steps <= 0:
-        raise ValueError("IK/lift step counts are invalid")
-    if args.lift_height_m <= 0.0 or args.lift_success_threshold_m <= 0.0:
-        raise ValueError("lift heights must be positive")
     if (
         args.contact_sigma_m <= 0.0
         or args.contact_d_max_m <= 0.0
@@ -219,6 +204,7 @@ def build_shard(args: argparse.Namespace) -> None:
         raise ValueError("contact distance parameters must be positive")
     if args.filter_root is None:
         raise ValueError("--filter-root is required for --source-dataset dexgraspnet")
+    _validate_approach_args(args)
     roots = DexGraspNetRoots(args.dexgraspnet_root.expanduser().resolve())
     add_robodex_to_path(args.robodex_root)
     specs, object_codes = _load_specs(args, roots)
@@ -237,7 +223,6 @@ def build_shard(args: argparse.Namespace) -> None:
             "format": FORMAT,
             "shard_id": args.shard_id,
             "num_samples": len(specs),
-            "num_success": 0,
             "dry_run": True,
         }
         complete.write_text(json.dumps(shard_metadata, indent=2) + "\n")
@@ -266,7 +251,7 @@ def build_shard(args: argparse.Namespace) -> None:
         progress = tqdm(
             total=len(specs),
             disable=args.no_progress,
-            desc=f"rollout shard {args.shard_id}",
+            desc=f"DexGraspNet views shard {args.shard_id}",
             position=args.shard_id,
             unit="sample",
             dynamic_ncols=True,
@@ -307,8 +292,27 @@ def build_shard(args: argparse.Namespace) -> None:
                             env.close()
                         env = _make_env(args, roots, target)
                         env_key = key
-                    obs, _ = env.reset(seed=stable_seed(args.seed, object_code, grasp_index, "episode"))
-                    world_t_object = _to_numpy_matrix(env.unwrapped.obj.pose.to_transformation_matrix())
+                    env.reset(seed=stable_seed(args.seed, object_code, grasp_index, "episode"))
+                    mesh = mesh_cache.setdefault(
+                        object_code,
+                        load_obj_mesh(mesh_path_for_object(roots.mesh_root, object_code)),
+                    )
+                    scene = _prepare_dexgraspnet_scene(
+                        target,
+                        mesh[0],
+                        sample_id=f"{object_code}:{grasp_index}",
+                        seed=int(args.seed),
+                        fixed_yaw_degrees=args.approach_yaw_deg,
+                        approach_azimuth_center_degrees=float(
+                            args.approach_azimuth_center_deg
+                        ),
+                        approach_azimuth_half_range_degrees=float(
+                            args.approach_azimuth_half_range_deg
+                        ),
+                        min_approach_xy_m=float(args.min_approach_xy_m),
+                    )
+                    world_t_object = scene["world_T_object"]
+                    _set_sim_object_pose(env, world_t_object)
                     side_eye, side_target, side_pose = _sample_side_camera(args, object_code, grasp_index)
                     set_world_camera_pose(env, "side_camera", side_pose)
                     clouds, object_clouds, camera_poses = capture_initial_world_pointclouds(
@@ -321,7 +325,6 @@ def build_shard(args: argparse.Namespace) -> None:
                         max_depth_m=args.max_depth_m,
                         seed=stable_seed(args.seed, object_code, grasp_index, "points"),
                     )
-                    mesh = mesh_cache.setdefault(object_code, load_obj_mesh(mesh_path_for_object(roots.mesh_root, object_code)))
                     full_object = sample_surface_points(
                         *mesh,
                         scale=target.scale,
@@ -329,7 +332,9 @@ def build_shard(args: argparse.Namespace) -> None:
                         seed=stable_seed(args.seed, object_code, grasp_index, "full"),
                     )
                     full_world = _transform_points(world_t_object, full_object)
-                    mano = _mano_world(mano_result, world_t_object, mano_model)
+                    mano = _dexgraspnet_mano_world(
+                        mano_result, world_t_object, mano_model
+                    )
                     mano_surface = sample_surface_points(
                         mano["vertices"],
                         mano_model.faces,
@@ -339,26 +344,29 @@ def build_shard(args: argparse.Namespace) -> None:
                     )
                     _write_static_arrays(arrays, local_index, filter_row, object_index, grasp_index, source_index, int(split_ids[source_index]), target, world_t_object, camera_poses, clouds, object_clouds, full_world, mano, mano_surface, args)
                     arrays["static_data_valid"][local_index] = 1
-                    world_t_wrist = world_t_object @ _make_transform(target.wrist_rotation_matrix, target.wrist_translation)
-                    hand_joints, hand_names = _robodex_shadow_target(env, target)
-                    execution = execute_ik_lift_dexhand_grasp(
-                        env,
-                        world_t_grasp_palm=world_t_wrist,
-                        hand_joints=hand_joints,
-                        hand_joint_names=hand_names,
-                        ik_iterations=args.ik_iterations,
-                        settle_steps=args.settle_steps,
-                        lift_steps=args.lift_steps,
-                        lift_height_m=args.lift_height_m,
-                        lift_success_threshold_m=args.lift_success_threshold_m,
-                        max_position_error_m=args.max_final_position_error_m,
-                        max_rotation_error_rad=np.deg2rad(args.max_final_rotation_error_deg),
-                    )
-                    success = bool(execution.success)
-                    arrays["rollout_success"][local_index] = success
-                    row = {"dataset_index": local_index, "filter_row": filter_row, "source_index": source_index, "object_code": object_code, "object_index": object_index, "grasp_index": grasp_index, "scale": float(target.scale), "side_camera_eye": side_eye.tolist(), "side_camera_target": side_target.tolist(), "static_data_valid": True, "rollout_success": success, "ik_success": bool(execution.ik_success), "ik_position_error_m": _finite_or_none(execution.position_error_m), "ik_rotation_error_deg": _finite_or_none(execution.rotation_error_deg), "terminated_early": bool(execution.terminated_early), "mano_retarget_fit_error": fit_error}
+                    row = {
+                        "dataset_index": local_index,
+                        "filter_row": filter_row,
+                        "source_index": source_index,
+                        "object_code": object_code,
+                        "object_index": object_index,
+                        "grasp_index": grasp_index,
+                        "scale": float(target.scale),
+                        "side_camera_eye": side_eye.tolist(),
+                        "side_camera_target": side_target.tolist(),
+                        "alignment_mode": scene["alignment_mode"],
+                        "yaw_deg": scene["yaw_deg"],
+                        "approach_source_azimuth_deg": scene[
+                            "approach_source_azimuth_deg"
+                        ],
+                        "approach_target_azimuth_deg": scene[
+                            "approach_target_azimuth_deg"
+                        ],
+                        "static_data_valid": True,
+                        "mano_retarget_fit_error": fit_error,
+                    }
                 except Exception as error:
-                    row = {"dataset_index": local_index, "filter_row": filter_row, "source_index": source_index, "object_code": object_code, "object_index": object_index, "grasp_index": grasp_index, "static_data_valid": bool(arrays["static_data_valid"][local_index]), "rollout_success": False, "error": f"{type(error).__name__}: {error}", "mano_retarget_fit_error": fit_error}
+                    row = {"dataset_index": local_index, "filter_row": filter_row, "source_index": source_index, "object_code": object_code, "object_index": object_index, "grasp_index": grasp_index, "static_data_valid": bool(arrays["static_data_valid"][local_index]), "error": f"{type(error).__name__}: {error}", "mano_retarget_fit_error": fit_error}
                 metadata_file.write(json.dumps(row, sort_keys=True) + "\n")
                 progress.update(1)
                 if (local_index + 1) % int(args.flush_every) == 0:
@@ -372,7 +380,6 @@ def build_shard(args: argparse.Namespace) -> None:
         "shard_id": args.shard_id,
         "num_samples": len(specs),
         "num_static_valid": int(np.count_nonzero(arrays["static_data_valid"])),
-        "num_success": int(np.count_nonzero(arrays["rollout_success"])),
         "split_names": ["train", "val"],
         "split_source_root": args.split_source_root.expanduser().resolve().as_posix(),
         "mano_retargeting": {
@@ -382,6 +389,7 @@ def build_shard(args: argparse.Namespace) -> None:
             "force_closure_skipped": True,
         },
         "world_frame": "robodex_world_z_up",
+        "approach_alignment": _approach_alignment_config(args),
         "pointcloud_views": list(POINT_VIEWS),
         "num_points": args.num_points,
         "object_num_points": args.object_num_points,
@@ -390,16 +398,7 @@ def build_shard(args: argparse.Namespace) -> None:
         "excluded_scene_entities": ["robot_links", "goal_site"],
         "bbox_center_formula": "center=(min+max)/2 over object-only points",
         "contact_schema": _contact_schema(args),
-        "rollout_protocol": "direct_grasp_ik_settle_lift_label_only",
-        "rollout_parameters": {
-            "ik_iterations": int(args.ik_iterations),
-            "settle_steps": int(args.settle_steps),
-            "lift_steps": int(args.lift_steps),
-            "lift_height_m": float(args.lift_height_m),
-            "lift_success_threshold_m": float(args.lift_success_threshold_m),
-            "max_ik_position_error_m": float(args.max_final_position_error_m),
-            "max_ik_rotation_error_deg": float(args.max_final_rotation_error_deg),
-        },
+        "capture_protocol": "static_grasp_view_capture_only",
     }
     complete.write_text(json.dumps(shard_metadata, indent=2, sort_keys=True) + "\n")
     (shard_root / "dataset.json").write_text(json.dumps(shard_metadata, indent=2, sort_keys=True) + "\n")
@@ -412,12 +411,7 @@ def build_grab_shard(args: argparse.Namespace) -> None:
         raise ValueError("--flush-every must be positive")
     if min(args.contact_sigma_m, args.contact_d_max_m, args.contact_binary_threshold_m) <= 0:
         raise ValueError("contact distance parameters must be positive")
-    if args.grab_approach_frame_offset <= 0:
-        raise ValueError("--grab-approach-frame-offset must be positive")
-    if not 0.0 <= args.grab_approach_azimuth_half_range_deg <= 180.0:
-        raise ValueError("--grab-approach-azimuth-half-range-deg must be in [0, 180]")
-    if args.grab_min_approach_xy_m <= 0.0:
-        raise ValueError("--grab-min-approach-xy-m must be positive")
+    _validate_approach_args(args, require_frame_offset=True)
 
     dataset_root = args.grab_dataset_root.expanduser().resolve()
     grab_root = args.grab_root.expanduser().resolve()
@@ -448,7 +442,6 @@ def build_grab_shard(args: argparse.Namespace) -> None:
             "shard_id": args.shard_id,
             "num_samples": len(specs),
             "num_static_valid": 0,
-            "num_success": 0,
             "dry_run": True,
         }
         complete.write_text(json.dumps(shard_metadata, indent=2) + "\n")
@@ -501,15 +494,15 @@ def build_grab_shard(args: argparse.Namespace) -> None:
                         mano_model=mano_model,
                         sample_id=sample_id,
                         seed=int(args.seed),
-                        fixed_yaw_degrees=args.grab_yaw_deg,
-                        approach_frame_offset=int(args.grab_approach_frame_offset),
+                        fixed_yaw_degrees=args.approach_yaw_deg,
+                        approach_frame_offset=int(args.approach_frame_offset),
                         approach_azimuth_center_degrees=float(
-                            args.grab_approach_azimuth_center_deg
+                            args.approach_azimuth_center_deg
                         ),
                         approach_azimuth_half_range_degrees=float(
-                            args.grab_approach_azimuth_half_range_deg
+                            args.approach_azimuth_half_range_deg
                         ),
-                        min_approach_xy_m=float(args.grab_min_approach_xy_m),
+                        min_approach_xy_m=float(args.min_approach_xy_m),
                     )
                     _set_sim_object_pose(env, scene["world_T_object"])
                     side_eye, side_target, side_pose = _sample_side_camera(args, sample_id, source_index)
@@ -546,17 +539,16 @@ def build_grab_shard(args: argparse.Namespace) -> None:
                     "object_index": object_index, "grasp_index": grasp_index,
                     "motion_intent": str(row["motion_intent"]), "split_id": split_id,
                     "side_camera_eye": side_eye.tolist(), "side_camera_target": side_target.tolist(),
-                    "grab_alignment_mode": scene["alignment_mode"],
-                    "grab_yaw_deg": scene["yaw_deg"],
-                    "grab_approach_source": scene["approach_source"],
-                    "grab_approach_source_azimuth_deg": scene[
+                    "alignment_mode": scene["alignment_mode"],
+                    "yaw_deg": scene["yaw_deg"],
+                    "approach_source": scene["approach_source"],
+                    "approach_source_azimuth_deg": scene[
                         "approach_source_azimuth_deg"
                     ],
-                    "grab_approach_target_azimuth_deg": scene[
+                    "approach_target_azimuth_deg": scene[
                         "approach_target_azimuth_deg"
                     ],
                     "static_data_valid": True,
-                    "rollout_executed": False,
                 }
             except Exception as error:
                 metadata_row = {
@@ -566,7 +558,6 @@ def build_grab_shard(args: argparse.Namespace) -> None:
                     "object_index": object_index, "grasp_index": grasp_index,
                     "motion_intent": str(row["motion_intent"]),
                     "static_data_valid": bool(arrays["static_data_valid"][local_index]),
-                    "rollout_executed": False,
                     "error": f"{type(error).__name__}: {error}",
                 }
             metadata_file.write(json.dumps(metadata_row, sort_keys=True) + "\n")
@@ -581,10 +572,11 @@ def build_grab_shard(args: argparse.Namespace) -> None:
         "format": GRAB_FORMAT, "source_dataset": "GRAB", "source_format": summary["format"],
         "shard_id": args.shard_id, "num_samples": len(specs),
         "num_static_valid": int(np.count_nonzero(arrays["static_data_valid"])),
-        "num_success": 0, "split_names": ["train", "val"],
+        "split_names": ["train", "val"],
         "world_frame": "robodex_world_z_up",
-        "grab_alignment": _grab_alignment_config(args),
-        "pointcloud_views": list(POINT_VIEWS), "rollout_protocol": "static_view_capture_only",
+        "approach_alignment": _approach_alignment_config(args),
+        "pointcloud_views": list(POINT_VIEWS),
+        "capture_protocol": "static_grasp_view_capture_only",
         "contact_schema": _contact_schema(args),
     }
     complete.write_text(json.dumps(shard_metadata, indent=2, sort_keys=True) + "\n")
@@ -608,7 +600,7 @@ def _make_env(args, roots, target):
         obs_mode="state",
         control_mode="pd_ee_delta_pose",
         render_mode="rgb_array",
-        max_episode_steps=args.settle_steps + args.lift_steps + 10,
+        max_episode_steps=1,
     )
 
 
@@ -657,7 +649,7 @@ def _create_arrays(root: Path, count: int, args) -> dict[str, np.memmap]:
         "full_points_world": (count, args.full_num_points, 3), "world_T_object": (count, 4, 4), "world_T_wrist": (count, 4, 4), "world_T_top_camera": (count, 4, 4), "world_T_side_camera": (count, 4, 4),
         "wrist_translation_world": (count, 3), "wrist_rotation_world": (count, 3, 3), "grasp_pose_world": (count, 6), "grasp_target_world": (count, 51), "mano_global_orient_world": (count, 3), "mano_root_translation_world": (count, 3), "mano_wrist_translation_world": (count, 3), "mano_hand_pose": (count, 45), "mano_betas": (count, 10), "hand_target": (count, 22), "hand_joint_positions": (count, 22), "scale": (count,),
     }
-    int_shapes = {"point_semantic_top": (count, args.num_points), "point_semantic_side": (count, args.num_points), "point_semantic_fused": (count, args.num_points), "filter_row": (count,), "source_index": (count,), "object_index": (count,), "grasp_index": (count,), "split_id": (count,), "static_data_valid": (count,), "rollout_success": (count,)}
+    int_shapes = {"point_semantic_top": (count, args.num_points), "point_semantic_side": (count, args.num_points), "point_semantic_fused": (count, args.num_points), "filter_row": (count,), "source_index": (count,), "object_index": (count,), "grasp_index": (count,), "split_id": (count,), "static_data_valid": (count,)}
     arrays = {name: _create_array(root / f"{name}.npy", np.float32, shape) for name, shape in shapes.items()}
     for name, shape in int_shapes.items():
         dtype = np.int64 if name in {"filter_row", "source_index", "object_index", "grasp_index"} else np.uint8
@@ -688,15 +680,93 @@ def _retarget_batch(retargeter, targets):
         return results
 
 
-def _mano_world(result, world_t_object, model):
-    orient = result.mano_global_orient
-    hand = result.mano_hand_pose
-    betas = result.mano_betas
-    root = result.mano_root_translation
-    rotation = Rotation.from_matrix(world_t_object[:3, :3]) * Rotation.from_rotvec(orient)
-    root_world = _transform_points(world_t_object, np.asarray(root).reshape(1, 3))[0]
-    output = model.forward(global_orient=rotation.as_rotvec().astype(np.float32), hand_pose=np.asarray(hand, np.float32), betas=np.asarray(betas, np.float32), transl=root_world)
-    return {"orient": rotation.as_rotvec().astype(np.float32), "root": root_world.astype(np.float32), "wrist": np.asarray(output["joints"][0, 0], np.float32), "hand": np.asarray(hand, np.float32), "betas": np.asarray(betas, np.float32), "vertices": np.asarray(output["vertices"][0], np.float32)}
+def _dexgraspnet_mano_world(result, world_t_object, model):
+    source_orient = np.asarray(result.mano_global_orient, np.float32).reshape(3)
+    hand_pose = np.asarray(result.mano_hand_pose, np.float32).reshape(45)
+    betas = np.asarray(result.mano_betas, np.float32).reshape(10)
+    source_root = np.asarray(result.mano_root_translation, np.float32).reshape(3)
+
+    source_output = model.forward(
+        global_orient=source_orient,
+        hand_pose=hand_pose,
+        betas=betas,
+        transl=source_root,
+    )
+    desired_wrist_world = _transform_points(
+        world_t_object,
+        np.asarray(source_output["joints"][0, 0], np.float32).reshape(1, 3),
+    )[0]
+    orient_world = (
+        Rotation.from_matrix(world_t_object[:3, :3])
+        * Rotation.from_rotvec(source_orient)
+    ).as_rotvec().astype(np.float32)
+    root_world = _transform_points(world_t_object, source_root.reshape(1, 3))[0]
+    output = model.forward(
+        global_orient=orient_world,
+        hand_pose=hand_pose,
+        betas=betas,
+        transl=root_world,
+    )
+
+    # MANO transl is the model translation parameter, not the wrist joint.
+    # Anchor the transformed mesh to the rigidly transformed source wrist.
+    correction = desired_wrist_world - np.asarray(
+        output["joints"][0, 0], np.float32
+    )
+    root_world = (root_world + correction).astype(np.float32)
+    vertices_world = (
+        np.asarray(output["vertices"][0], np.float32) + correction
+    ).astype(np.float32)
+    return {
+        "orient": orient_world,
+        "transl": root_world,
+        "wrist": desired_wrist_world.astype(np.float32),
+        "hand": hand_pose,
+        "betas": betas,
+        "vertices": vertices_world,
+    }
+
+
+def _prepare_dexgraspnet_scene(
+    target,
+    object_vertices,
+    *,
+    sample_id,
+    seed,
+    fixed_yaw_degrees,
+    approach_azimuth_center_degrees,
+    approach_azimuth_half_range_degrees,
+    min_approach_xy_m,
+):
+    scaled_vertices = np.asarray(object_vertices, np.float32) * np.float32(
+        target.scale
+    )
+    object_center = (
+        scaled_vertices.min(axis=0) + scaled_vertices.max(axis=0)
+    ) * np.float32(0.5)
+    approach_direction = object_center - np.asarray(
+        target.wrist_translation, np.float32
+    )
+    alignment = _sample_approach_alignment(
+        approach_direction,
+        sample_id=sample_id,
+        seed=seed,
+        fixed_yaw_degrees=fixed_yaw_degrees,
+        approach_azimuth_center_degrees=approach_azimuth_center_degrees,
+        approach_azimuth_half_range_degrees=approach_azimuth_half_range_degrees,
+        min_approach_xy_m=min_approach_xy_m,
+    )
+    world_object_rotation = alignment["rotation"]
+    rotated_vertices = scaled_vertices @ world_object_rotation.T
+    world_object_translation = np.asarray(
+        [0.0, 0.0, -float(rotated_vertices[:, 2].min())], np.float32
+    )
+    return {
+        "world_T_object": _make_transform(
+            world_object_rotation, world_object_translation
+        ),
+        **{key: value for key, value in alignment.items() if key != "rotation"},
+    }
 
 
 def _prepare_grab_scene(
@@ -736,32 +806,16 @@ def _prepare_grab_scene(
         frame_offset=approach_frame_offset,
         min_xy_m=min_approach_xy_m,
     )
-    source_azimuth_degrees = float(
-        np.rad2deg(np.arctan2(approach_direction[1], approach_direction[0]))
+    alignment = _sample_approach_alignment(
+        approach_direction,
+        sample_id=sample_id,
+        seed=seed,
+        fixed_yaw_degrees=fixed_yaw_degrees,
+        approach_azimuth_center_degrees=approach_azimuth_center_degrees,
+        approach_azimuth_half_range_degrees=approach_azimuth_half_range_degrees,
+        min_approach_xy_m=min_approach_xy_m,
     )
-    if fixed_yaw_degrees is None:
-        rng = np.random.default_rng(
-            stable_seed(seed, sample_id, "grab_approach_target_azimuth")
-        )
-        target_azimuth_degrees = float(
-            approach_azimuth_center_degrees
-            + rng.uniform(
-                -approach_azimuth_half_range_degrees,
-                approach_azimuth_half_range_degrees,
-            )
-        )
-        yaw_degrees = _wrap_degrees(
-            target_azimuth_degrees - source_azimuth_degrees
-        )
-        alignment_mode = "approach_sector"
-    else:
-        yaw_degrees = float(fixed_yaw_degrees)
-        target_azimuth_degrees = _wrap_degrees(
-            source_azimuth_degrees + yaw_degrees
-        )
-        alignment_mode = "fixed_yaw"
-
-    alignment_rotation = Rotation.from_euler("z", yaw_degrees, degrees=True).as_matrix()
+    alignment_rotation = alignment["rotation"]
     world_object_rotation = alignment_rotation @ object_rotation_grab
     rotated_vertices = np.asarray(object_vertices) @ world_object_rotation.T
     world_object_translation = np.array(
@@ -787,9 +841,62 @@ def _prepare_grab_scene(
         "world_T_wrist": _make_transform(hand_rotation_world, wrist_world),
         "mano_orient": orient_world,
         "mano_wrist": wrist_world.astype(np.float32),
+        "alignment_mode": alignment["alignment_mode"],
+        "yaw_deg": alignment["yaw_deg"],
+        "approach_source": approach_source,
+        "approach_source_azimuth_deg": alignment[
+            "approach_source_azimuth_deg"
+        ],
+        "approach_target_azimuth_deg": alignment[
+            "approach_target_azimuth_deg"
+        ],
+    }
+
+
+def _sample_approach_alignment(
+    approach_direction,
+    *,
+    sample_id,
+    seed,
+    fixed_yaw_degrees,
+    approach_azimuth_center_degrees,
+    approach_azimuth_half_range_degrees,
+    min_approach_xy_m,
+):
+    direction = np.asarray(approach_direction, np.float32).reshape(3)
+    xy_norm = float(np.linalg.norm(direction[:2]))
+    if not np.all(np.isfinite(direction)) or xy_norm < float(min_approach_xy_m):
+        raise ValueError("cannot estimate a finite horizontal approach direction")
+    source_azimuth_degrees = float(
+        np.rad2deg(np.arctan2(direction[1], direction[0]))
+    )
+    if fixed_yaw_degrees is None:
+        rng = np.random.default_rng(
+            stable_seed(seed, sample_id, "approach_target_azimuth")
+        )
+        target_azimuth_degrees = float(
+            approach_azimuth_center_degrees
+            + rng.uniform(
+                -approach_azimuth_half_range_degrees,
+                approach_azimuth_half_range_degrees,
+            )
+        )
+        yaw_degrees = _wrap_degrees(
+            target_azimuth_degrees - source_azimuth_degrees
+        )
+        alignment_mode = "approach_sector"
+    else:
+        yaw_degrees = float(fixed_yaw_degrees)
+        target_azimuth_degrees = _wrap_degrees(
+            source_azimuth_degrees + yaw_degrees
+        )
+        alignment_mode = "fixed_yaw"
+    return {
+        "rotation": Rotation.from_euler(
+            "z", yaw_degrees, degrees=True
+        ).as_matrix().astype(np.float32),
         "alignment_mode": alignment_mode,
         "yaw_deg": float(yaw_degrees),
-        "approach_source": approach_source,
         "approach_source_azimuth_deg": source_azimuth_degrees,
         "approach_target_azimuth_deg": float(target_azimuth_degrees),
     }
@@ -894,7 +1001,7 @@ def _grab_mano_world(sample, scene, model):
     )
     return {
         "orient": scene["mano_orient"],
-        "root": root_translation.astype(np.float32),
+        "transl": root_translation.astype(np.float32),
         "wrist": joints[0].astype(np.float32),
         "hand": hand_pose,
         "betas": betas,
@@ -941,7 +1048,7 @@ def _write_static_arrays(arrays, i, filter_row, object_index, grasp_index, sourc
         ) * np.float32(0.5)
     arrays["full_points_world"][i] = full_world; arrays["world_T_object"][i] = world_t_object; arrays["world_T_wrist"][i] = world_t_wrist; arrays["world_T_top_camera"][i] = camera_poses["base_camera"]; arrays["world_T_side_camera"][i] = camera_poses["side_camera"]
     grasp_pose = np.concatenate([mano["wrist"], mano["orient"]]).astype(np.float32)
-    arrays["wrist_translation_world"][i] = mano["wrist"]; arrays["wrist_rotation_world"][i] = Rotation.from_rotvec(mano["orient"]).as_matrix().astype(np.float32); arrays["grasp_pose_world"][i] = grasp_pose; arrays["grasp_target_world"][i] = np.concatenate([grasp_pose, mano["hand"]]); arrays["mano_global_orient_world"][i] = mano["orient"]; arrays["mano_root_translation_world"][i] = mano["root"]; arrays["mano_wrist_translation_world"][i] = mano["wrist"]; arrays["mano_hand_pose"][i] = mano["hand"]; arrays["mano_betas"][i] = mano["betas"]; arrays["hand_target"][i] = target.hand_joint_positions / np.float32(np.pi); arrays["hand_joint_positions"][i] = target.hand_joint_positions; arrays["scale"][i] = target.scale
+    arrays["wrist_translation_world"][i] = mano["wrist"]; arrays["wrist_rotation_world"][i] = Rotation.from_rotvec(mano["orient"]).as_matrix().astype(np.float32); arrays["grasp_pose_world"][i] = grasp_pose; arrays["grasp_target_world"][i] = np.concatenate([grasp_pose, mano["hand"]]); arrays["mano_global_orient_world"][i] = mano["orient"]; arrays["mano_root_translation_world"][i] = mano["transl"]; arrays["mano_wrist_translation_world"][i] = mano["wrist"]; arrays["mano_hand_pose"][i] = mano["hand"]; arrays["mano_betas"][i] = mano["betas"]; arrays["hand_target"][i] = target.hand_joint_positions / np.float32(np.pi); arrays["hand_joint_positions"][i] = target.hand_joint_positions; arrays["scale"][i] = target.scale
     arrays["filter_row"][i] = filter_row; arrays["object_index"][i] = object_index; arrays["grasp_index"][i] = grasp_index; arrays["source_index"][i] = source_index; arrays["split_id"][i] = split_id
 
 
@@ -977,7 +1084,7 @@ def _write_grab_static_arrays(arrays, i, source_index, object_index, grasp_index
     arrays["grasp_pose_world"][i] = grasp_pose
     arrays["grasp_target_world"][i] = np.concatenate([grasp_pose, mano["hand"]])
     arrays["mano_global_orient_world"][i] = mano["orient"]
-    arrays["mano_root_translation_world"][i] = mano["root"]
+    arrays["mano_root_translation_world"][i] = mano["transl"]
     arrays["mano_wrist_translation_world"][i] = mano["wrist"]
     arrays["mano_hand_pose"][i] = mano["hand"]
     arrays["mano_betas"][i] = mano["betas"]
@@ -1001,14 +1108,6 @@ def _compute_contact_maps(points, point_semantic, mano_surface_tree, *, sigma_m,
         contact_distance.astype(np.float32, copy=False),
         contact_binary.astype(np.float32, copy=False),
     )
-
-
-def _robodex_shadow_target(env, target):
-    names = list(env.unwrapped.agent.right_hand_joint_names); values = {name: 0.0 for name in names}
-    for source_name, value in zip(JOINT_NAMES, target.hand_joint_positions, strict=True):
-        raw = source_name.removeprefix("robot0:"); name = f"right_{raw[:2]}J{int(raw[-1]) + 1}"
-        values[name] = float(value)
-    return np.asarray([values[name] for name in names], np.float32), names
 
 
 def _load_specs(args, roots):
@@ -1120,6 +1219,7 @@ def write_dataset_manifest(args, shard_count):
                     output.write(json.dumps(row, sort_keys=True) + "\n")
     payload = {
         "dataset_format": FORMAT,
+        "source_dataset": "DexGraspNet",
         "storage": "sharded_npy_memmap",
         "default_training_view": "fused",
         "available_training_views": list(POINT_VIEWS),
@@ -1142,18 +1242,12 @@ def write_dataset_manifest(args, shard_count):
         "shard_offsets_array": "shard_offsets.npy",
         "num_samples": sum(row["num_samples"] for row in shards),
         "num_static_valid": sum(row.get("num_static_valid", 0) for row in shards),
-        "num_success": sum(row["num_success"] for row in shards),
         "split_names": ["train", "val"],
         "split_source_root": args.split_source_root.expanduser().resolve().as_posix(),
         "pointcloud_views": list(POINT_VIEWS),
         "static_validity": {
             "array": "static_data_valid",
             "contract": "Only rows equal to 1 may be consumed as static training data.",
-        },
-        "rollout_filter": {
-            "require_static_data_valid": True,
-            "require_rollout_success": False,
-            "contract": "Both successful and failed valid rollouts are training samples.",
         },
         "segmentation_supervision": {
             "input": "partial_points_<view>_world",
@@ -1172,10 +1266,8 @@ def write_dataset_manifest(args, shard_count):
             "segmentation_cache_mode": "cache predicted object-only points and the center computed from those same points",
             "runtime": "compute center from the online fused segmentation prediction; simulator GT fields are unavailable and forbidden",
         },
-        "rollout_contract": {
-            "protocol": "direct grasp-pose IK, state write, settle, world +Z lift",
-            "saved_output": "rollout_success binary label only",
-            "arm_actions_saved": False,
+        "capture_contract": {
+            "protocol": "static grasp view capture",
         },
         "shards": shards,
     }
@@ -1225,7 +1317,7 @@ def _write_grab_dataset_manifest(args, shard_count):
             "stored_targets_normalized": False,
             "grab_object_rotation": "GRAB row-vector rotation is transposed before composition",
             "scene_alignment": "object and MANO hand receive the same rigid transform",
-            "grab_alignment": _grab_alignment_config(args),
+            "approach_alignment": _approach_alignment_config(args),
         },
         "num_shards": shard_count,
         "shard_offsets_array": "shard_offsets.npy",
@@ -1246,11 +1338,8 @@ def _write_grab_dataset_manifest(args, shard_count):
             "excluded_scene_entities": ["robot_links", "goal_site"],
         },
         "contact_schema": _contact_schema(args),
-        "rollout_contract": {
+        "capture_contract": {
             "protocol": "static grasp view capture only",
-            "ik_executed": False,
-            "lift_executed": False,
-            "rollout_success_meaningful": False,
         },
         "shards": shards,
     }
@@ -1280,28 +1369,32 @@ def _contact_schema(args):
     }
 
 
-def _grab_alignment_config(args):
-    if args.grab_yaw_deg is not None:
+def _validate_approach_args(args, *, require_frame_offset=False):
+    if require_frame_offset and args.approach_frame_offset <= 0:
+        raise ValueError("--approach-frame-offset must be positive")
+    if not 0.0 <= args.approach_azimuth_half_range_deg <= 180.0:
+        raise ValueError("--approach-azimuth-half-range-deg must be in [0, 180]")
+    if args.min_approach_xy_m <= 0.0:
+        raise ValueError("--min-approach-xy-m must be positive")
+
+
+def _approach_alignment_config(args):
+    if args.approach_yaw_deg is not None:
         return {
             "mode": "fixed_yaw",
-            "fixed_yaw_deg": float(args.grab_yaw_deg),
+            "fixed_yaw_deg": float(args.approach_yaw_deg),
         }
     return {
         "mode": "approach_sector",
         "direction_source": (
-            "grasp-frame wrist-to-object-bbox-center with wrist-motion fallbacks"
+            "wrist-to-object-bbox-center; GRAB uses wrist-motion fallbacks"
         ),
-        "frame_offset": int(args.grab_approach_frame_offset),
-        "azimuth_center_deg": float(args.grab_approach_azimuth_center_deg),
-        "azimuth_half_range_deg": float(args.grab_approach_azimuth_half_range_deg),
-        "min_approach_xy_m": float(args.grab_min_approach_xy_m),
-        "sampling": "deterministic per sample_id and seed",
+        "grab_frame_offset": int(args.approach_frame_offset),
+        "azimuth_center_deg": float(args.approach_azimuth_center_deg),
+        "azimuth_half_range_deg": float(args.approach_azimuth_half_range_deg),
+        "min_approach_xy_m": float(args.min_approach_xy_m),
+        "sampling": "deterministic per sample and seed",
     }
-
-
-def _to_numpy_matrix(value):
-    if hasattr(value, "detach"): value = value.detach().cpu().numpy()
-    return np.asarray(value, np.float32)[0]
 
 
 def _make_transform(rotation, translation):
@@ -1310,10 +1403,6 @@ def _make_transform(rotation, translation):
 
 def _transform_points(transform, points):
     return (np.asarray(points) @ transform[:3, :3].T + transform[:3, 3]).astype(np.float32)
-
-
-def _finite_or_none(value):
-    return float(value) if np.isfinite(value) else None
 
 
 if __name__ == "__main__":

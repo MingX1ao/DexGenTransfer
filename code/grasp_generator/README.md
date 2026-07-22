@@ -286,10 +286,10 @@ OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
 
 Filter raw free-hand poses before MANO fitting or scene generation using only
 the wrist orientation. This does not run IK, load meshes, or start a simulator.
-The default filter keeps wrist directions facing world/object `+X`, rejects
-palms within 30 degrees of `+Z`, and rejects palms inside a 90-degree-wide cone
-around `-Y` (45-degree cone half-angle). The palm direction follows the Shadow
-Hand convention and is wrist-local `-Y`:
+Horizontal grasp directions are not filtered because the RoboDex view builder
+rotates them into its configured reachable azimuth sector. The filter only
+rejects invalid rotations and palms within 80 degrees of world `+Z`. The palm
+direction follows the Shadow Hand convention and is wrist-local `-Y`:
 
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
@@ -297,21 +297,19 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --dexgraspnet-root data/githubRepo/DexGraspNet \
   --output-root outputs/grasp_generator/dexgraspnet_workspace_filter \
   --upward-cone-half-angle-deg 80 \
-  --negative-y-cone-half-angle-deg 80 \
   --overwrite
 ```
 
-Omitting the two cone arguments uses the same defaults. The command above is a
+Omitting the cone argument uses the same default. The command above is a
 full-dataset run; use `--max-objects` or `--max-grasps-per-object` only for
 smoke tests.
 
 `filter.json` reports independent and sequential pass rates for tuning the
-orientation thresholds, including `palm_negative_y_angle_deg` quantiles. For
-kept row `i`, use
+orientation threshold, including `palm_up_angle_deg` quantiles. For kept row
+`i`, use
 `object_codes[kept_object_indices[i]]` and `kept_grasp_indices[i]` to identify
-the raw DexGraspNet grasp. The filter assumes the raw DexGraspNet frame is the
-intended world frame; apply any independent object placement transform before
-filtering if a later dataset uses a different world frame.
+the raw DexGraspNet grasp. The filter assumes later object placement preserves
+world `Z`; rotations around world `Z` do not change the retained palm-up angle.
 
 Randomly sample retained objects and grasps, then export full object and Shadow
 Hand meshes in that same world frame:

@@ -101,8 +101,8 @@ export PYTHONPATH=/data/home/wjh/Gripper-Hand-Adapter/code
 export MPLCONFIGDIR=/tmp/matplotlib-cache
 ```
 
-First run a real single-GPU small-sample test. This uses the normal rollout
-phase lengths while reducing the number of candidates and point-cloud sizes:
+First run a real single-GPU small-sample test with reduced candidate and
+point-cloud counts:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 \
@@ -121,11 +121,11 @@ python code/anygrasp_sapien/scripts/datasets/build_dexgraspnet_robodex_rollouts.
 ```
 
 MANO parameters are retargeted online from each raw DexGraspNet Shadow Hand
-pose; the rollout builder does not read the legacy packed-v4 MANO cache. Use
+pose; the view builder does not read the legacy packed-v4 MANO cache. Use
 `--mano-landmark-fit-steps` to change the online fit length (default: 100).
 `--mano-retarget-batch-size` controls how many Shadow poses are fitted together
 on each worker GPU (default: 32). The fitted results remain in memory while
-SAPIEN renders and executes the batch samples sequentially. Validate the
+SAPIEN renders the batch samples sequentially. Validate the
 Shadow/MANO overlay from this smoke build before starting the full job.
 
 Inspect the smoke-test result with:
@@ -176,13 +176,12 @@ watch -n 2 nvidia-smi
 tail -f /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts/worker_000.log
 ```
 
-Export randomly selected successful rollout samples to world-frame PLY files:
+Export randomly selected samples to world-frame PLY files:
 
 ```bash
 PYTHONPATH=code python -m anygrasp_sapien.scripts.debug.export_robodex_rollout_ply \
   --rollout-root outputs/anygrasp_sapien/dexgraspnet_robodex_rollout \
   --output-dir outputs/anygrasp_sapien/rollout_ply_debug \
-  --status all \
   --view all \
   --num-objects 16 \
   --grasps-per-object 2 \
@@ -194,12 +193,11 @@ object-only, full-object, Shadow Hand, MANO, and combined-scene PLY files. The
 combined scenes show the original Shadow Hand in orange and the retargeted MANO
 hand in green for direct world-frame comparison. In semantic PLYs, object
 points are blue and the remaining scene is gray. Contact heatmaps range from
-cyan/purple at zero to red at one. Use `--status failure` to inspect failed
-grasps, `--split train|val` to select a split, or `--skip-mano` when MANO assets
-are unavailable. Use `--dexgraspnet-root` if the Shadow Hand assets are not at
-`data/githubRepo/DexGraspNet`.
+cyan/purple at zero to red at one. Use `--split train|val` to select a split or
+`--skip-mano` when MANO assets are unavailable. Use `--dexgraspnet-root` if the
+Shadow Hand assets are not at `data/githubRepo/DexGraspNet`.
 
-Each completed shard contains fixed-size static arrays and rollout labels:
+Each completed shard contains fixed-size static view arrays:
 
 ```text
 <output-root>/
@@ -224,7 +222,6 @@ Each completed shard contains fixed-size static arrays and rollout labels:
         │   ├── split_id.npy
         │   ├── full_points_world.npy
         │   ├── contact_target_top.npy
-        │   ├── rollout_success.npy
         │   └── ...
 ```
 
@@ -234,13 +231,12 @@ rebuilt. A shard with `complete.json` is skipped when `--overwrite` is absent.
 
 ### GRAB RoboDex View Dataset
 
-The same rollout builder also accepts the static grasp fields exported by
+The same view builder also accepts the static grasp fields exported by
 `grab_mano_approach_v6`. In GRAB mode it loads the object and personalized MANO
 hand at `grasp_index`, captures the top, randomized side, and fused views, and
 writes the same world-frame point-cloud and 51D MANO training targets as the
-DexGraspNet dataset. It does not retarget to Shadow Hand, solve IK, settle
-contacts, or execute a lift. Consequently, consume GRAB rows using
-`static_data_valid.npy`; `rollout_success.npy` is not a meaningful GRAB label.
+DexGraspNet dataset. Neither source solves IK, settles contacts, or executes a
+lift. Consume rows from both sources using `static_data_valid.npy`.
 
 By default, each sample's grasp-facing direction is measured from the actual
 MANO wrist joint at the grasp frame toward the object's bounding-box center.
@@ -249,9 +245,10 @@ It is aligned to a deterministic random azimuth in the world-XY first-quadrant
 direction is degenerate. The object and hand receive the same world `+Z`
 rotation, so the hand-object relationship and wrist roll/pitch are unchanged
 while the dataset retains varied reachable orientations. Use
-`--grab-approach-azimuth-center-deg` and
-`--grab-approach-azimuth-half-range-deg` to adjust the sector, or pass
-`--grab-yaw-deg` to explicitly restore a fixed rotation. The transformed
+`--approach-azimuth-center-deg` and
+`--approach-azimuth-half-range-deg` to adjust the sector, or pass
+`--approach-yaw-deg` to explicitly restore a fixed rotation. DexGraspNet uses
+the same alignment based on the Shadow wrist and object center. The transformed
 object is then placed on the table at `z=0`. All saved point clouds, wrist
 translations, wrist orientations, MANO parameters, and transforms use this
 final `robodex_world_z_up` frame.
@@ -295,7 +292,7 @@ python code/anygrasp_sapien/scripts/datasets/build_dexgraspnet_robodex_rollouts.
 ```
 
 The launcher writes the top-level `dataset.json`, merged `metadata.jsonl`,
-`shard_offsets.npy`, and one log per GPU. Add `--grab-yaw-deg 0` only when the
+`shard_offsets.npy`, and one log per GPU. Add `--approach-yaw-deg 0` only when the
 original GRAB world orientation is desired instead of adaptive alignment.
 
 Export representative GRAB samples as world-frame PLY files after the complete
@@ -305,7 +302,6 @@ build:
 PYTHONPATH=code python -m anygrasp_sapien.scripts.debug.export_robodex_rollout_ply \
   --rollout-root /mnt/ceph3/wjh/outputs/grasp_generator/grab_robodex_world_rollouts \
   --output-dir outputs/anygrasp_sapien/grab_robodex_views_ply_debug \
-  --status all \
   --view all \
   --num-objects 16 \
   --grasps-per-object 2 \
@@ -317,8 +313,7 @@ For GRAB, the exporter groups samples by `object_name`, skips Shadow Hand, and
 uses each subject's embedded personalized MANO `v_template`. Each selected
 sample directory contains the semantic scene, soft and binary contact maps,
 object-only partial cloud, full object, MANO mesh, camera/wrist axes, and
-combined scene for every requested view. GRAB visualization requires
-`--status all` because no physical rollout result exists.
+combined scene for every requested view.
 
 ### Load One Filtered DexGraspNet Grasp
 

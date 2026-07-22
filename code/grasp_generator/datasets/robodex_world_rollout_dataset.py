@@ -11,7 +11,7 @@ from torch.utils.data import Dataset
 from .packed_mano_dataset import GraspDataNormalizer
 
 
-FORMAT = "grasp_generator_robodex_world_rollout_packed_v8"
+FORMAT = "grasp_generator_dexgraspnet_robodex_world_views_packed_v1"
 GRAB_FORMAT = "grasp_generator_grab_robodex_world_views_packed_v1"
 SUPPORTED_FORMATS = frozenset((FORMAT, GRAB_FORMAT))
 VIEWS = ("top", "side", "fused")
@@ -19,7 +19,7 @@ SPLIT_NAMES = ("train", "val")
 
 
 class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
-    """Read valid world-frame rollout rows through one global dataset index."""
+    """Read valid world-frame static-view rows through one global dataset index."""
 
     def __init__(
         self,
@@ -38,7 +38,7 @@ class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
         self.dataset_root = Path(dataset_root)
         self.metadata = _read_json(self.dataset_root / "dataset.json")
         if self.metadata.get("dataset_format") not in SUPPORTED_FORMATS:
-            raise ValueError(f"unsupported RoboDex rollout dataset: {self.dataset_root}")
+            raise ValueError(f"unsupported RoboDex view dataset: {self.dataset_root}")
         self.dataset_format = str(self.metadata["dataset_format"])
         self.source_dataset = str(
             self.metadata.get(
@@ -46,7 +46,6 @@ class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
                 "GRAB" if self.dataset_format == GRAB_FORMAT else "DexGraspNet",
             )
         )
-        # Consumer-side default is fused so existing rollout datasets need not be rebuilt.
         self.view = str(view or "fused")
         if self.view not in VIEWS:
             raise ValueError(f"view must be one of {VIEWS}, got {self.view!r}")
@@ -134,7 +133,6 @@ class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
             "grasp_index": int(arrays["grasp_index"][row_index]),
             "split_id": int(arrays["split_id"][row_index]),
             "split": SPLIT_NAMES[int(arrays["split_id"][row_index])],
-            "rollout_success": bool(arrays["rollout_success"][row_index]),
             "partial_points_world": partial_world,
             "scene_points_world": scene_world,
             "object_partial_points_world": partial_world if cache_arrays is not None else object_world,
@@ -198,7 +196,6 @@ class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
             valid = np.asarray(arrays["static_data_valid"]) == 1
             if self.split is not None and not ignore_split:
                 valid &= np.asarray(arrays["split_id"]) == SPLIT_NAMES.index(self.split)
-            # rollout_success deliberately does not participate in this mask.
             selected.extend((shard_id, int(i)) for i in np.flatnonzero(valid))
         return selected
 
@@ -285,7 +282,7 @@ def is_robodex_world_rollout_dataset(root: str | Path) -> bool:
 def _object_identifier(row: dict[str, Any]) -> str:
     value = row.get("object_code") or row.get("object_name")
     if not value:
-        raise KeyError("rollout metadata row has neither object_code nor object_name")
+        raise KeyError("view metadata row has neither object_code nor object_name")
     return str(value)
 
 

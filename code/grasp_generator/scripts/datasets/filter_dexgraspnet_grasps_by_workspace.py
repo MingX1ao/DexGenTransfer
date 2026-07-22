@@ -18,9 +18,7 @@ from grasp_generator.datasets.dexgraspnet import (
 
 CRITERION_NAMES = (
     "finite",
-    "wrist_not_backward",
     "palm_not_upward",
-    "palm_not_negative_y",
 )
 
 
@@ -44,20 +42,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--upward-cone-half-angle-deg",
         type=float,
-        default=30.0,
+        default=80.0,
         help=(
-            "Reject palms inside this cone around world +Z. The default 30-degree "
-            "half-angle gives a 60-degree-wide forbidden upward cone."
-        ),
-    )
-    parser.add_argument(
-        "--negative-y-cone-half-angle-deg",
-        type=float,
-        default=45.0,
-        help=(
-            "Reject palm directions inside this cone around world/object -Y. "
-            "The palm direction is Shadow wrist local -Y; the default 45-degree "
-            "half-angle gives a 90-degree-wide forbidden cone."
+            "Reject palms inside this cone around world +Z. The default 80-degree "
+            "half-angle gives a 160-degree-wide forbidden upward cone."
         ),
     )
     return parser
@@ -86,9 +74,7 @@ def filter_dexgraspnet_grasps(args: argparse.Namespace) -> dict[str, Any]:
     pass_counts = {name: 0 for name in CRITERION_NAMES}
     sequential_counts = {"input": 0, **{name: 0 for name in CRITERION_NAMES}}
     angle_parts: dict[str, list[np.ndarray]] = {
-        "wrist_azimuth_deg": [],
         "palm_up_angle_deg": [],
-        "palm_negative_y_angle_deg": [],
     }
     total_count = 0
     kept_count = 0
@@ -199,38 +185,23 @@ def _evaluate(
     rotation: np.ndarray,
     args: argparse.Namespace,
 ) -> tuple[np.ndarray, dict[str, np.ndarray], dict[str, np.ndarray]]:
-    wrist_direction = _normalize_rows(rotation[:, :, 2])
     palm = _normalize_rows(-rotation[:, :, 1])
-    wrist_azimuth = np.rad2deg(
-        np.arctan2(wrist_direction[:, 1], wrist_direction[:, 0])
-    )
     palm_up_angle = np.rad2deg(
         np.arccos(np.clip(palm[:, 2], -1.0, 1.0))
     )
-    palm_negative_y_angle = np.rad2deg(
-        np.arccos(np.clip(-palm[:, 1], -1.0, 1.0))
-    )
     criteria = {
         "finite": np.all(np.isfinite(rotation), axis=(1, 2)),
-        "wrist_not_backward": wrist_direction[:, 0] >= 0.0,
         "palm_not_upward": palm_up_angle
         >= float(args.upward_cone_half_angle_deg),
-        "palm_not_negative_y": palm_negative_y_angle
-        > float(args.negative_y_cone_half_angle_deg),
     }
     keep = np.logical_and.reduce([criteria[name] for name in CRITERION_NAMES])
     return keep, criteria, {
-        "wrist_azimuth_deg": wrist_azimuth,
         "palm_up_angle_deg": palm_up_angle,
-        "palm_negative_y_angle_deg": palm_negative_y_angle,
     }
 
 
 def _criteria_config(args: argparse.Namespace) -> dict[str, Any]:
-    keys = (
-        "upward_cone_half_angle_deg",
-        "negative_y_cone_half_angle_deg",
-    )
+    keys = ("upward_cone_half_angle_deg",)
     return {key: getattr(args, key) for key in keys}
 
 
@@ -258,8 +229,6 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--max-grasps-per-object must be positive")
     if not 0.0 <= args.upward_cone_half_angle_deg <= 180.0:
         raise ValueError("--upward-cone-half-angle-deg must be in [0, 180]")
-    if not 0.0 <= args.negative_y_cone_half_angle_deg <= 180.0:
-        raise ValueError("--negative-y-cone-half-angle-deg must be in [0, 180]")
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:

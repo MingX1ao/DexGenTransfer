@@ -24,10 +24,7 @@ from grasp_generator.retargeting.mano_model import (
 
 
 SUPPORTED_FORMATS = {
-    "dexgraspnet_robodex_world_rollout_v1",
-    "dexgraspnet_robodex_world_rollout_v2",
-    "dexgraspnet_robodex_world_rollout_v3",
-    "grasp_generator_robodex_world_rollout_packed_v8",
+    "grasp_generator_dexgraspnet_robodex_world_views_packed_v1",
     "grasp_generator_grab_robodex_world_views_packed_v1",
 }
 GRAB_FORMAT = "grasp_generator_grab_robodex_world_views_packed_v1"
@@ -49,18 +46,12 @@ AXIS_COLORS = ((255, 70, 70), (80, 220, 90), (80, 130, 255))
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Export RoboDex rollout samples as world-frame PLY files."
+        description="Export RoboDex static-view samples as world-frame PLY files."
     )
     parser.add_argument("--rollout-root", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--view", choices=(*POINT_VIEWS, "all"), default="all")
     parser.add_argument("--split", choices=(*SPLIT_NAMES, "all"), default="all")
-    parser.add_argument(
-        "--status",
-        choices=("success", "failure", "all"),
-        default="all",
-        help="Filter by rollout result; static-invalid exception rows are always excluded.",
-    )
     parser.add_argument("--num-objects", type=int, default=4)
     parser.add_argument("--grasps-per-object", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
@@ -95,20 +86,17 @@ def export_rollout_ply(args: argparse.Namespace) -> dict[str, Any]:
     dataset_meta = _read_json(rollout_root / "dataset.json")
     dataset_format = str(dataset_meta.get("dataset_format", dataset_meta.get("format", "")))
     if dataset_format not in SUPPORTED_FORMATS:
-        raise ValueError(f"unsupported rollout format: {dataset_format}")
+        raise ValueError(f"unsupported RoboDex view format: {dataset_format}")
     shard_rows = _collect_shard_rows(rollout_root)
     selected = _select_rows(
         shard_rows,
         split=args.split,
-        status=args.status,
         num_objects=args.num_objects,
         grasps_per_object=args.grasps_per_object,
         seed=args.seed,
     )
     views = POINT_VIEWS if args.view == "all" else (args.view,)
     is_grab = dataset_format == GRAB_FORMAT
-    if is_grab and args.status != "all":
-        raise ValueError("GRAB view datasets require --status all because no rollout is executed")
     mano_model = None
     if not args.skip_mano and not is_grab:
         mano_model = ManoModel(
@@ -130,7 +118,7 @@ def export_rollout_ply(args: argparse.Namespace) -> dict[str, Any]:
     records = []
     iterator = tqdm(
         selected,
-        desc="rollout PLY exports",
+        desc="RoboDex view PLY exports",
         unit="sample",
         disable=args.no_progress,
         dynamic_ncols=True,
@@ -157,12 +145,11 @@ def export_rollout_ply(args: argparse.Namespace) -> dict[str, Any]:
         )
 
     manifest = {
-        "rollout_root": rollout_root.as_posix(),
+        "dataset_root": rollout_root.as_posix(),
         "dataset_format": dataset_format,
         "frame": "robodex_world_z_up",
         "view": args.view,
         "split": args.split,
-        "status": args.status,
         "seed": args.seed,
         "mano_exported": not args.skip_mano,
         "shadow_hand_exported": shadow_builder is not None,
@@ -175,14 +162,13 @@ def export_rollout_ply(args: argparse.Namespace) -> dict[str, Any]:
 def _collect_shard_rows(rollout_root: Path) -> list[dict[str, Any]]:
     shard_roots = sorted((rollout_root / "shards").glob("shard_*"))
     if not shard_roots:
-        raise FileNotFoundError(f"no rollout shards found under: {rollout_root / 'shards'}")
+        raise FileNotFoundError(f"no view shards found under: {rollout_root / 'shards'}")
     records = []
     for shard_root in shard_roots:
         metadata_rows = _read_metadata_rows(shard_root / "metadata.jsonl")
         static_valid = _load_required_array(shard_root, "static_data_valid")
-        rollout_success = _load_required_array(shard_root, "rollout_success")
         split_id = _load_required_array(shard_root, "split_id")
-        if not (len(metadata_rows) == len(static_valid) == len(rollout_success) == len(split_id)):
+        if not (len(metadata_rows) == len(static_valid) == len(split_id)):
             raise ValueError(f"metadata/array row count mismatch in {shard_root}")
         shard_id = int(shard_root.name.removeprefix("shard_"))
         for row_index, row in enumerate(metadata_rows):
@@ -193,23 +179,18 @@ def _collect_shard_rows(rollout_root: Path) -> list[dict[str, Any]]:
                     "row_index": row_index,
                     "metadata": row,
                     "static_valid": bool(static_valid[row_index]),
-                    "rollout_success": bool(rollout_success[row_index]),
                     "split_id": int(split_id[row_index]),
                 }
             )
     return records
 
 
-def _select_rows(records, *, split, status, num_objects, grasps_per_object, seed):
+def _select_rows(records, *, split, num_objects, grasps_per_object, seed):
     candidates = []
     for record in records:
         if not record["static_valid"]:
             continue
         if split != "all" and record["split_id"] != SPLIT_NAMES.index(split):
-            continue
-        if status == "success" and not record["rollout_success"]:
-            continue
-        if status == "failure" and record["rollout_success"]:
             continue
         candidates.append(record)
     by_object = defaultdict(list)
@@ -250,7 +231,6 @@ def _load_arrays(shard_root: Path) -> dict[str, np.ndarray]:
         "hand_joint_positions",
         "grasp_index",
         "split_id",
-        "rollout_success",
     )
     keys += tuple(
         f"{prefix}_{view}{suffix}"
@@ -392,11 +372,6 @@ def _export_sample(
         "object_code": str(row.get("object_code") or row.get("object_name", "")),
         "grasp_index": grasp_index,
         "split": _split_name(int(arrays["split_id"][row_index])),
-        "rollout_success": bool(arrays["rollout_success"][row_index]),
-        "ik_success": row.get("ik_success"),
-        "ik_position_error_m": row.get("ik_position_error_m"),
-        "ik_rotation_error_deg": row.get("ik_rotation_error_deg"),
-        "terminated_early": row.get("terminated_early"),
         "frame": "robodex_world_z_up",
         "shadow_hand_file": (
             None
@@ -536,13 +511,13 @@ def _solid_colors(count, color):
 def _load_required_array(shard_root, key):
     path = shard_root / "arrays" / f"{key}.npy"
     if not path.is_file():
-        raise FileNotFoundError(f"missing rollout array: {path}")
+        raise FileNotFoundError(f"missing view array: {path}")
     return np.load(path, mmap_mode="r")
 
 
 def _read_metadata_rows(path):
     if not path.is_file():
-        raise FileNotFoundError(f"missing rollout metadata: {path}")
+        raise FileNotFoundError(f"missing view metadata: {path}")
     with path.open("r", encoding="utf-8") as handle:
         return [json.loads(line) for line in handle if line.strip()]
 
