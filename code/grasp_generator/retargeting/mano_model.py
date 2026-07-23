@@ -128,10 +128,16 @@ def create_mano_model_quietly(**kwargs: Any) -> Any:
         return smplx.MANO(**kwargs)
 
 
-def flat_hand_mean_from_contract(payload: dict[str, Any]) -> bool:
+def flat_hand_mean_from_contract(
+    payload: dict[str, Any], *, default: bool = False
+) -> bool:
+    if not isinstance(default, bool):
+        raise TypeError("default flat_hand_mean must be boolean")
     contract = payload.get("mano_contract")
-    if not isinstance(contract, dict) or "flat_hand_mean" not in contract:
-        raise KeyError("checkpoint does not store mano_contract.flat_hand_mean")
+    if contract is None:
+        return default
+    if not isinstance(contract, dict):
+        raise TypeError("checkpoint mano_contract must be a mapping")
     expected = {
         "pose_dimension": 45,
         "pose_representation": "full_joint_axis_angle",
@@ -143,7 +149,7 @@ def flat_hand_mean_from_contract(payload: dict[str, Any]) -> bool:
                 f"unsupported mano_contract.{key}: {contract.get(key)!r}; "
                 f"expected {expected_value!r}"
             )
-    value = contract["flat_hand_mean"]
+    value = contract.get("flat_hand_mean", default)
     if not isinstance(value, bool):
         raise TypeError("mano_contract.flat_hand_mean must be boolean")
     return value

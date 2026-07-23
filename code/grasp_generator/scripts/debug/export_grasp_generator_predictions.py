@@ -140,8 +140,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--refinement-steps", type=int, default=10)
-    parser.add_argument("--refinement-learning-rate", type=float, default=5e-3)
-    parser.add_argument("--refinement-contact-normal-weight", type=float, default=1e-3)
+    parser.add_argument("--refinement-learning-rate", type=float, default=1e-2)
+    parser.add_argument("--refinement-contact-normal-weight", type=float, default=1e-2)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
