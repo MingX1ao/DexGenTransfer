@@ -639,11 +639,6 @@ def _export_one_sample(
                 refined = contact_refiner.refine(
                     object_points=contact_points_export,
                     contact_scores=contact_scores,
-                    object_camera_position=(
-                        _sample_numpy(sample, "view_origin_world")
-                        if is_world
-                        else object_t_camera[:3, 3]
-                    ),
                     sdf_object_points=sdf_points_export,
                     seed_trans=retargeted.robot_trans,
                     seed_global_orient=retargeted.robot_global_orient,

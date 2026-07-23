@@ -304,32 +304,37 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
 
 Omit `--contact-checkpoint` and `--hand-type` for MANO-only prediction export.
 
-## GT Contact Refinement
+## GT Robot Force Closure
 
 Use this exporter to tune robot-hand refinement without grasp-generator or
-contact-head prediction. It starts from GT MANO and optimizes against the
-packed GT contact map.
+contact-head prediction. It retargets GT MANO once, then directly optimizes the
+robot wrist and joints against the full object surface using force closure. GT
+contact maps are not loaded or used.
 
 Fixed sample:
 
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.export_gt_contact_refinement \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
+  --packed-root outputs/anygrasp_sapien/dexgraspnet_robodex_rollout \
   --mano-asset-root data/HandsAndObejects/mano \
   --output-dir outputs/grasp_generator/gt_contact_refinement_debug \
-  --split val \
-  --sample-index 0 \
-  --retarget-landmark-fit-steps 75 \
-  --refinement-steps 10 \
-  --refinement-learning-rate 1e-2 \
-  --refinement-top-contact-points 128 \
-  --refinement-contact-weight 5.0 \
-  --refinement-contact-normal-weight 1e-2 \
-  --refinement-seed-weight 1.0 \
-  --refinement-wrist-weight 2.0 \
-  --refinement-penetration-weight 200.0 \
-  --optimization-device cpu \
+  --split all \
+  --retarget-landmark-fit-steps 50 \
+  --force-closure-steps 20 \
+  --force-closure-learning-rate 2e-2 \
+  --force-closure-num-object-points 1024 \
+  --force-closure-surface-samples-per-geometry 64 \
+  --force-closure-num-contact-points 32 \
+  --force-closure-contact-weight 1.0 \
+  --force-closure-qfc-weight 1.0 \
+  --force-closure-balance-weight 0.25 \
+  --force-closure-coverage-weight 0.25 \
+  --force-closure-joint-reg-weight 1e-2 \
+  --force-closure-transl-reg-weight 10.0 \
+  --force-closure-orient-reg-weight 1.0 \
+  --optimization-device cuda:0 \
+  --num-objects 4 --grasps-per-object 1 --seed 0 \
   --overwrite
 ```
 
@@ -344,14 +349,15 @@ Each sample directory contains:
 
 ```text
 gt_mano_<frame>.ply
-gt_contact_map_partial_scene_<frame>.ply
+object_surface_<frame>.ply
 retargeted_robot_hand_<frame>.ply
-refined_robot_hand_<frame>.ply
+force_closure_robot_hand_<frame>.ply
 metadata.json
 ```
 
-`metadata.json` stores the retargeting error, initial and refined robot poses,
-refinement configuration, loss history, and penetration metrics.
+`metadata.json` stores the initial and optimized robot poses, QFC margin,
+wrench balance, contact regions, contact distances, and optimization history.
+This temporary force-closure path does not yet include a penetration penalty.
 
 ## Conventions
 

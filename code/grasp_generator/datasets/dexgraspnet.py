@@ -37,6 +37,28 @@ JOINT_NAMES = (
     "robot0:THJ0",
 )
 
+DEXGRASPNET_Y_UP_TO_Z = np.asarray(
+    [
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 1.0, 0.0],
+    ],
+    dtype=np.float32,
+)
+DEXGRASPNET_Z_UP_IDENTITY = np.eye(3, dtype=np.float32)
+
+
+def dexgraspnet_up_alignment(object_code: str) -> np.ndarray:
+    """Map a source-specific DexGraspNet up axis onto world +Z."""
+    prefix = str(object_code).partition("-")[0]
+    if prefix == "core":
+        return DEXGRASPNET_Y_UP_TO_Z
+    if prefix in {"sem", "mujoco", "ddg"}:
+        return DEXGRASPNET_Z_UP_IDENTITY
+    raise ValueError(
+        f"unknown DexGraspNet object prefix {prefix!r}; inspect its up axis first"
+    )
+
 
 @dataclass(frozen=True)
 class DexGraspNetRoots:

@@ -11,14 +11,10 @@ from scipy.spatial.transform import Rotation
 import torch
 from tqdm import tqdm
 
-from anygrasp_sapien.refinement.contact_refiner import (
-    ContactRefinementConfig,
-    ContactRefiner,
-)
 from grasp_generator.datasets import PackedDexGraspNetManoDataset
 from grasp_generator.datasets.ply import (
     write_colored_mesh_ply,
-    write_colored_point_cloud_ply,
+    write_point_cloud_ply,
 )
 from grasp_generator.datasets.robodex_world_rollout_dataset import (
     RoboDexWorldRolloutDataset,
@@ -34,6 +30,10 @@ from grasp_generator.retargeting.mano_model import (
     ManoModelConfig,
     mano_contract_from_dataset_metadata,
 )
+from grasp_generator.mano_data_generation.force_closure import (
+    RobotForceClosureRefineConfig,
+    RobotForceClosureRefiner,
+)
 from grasp_generator.scripts.debug.sample_selection import (
     dataset_row_indices,
     read_metadata_rows,
@@ -42,6 +42,7 @@ from grasp_generator.scripts.debug.sample_selection import (
 
 
 GT_MANO_COLOR = (80, 170, 255)
+OBJECT_COLOR = (180, 180, 180)
 RETARGETED_HAND_COLOR = (230, 90, 45)
 REFINED_HAND_COLOR = (170, 70, 230)
 
@@ -49,8 +50,8 @@ REFINED_HAND_COLOR = (170, 70, 230)
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Retarget GT MANO grasps and refine the robot hand directly with "
-            "packed GT contact maps."
+            "Retarget GT MANO grasps, then directly optimize the robot hand "
+            "with a force-closure objective."
         )
     )
     parser.add_argument("--packed-root", type=Path, required=True)
@@ -58,7 +59,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--segmentation-cache-root",
         type=Path,
         default=None,
-        help="Optional segmented object cloud whose source indices remap GT contact.",
+        help="Optional segmented object cloud used for debug visualization.",
     )
     parser.add_argument(
         "--mano-asset-root",
@@ -99,22 +100,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--retarget-landmark-fit-steps", type=int, default=75)
 
-    parser.add_argument("--refinement-steps", type=int, default=10)
-    parser.add_argument("--refinement-learning-rate", type=float, default=1e-2)
-    parser.add_argument("--refinement-top-contact-points", type=int, default=128)
-    parser.add_argument("--refinement-contact-weight", type=float, default=5.0)
-    parser.add_argument("--refinement-contact-normal-weight", type=float, default=1e-2)
-    parser.add_argument("--refinement-seed-weight", type=float, default=1.0)
-    parser.add_argument("--refinement-joint-limit-weight", type=float, default=5.0)
-    parser.add_argument("--refinement-wrist-weight", type=float, default=2.0)
-    parser.add_argument("--refinement-penetration-weight", type=float, default=200.0)
-    parser.add_argument("--refinement-penetration-margin-m", type=float, default=4e-3)
-    parser.add_argument("--refinement-sdf-normal-neighbors", type=int, default=16)
+    parser.add_argument("--force-closure-steps", type=int, default=20)
+    parser.add_argument("--force-closure-learning-rate", type=float, default=2e-2)
+    parser.add_argument("--force-closure-num-object-points", type=int, default=1024)
     parser.add_argument(
-        "--refinement-collision-samples-per-geometry", type=int, default=64
+        "--force-closure-surface-samples-per-geometry", type=int, default=64
     )
-    parser.add_argument("--refinement-max-wrist-translation-m", type=float, default=0.04)
-    parser.add_argument("--refinement-max-wrist-rotvec-rad", type=float, default=0.35)
+    parser.add_argument("--force-closure-num-contact-points", type=int, default=32)
+    parser.add_argument("--force-closure-contact-threshold-m", type=float, default=1e-2)
+    parser.add_argument("--force-closure-contact-temperature-m", type=float, default=2e-2)
+    parser.add_argument("--force-closure-min-contact-regions", type=int, default=3)
+    parser.add_argument("--force-closure-contact-region-grid-m", type=float, default=3e-2)
+    parser.add_argument("--force-closure-mu", type=float, default=0.8)
+    parser.add_argument("--force-closure-cone-edges", type=int, default=8)
+    parser.add_argument("--force-closure-min-qfc-margin", type=float, default=1e-4)
+    parser.add_argument("--force-closure-contact-weight", type=float, default=1.0)
+    parser.add_argument("--force-closure-qfc-weight", type=float, default=1.0)
+    parser.add_argument("--force-closure-balance-weight", type=float, default=0.25)
+    parser.add_argument("--force-closure-coverage-weight", type=float, default=0.25)
+    parser.add_argument("--force-closure-joint-reg-weight", type=float, default=1e-2)
+    parser.add_argument("--force-closure-transl-reg-weight", type=float, default=10.0)
+    parser.add_argument("--force-closure-orient-reg-weight", type=float, default=1.0)
+    parser.add_argument("--force-closure-max-wrist-translation-m", type=float, default=0.04)
+    parser.add_argument("--force-closure-max-wrist-rotvec-rad", type=float, default=0.35)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
     return parser
@@ -137,7 +145,7 @@ def export_gt_contact_refinement(args: argparse.Namespace) -> dict[str, Any]:
     dataset_kwargs: dict[str, Any] = {
         "include_metadata": True,
         "include_debug_fields": True,
-        "include_contact_fields": True,
+        "include_contact_fields": False,
         "split": None if args.split == "all" else args.split,
     }
     if args.segmentation_cache_root is not None:
@@ -170,16 +178,16 @@ def export_gt_contact_refinement(args: argparse.Namespace) -> dict[str, Any]:
     )
     if hand_exporter is None:
         raise RuntimeError("a robot hand type is required")
-    refinement_config = _refinement_config(args)
-    contact_refiner = ContactRefiner(
+    force_closure_config = _force_closure_config(args)
+    force_closure_refiner = RobotForceClosureRefiner(
         robot_spec=hand_exporter.robot_spec,
-        config=refinement_config,
+        config=force_closure_config,
     )
 
     records = []
     iterator = tqdm(
         selected,
-        desc="GT contact refinement exports",
+        desc="GT force-closure refinement exports",
         unit="sample",
         disable=args.no_progress,
     )
@@ -189,10 +197,9 @@ def export_gt_contact_refinement(args: argparse.Namespace) -> dict[str, Any]:
             _export_one_sample(
                 sample=sample,
                 sample_index=sample_index,
-                dataset=dataset,
                 mano_model=mano_model,
                 hand_exporter=hand_exporter,
-                contact_refiner=contact_refiner,
+                force_closure_refiner=force_closure_refiner,
                 output_dir=output_dir / _sample_dir_name(sample_index, sample),
             )
         )
@@ -210,7 +217,7 @@ def export_gt_contact_refinement(args: argparse.Namespace) -> dict[str, Any]:
         "hand_type": args.hand_type,
         "mano_flat_hand_mean": mano_flat_hand_mean,
         "retarget_landmark_fit_steps": int(args.retarget_landmark_fit_steps),
-        "refinement_config": refinement_config.__dict__,
+        "force_closure_config": force_closure_config.__dict__,
         "seed": int(args.seed),
         "records": records,
     }
@@ -236,26 +243,32 @@ def _selected_indices(dataset: Any, args: argparse.Namespace) -> list[int]:
     )
 
 
-def _refinement_config(args: argparse.Namespace) -> ContactRefinementConfig:
-    return ContactRefinementConfig(
-        steps=int(args.refinement_steps),
-        learning_rate=float(args.refinement_learning_rate),
-        top_contact_points=int(args.refinement_top_contact_points),
-        contact_weight=float(args.refinement_contact_weight),
-        contact_normal_weight=float(args.refinement_contact_normal_weight),
-        seed_weight=float(args.refinement_seed_weight),
-        joint_limit_weight=float(args.refinement_joint_limit_weight),
-        wrist_weight=float(args.refinement_wrist_weight),
-        penetration_weight=float(args.refinement_penetration_weight),
-        penetration_margin_m=float(args.refinement_penetration_margin_m),
-        sdf_normal_neighbors=int(args.refinement_sdf_normal_neighbors),
-        collision_surface_samples_per_geometry=int(
-            args.refinement_collision_samples_per_geometry
-        ),
-        max_wrist_translation_m=float(args.refinement_max_wrist_translation_m),
-        max_wrist_rotvec_rad=float(args.refinement_max_wrist_rotvec_rad),
+def _force_closure_config(args: argparse.Namespace) -> RobotForceClosureRefineConfig:
+    return RobotForceClosureRefineConfig(
         device=str(args.optimization_device),
-        record_history=True,
+        num_object_points=int(args.force_closure_num_object_points),
+        surface_samples_per_geometry=int(
+            args.force_closure_surface_samples_per_geometry
+        ),
+        num_contact_points=int(args.force_closure_num_contact_points),
+        contact_distance_threshold_m=float(args.force_closure_contact_threshold_m),
+        contact_temperature_m=float(args.force_closure_contact_temperature_m),
+        min_contact_regions=int(args.force_closure_min_contact_regions),
+        contact_region_grid_m=float(args.force_closure_contact_region_grid_m),
+        steps=int(args.force_closure_steps),
+        learning_rate=float(args.force_closure_learning_rate),
+        mu=float(args.force_closure_mu),
+        cone_edges=int(args.force_closure_cone_edges),
+        min_qfc_margin=float(args.force_closure_min_qfc_margin),
+        contact_weight=float(args.force_closure_contact_weight),
+        qfc_weight=float(args.force_closure_qfc_weight),
+        balance_weight=float(args.force_closure_balance_weight),
+        coverage_weight=float(args.force_closure_coverage_weight),
+        joint_reg_weight=float(args.force_closure_joint_reg_weight),
+        transl_reg_weight=float(args.force_closure_transl_reg_weight),
+        orient_reg_weight=float(args.force_closure_orient_reg_weight),
+        max_wrist_translation_m=float(args.force_closure_max_wrist_translation_m),
+        max_wrist_rotvec_rad=float(args.force_closure_max_wrist_rotvec_rad),
     )
 
 
@@ -263,10 +276,9 @@ def _export_one_sample(
     *,
     sample: dict[str, Any],
     sample_index: int,
-    dataset: Any,
     mano_model: ManoModel,
     hand_exporter: Any,
-    contact_refiner: ContactRefiner,
+    force_closure_refiner: RobotForceClosureRefiner,
     output_dir: Path,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True)
@@ -275,31 +287,22 @@ def _export_one_sample(
         frame = "world"
         object_t_camera = np.eye(4, dtype=np.float32)
         gripper_t_object = np.eye(4, dtype=np.float32)
-        contact_points = _sample_numpy(sample, "partial_points")
-        sdf_points = _sample_numpy(sample, "full_points_world")
+        object_surface_points = _sample_numpy(sample, "gt_object_partial_points_world")
+        object_points_source = "gt_object_partial_points_world"
         wrist_translation = _sample_numpy(sample, "wrist_translation_world")
         global_orient = _sample_numpy(sample, "mano_orient_world")
-        camera_position = _sample_numpy(sample, "view_origin_world")
     else:
         frame = "object"
         object_t_camera = _sample_numpy(sample, "object_T_camera")
         gripper_t_object = _invert_transform(object_t_camera)
-        contact_points_camera = _legacy_contact_points_camera(sample, dataset)
-        contact_points = _transform_points(object_t_camera, contact_points_camera)
-        sdf_points = _sample_numpy(sample, "full_points_object")
+        object_surface_points = _sample_numpy(sample, "full_points_object")
+        object_points_source = "full_points_object"
         wrist_translation = _sample_numpy(sample, "wrist_translation_raw")
         global_orient = _mano_orient_camera_to_object(
             object_t_camera,
             _sample_numpy(sample, "mano_orient_raw"),
         )
-        camera_position = object_t_camera[:3, 3]
 
-    contact_target = _sample_numpy(sample, "contact_target").reshape(-1)
-    if contact_points.shape[0] != contact_target.shape[0]:
-        raise ValueError(
-            "GT contact map and partial scene point count differ: "
-            f"points={contact_points.shape[0]}, contact={contact_target.shape[0]}"
-        )
     hand_pose = _sample_numpy(sample, "hand_pose_raw")
     betas = _sample_numpy(sample, "mano_betas")
     mano_translation = _mano_translation_for_wrist(
@@ -329,30 +332,27 @@ def _export_one_sample(
         gripper_t_object=gripper_t_object,
     )
     with torch.enable_grad():
-        refined = contact_refiner.refine(
-            object_points=contact_points,
-            contact_scores=contact_target,
-            object_camera_position=camera_position,
-            sdf_object_points=sdf_points,
+        refined = force_closure_refiner.refine(
+            object_points=object_surface_points,
             seed_trans=retargeted.robot_trans,
             seed_global_orient=retargeted.robot_global_orient,
             seed_joints=retargeted.robot_joints,
         )
 
     gt_mano_path = output_dir / f"gt_mano_{frame}.ply"
-    gt_contact_path = output_dir / f"gt_contact_map_partial_scene_{frame}.ply"
+    object_surface_path = output_dir / f"force_closure_object_points_{frame}.ply"
     retargeted_path = output_dir / f"retargeted_robot_hand_{frame}.ply"
-    refined_path = output_dir / f"refined_robot_hand_{frame}.ply"
+    refined_path = output_dir / f"force_closure_robot_hand_{frame}.ply"
     write_colored_mesh_ply(
         gt_mano_path,
         mano_vertices,
         mano_model.faces,
         _solid_colors(mano_vertices.shape[0], GT_MANO_COLOR),
     )
-    write_colored_point_cloud_ply(
-        gt_contact_path,
-        contact_points,
-        _heatmap_colors(contact_target),
+    write_point_cloud_ply(
+        object_surface_path,
+        object_surface_points,
+        rgb=OBJECT_COLOR,
     )
     _write_robot_hand_ply(
         hand_exporter,
@@ -380,14 +380,14 @@ def _export_one_sample(
         "object_code": str(sample["object_code"]),
         "grasp_index": int(sample["grasp_index"]),
         "frame": frame,
+        "force_closure_object_points_source": object_points_source,
+        "force_closure_object_points_count": int(object_surface_points.shape[0]),
         "ply_files": {
             "gt_mano": gt_mano_path.as_posix(),
-            "gt_contact_map_partial_scene": gt_contact_path.as_posix(),
+            "force_closure_object_points": object_surface_path.as_posix(),
             "retargeted_robot_hand": retargeted_path.as_posix(),
-            "refined_robot_hand": refined_path.as_posix(),
+            "force_closure_robot_hand": refined_path.as_posix(),
         },
-        "gt_contact_min": float(contact_target.min()),
-        "gt_contact_max": float(contact_target.max()),
         "retarget_fit_error": dict(retargeted.fit_error),
         "robot_joint_names": list(retargeted.robot_joint_names),
         "retargeted_robot_pose": {
@@ -395,23 +395,16 @@ def _export_one_sample(
             "global_orient": retargeted.robot_global_orient.tolist(),
             "joints": retargeted.robot_joints.tolist(),
         },
-        "refined_robot_pose": {
+        "force_closure_robot_pose": {
             "trans": refined.robot_trans.tolist(),
             "global_orient": refined.robot_global_orient.tolist(),
             "joints": refined.robot_joints.tolist(),
         },
-        "refinement_history": refined.history,
-        "refinement_metadata": refined.metadata,
+        "force_closure_history": refined.history,
+        "force_closure_metadata": refined.metadata,
     }
     _write_json(output_dir / "metadata.json", metadata)
     return metadata
-
-
-def _legacy_contact_points_camera(sample: dict[str, Any], dataset: Any) -> np.ndarray:
-    if dataset.segmentation_cache_root is None:
-        return _sample_numpy(sample, "partial_points_raw")
-    points = _sample_numpy(sample, "partial_points")
-    return dataset.normalizer.denormalize_points(points)
 
 
 def _mano_translation_for_wrist(
@@ -508,15 +501,6 @@ def _sample_dir_name(sample_index: int, sample: dict[str, Any]) -> str:
 
 def _solid_colors(count: int, color: tuple[int, int, int]) -> np.ndarray:
     return np.repeat(np.asarray(color, dtype=np.uint8)[None, :], count, axis=0)
-
-
-def _heatmap_colors(values: np.ndarray) -> np.ndarray:
-    values = np.clip(np.asarray(values, dtype=np.float32).reshape(-1), 0.0, 1.0)
-    colors = np.empty((values.shape[0], 3), dtype=np.uint8)
-    colors[:, 0] = np.rint(255.0 * values).astype(np.uint8)
-    colors[:, 1] = np.rint(90.0 * (1.0 - values)).astype(np.uint8)
-    colors[:, 2] = np.rint(255.0 * (1.0 - values)).astype(np.uint8)
-    return colors
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:

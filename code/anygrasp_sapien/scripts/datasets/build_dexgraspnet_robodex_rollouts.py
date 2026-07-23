@@ -23,6 +23,7 @@ from anygrasp_sapien.perception.rollout_points import (
 from anygrasp_sapien.simulation.robodex_env import add_robodex_to_path, make_grasping_env
 from grasp_generator.datasets.dexgraspnet import (
     DexGraspNetRoots,
+    dexgraspnet_up_alignment,
     load_grasp_entries,
     load_obj_mesh,
     mesh_path_for_object,
@@ -93,7 +94,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--approach-azimuth-half-range-deg",
         type=float,
-        default=35.0,
+        default=15.0,
         help="Half-width of the reachable world-XY approach sector.",
     )
     parser.add_argument(
@@ -119,7 +120,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--shard-id", type=int, default=None)
     parser.add_argument("--shard-count", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--max-samples", type=int, default=None)
+    parser.add_argument(
+        "--num-objects",
+        type=int,
+        default=None,
+        help="Randomly select this many distinct objects before sharding.",
+    )
+    parser.add_argument(
+        "--grasps-per-object",
+        type=int,
+        default=None,
+        help="Randomly select this many grasps per selected object.",
+    )
     parser.add_argument("--num-points", type=int, default=8192)
     parser.add_argument("--object-num-points", type=int, default=2048)
     parser.add_argument("--full-num-points", type=int, default=2048)
@@ -146,6 +158,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    _validate_selection_args(args)
     if args.shard_id is None:
         launch_workers(args)
     else:
@@ -390,6 +403,10 @@ def build_dexgraspnet_shard(args: argparse.Namespace) -> None:
             "force_closure_skipped": True,
         },
         "world_frame": "robodex_world_z_up",
+        "dexgraspnet_source_up_alignment": {
+            "core-*": "+Y to +Z via Rx(+90 deg)",
+            "sem-*, mujoco-*, ddg-*": "source +Z remains world +Z",
+        },
         "approach_alignment": _approach_alignment_config(args),
         "pointcloud_views": list(POINT_VIEWS),
         "num_points": args.num_points,
@@ -424,7 +441,7 @@ def build_grab_shard(args: argparse.Namespace) -> None:
     if summary.get("format") != "grab_mano_approach_pregrasp_grasp_lift_v6":
         raise ValueError(f"unsupported GRAB dataset format: {summary.get('format')}")
 
-    all_specs = _load_grab_specs(dataset_root, args.max_samples)
+    all_specs = _load_grab_specs(dataset_root, args)
     specs = [spec for spec in all_specs if spec[0] % args.shard_count == args.shard_id]
     specs.sort(key=lambda spec: (str(spec[3]["object_name"]), spec[0]))
     shard_root = args.output_root.expanduser().resolve() / "shards" / f"shard_{args.shard_id:03d}"
@@ -790,11 +807,17 @@ def _prepare_dexgraspnet_scene(
     scaled_vertices = np.asarray(object_vertices, np.float32) * np.float32(
         target.scale
     )
+    source_alignment = dexgraspnet_up_alignment(target.object_code)
+    up_aligned_vertices = scaled_vertices @ source_alignment.T
     object_center = (
-        scaled_vertices.min(axis=0) + scaled_vertices.max(axis=0)
+        up_aligned_vertices.min(axis=0) + up_aligned_vertices.max(axis=0)
     ) * np.float32(0.5)
+    up_aligned_wrist = (
+        np.asarray(target.wrist_translation, np.float32)
+        @ source_alignment.T
+    )
     approach_direction = object_center - np.asarray(
-        target.wrist_translation, np.float32
+        up_aligned_wrist, np.float32
     )
     alignment = _sample_approach_alignment(
         approach_direction,
@@ -805,7 +828,7 @@ def _prepare_dexgraspnet_scene(
         approach_azimuth_half_range_degrees=approach_azimuth_half_range_degrees,
         min_approach_xy_m=min_approach_xy_m,
     )
-    world_object_rotation = alignment["rotation"]
+    world_object_rotation = alignment["rotation"] @ source_alignment
     rotated_vertices = scaled_vertices @ world_object_rotation.T
     world_object_translation = np.asarray(
         [0.0, 0.0, -float(rotated_vertices[:, 2].min())], np.float32
@@ -1162,31 +1185,104 @@ def _compute_contact_maps(points, point_semantic, mano_surface_tree, *, sigma_m,
 def _load_specs(args, roots):
     root = args.filter_root.expanduser().resolve(); codes = json.loads((root / "object_codes.json").read_text())["object_codes"]; oi = np.load(root / "kept_object_indices.npy"); gi = np.load(root / "kept_grasp_indices.npy")
     lengths = [len(load_grasp_entries(roots.grasp_root / f"{code}.npy")) for code in codes]; offsets = np.cumsum([0, *lengths[:-1]], dtype=np.int64)
-    count = len(oi) if args.max_samples is None else min(len(oi), int(args.max_samples))
-    return [(row, int(oi[row]), int(gi[row]), int(offsets[int(oi[row])] + gi[row])) for row in range(count)], codes
+    rows = _select_rows_by_object(
+        oi,
+        num_objects=args.num_objects,
+        grasps_per_object=args.grasps_per_object,
+        seed=int(args.seed),
+    )
+    return [(row, int(oi[row]), int(gi[row]), int(offsets[int(oi[row])] + gi[row])) for row in rows], codes
 
 
-def _load_grab_specs(dataset_root: Path, max_samples: int | None):
+def _load_grab_specs(dataset_root: Path, args):
     rows = [
         json.loads(line)
         for line in (dataset_root / "metadata.jsonl").read_text().splitlines()
         if line.strip()
     ]
     rows = [row for row in rows if str(row.get("active_hand")) == "right"]
-    if max_samples is not None:
-        rows = rows[: int(max_samples)]
     object_names = sorted({str(row["object_name"]) for row in rows})
     object_indices = {name: index for index, name in enumerate(object_names)}
     grasp_counts: dict[str, int] = {}
-    specs = []
+    all_specs = []
     for source_index, row in enumerate(rows):
         object_name = str(row["object_name"])
         grasp_index = grasp_counts.get(object_name, 0)
         grasp_counts[object_name] = grasp_index + 1
-        specs.append(
+        all_specs.append(
             (source_index, object_indices[object_name], grasp_index, row)
         )
-    return specs
+    selected_rows = _select_rows_by_object(
+        np.asarray([spec[1] for spec in all_specs], dtype=np.int64),
+        num_objects=args.num_objects,
+        grasps_per_object=args.grasps_per_object,
+        seed=int(args.seed),
+    )
+    return [all_specs[index] for index in selected_rows]
+
+
+def _validate_selection_args(args) -> None:
+    provided = (args.num_objects is not None, args.grasps_per_object is not None)
+    if provided[0] != provided[1]:
+        raise ValueError("--num-objects and --grasps-per-object must be used together")
+    if args.num_objects is not None and int(args.num_objects) <= 0:
+        raise ValueError("--num-objects must be positive")
+    if args.grasps_per_object is not None and int(args.grasps_per_object) <= 0:
+        raise ValueError("--grasps-per-object must be positive")
+
+
+def _select_rows_by_object(
+    object_indices: np.ndarray,
+    *,
+    num_objects: int | None,
+    grasps_per_object: int | None,
+    seed: int,
+) -> list[int]:
+    object_indices = np.asarray(object_indices, dtype=np.int64).reshape(-1)
+    if num_objects is None and grasps_per_object is None:
+        return list(range(object_indices.shape[0]))
+    if num_objects is None or grasps_per_object is None:
+        raise ValueError("num_objects and grasps_per_object must be provided together")
+
+    order = np.argsort(object_indices, kind="stable")
+    sorted_objects = object_indices[order]
+    unique_objects, starts, counts = np.unique(
+        sorted_objects,
+        return_index=True,
+        return_counts=True,
+    )
+    eligible = unique_objects[counts >= int(grasps_per_object)]
+    if eligible.shape[0] < int(num_objects):
+        raise ValueError(
+            f"requested {num_objects} objects with {grasps_per_object} grasps each, "
+            f"but only {eligible.shape[0]} objects have enough grasps"
+        )
+
+    ranges = {
+        int(object_index): order[int(start) : int(start + count)]
+        for object_index, start, count in zip(
+            unique_objects,
+            starts,
+            counts,
+            strict=True,
+        )
+    }
+    rng = np.random.default_rng(seed)
+    selected_objects = rng.choice(
+        eligible,
+        size=int(num_objects),
+        replace=False,
+    )
+    selected_rows: list[int] = []
+    for object_index in selected_objects:
+        rows = ranges[int(object_index)]
+        chosen = rng.choice(
+            rows,
+            size=int(grasps_per_object),
+            replace=False,
+        )
+        selected_rows.extend(int(row) for row in chosen)
+    return selected_rows
 
 
 def _extract_grab_mesh(grab_root: Path, member: str, cache_root: Path) -> Path:
@@ -1280,6 +1376,10 @@ def write_dataset_manifest(args, shard_count):
         },
         "coordinate_contract": {
             "physical_frame": "robodex_world_z_up",
+            "dexgraspnet_source_up_alignment": {
+                "core-*": "+Y to +Z via Rx(+90 deg)",
+                "sem-*, mujoco-*, ddg-*": "source +Z remains world +Z",
+            },
             "length_unit": "meter",
             "stored_points_normalized": False,
             "stored_targets_normalized": False,
@@ -1291,6 +1391,11 @@ def write_dataset_manifest(args, shard_count):
         "shard_offsets_array": "shard_offsets.npy",
         "num_samples": sum(row["num_samples"] for row in shards),
         "num_static_valid": sum(row.get("num_static_valid", 0) for row in shards),
+        "selection": {
+            "num_objects": args.num_objects,
+            "grasps_per_object": args.grasps_per_object,
+            "seed": int(args.seed),
+        },
         "split_names": ["train", "val"],
         "split_source_root": args.split_source_root.expanduser().resolve().as_posix(),
         "pointcloud_views": list(POINT_VIEWS),
@@ -1372,6 +1477,11 @@ def _write_grab_dataset_manifest(args, shard_count):
         "shard_offsets_array": "shard_offsets.npy",
         "num_samples": sum(row["num_samples"] for row in shards),
         "num_static_valid": sum(row.get("num_static_valid", 0) for row in shards),
+        "selection": {
+            "num_objects": args.num_objects,
+            "grasps_per_object": args.grasps_per_object,
+            "seed": int(args.seed),
+        },
         "split_names": ["train", "val"],
         "split_contract": "deterministic subject-level 90/10 split",
         "pointcloud_views": list(POINT_VIEWS),

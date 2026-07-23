@@ -70,7 +70,6 @@ class ContactRefiner:
         *,
         object_points: np.ndarray,
         contact_scores: np.ndarray,
-        object_camera_position: np.ndarray | None = None,
         sdf_object_points: np.ndarray | None = None,
         seed_trans: np.ndarray,
         seed_global_orient: np.ndarray,
@@ -90,15 +89,9 @@ class ContactRefiner:
             dtype=torch.float32,
             device=self.device,
         )
-        camera_position = _optional_point_tensor(
-            object_camera_position,
-            device=self.device,
-            name="object_camera_position",
-        )
         contact_surface_normals = _estimate_outward_normals(
             contact_surface_points,
             neighbors=int(self.config.sdf_normal_neighbors),
-            camera_position=camera_position,
         )
         point_normals = contact_surface_normals[
             torch.as_tensor(selected_indices, dtype=torch.long, device=self.device)
@@ -285,8 +278,7 @@ class ContactRefiner:
                 ),
                 "hand_contact_links": list(self.hand_model.spec.contact_links),
                 "contact_normal_orientation": (
-                    "object normals face the camera; matched hand outward normals "
-                    "are optimized toward the opposite direction"
+                    "object normals point away from the point-cloud centroid"
                 ),
                 "contact_score_min": float(scores_np.min()) if scores_np.size else 0.0,
                 "contact_score_max": float(scores_np.max()) if scores_np.size else 0.0,
@@ -369,25 +361,10 @@ def _validate_sdf_points(object_points: np.ndarray) -> np.ndarray:
     return points
 
 
-def _optional_point_tensor(
-    point: np.ndarray | None,
-    *,
-    device: torch.device,
-    name: str,
-) -> torch.Tensor | None:
-    if point is None:
-        return None
-    point_np = np.asarray(point, dtype=np.float32)
-    if point_np.shape != (3,) or not np.all(np.isfinite(point_np)):
-        raise ValueError(f"{name} must contain three finite values, got {point_np}")
-    return torch.as_tensor(point_np, dtype=torch.float32, device=device)
-
-
 def _estimate_outward_normals(
     points: torch.Tensor,
     *,
     neighbors: int,
-    camera_position: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if neighbors < 3:
         raise ValueError("sdf_normal_neighbors must be at least 3")
@@ -398,10 +375,7 @@ def _estimate_outward_normals(
     centered = neighborhoods - neighborhoods.mean(dim=1, keepdim=True)
     covariance = centered.transpose(1, 2) @ centered / float(neighbor_count)
     normals = torch.linalg.eigh(covariance).eigenvectors[:, :, 0]
-    if camera_position is None:
-        orientation_reference = points - points.mean(dim=0, keepdim=True)
-    else:
-        orientation_reference = camera_position.reshape(1, 3) - points
+    orientation_reference = points - points.mean(dim=0, keepdim=True)
     reference_norm = torch.linalg.vector_norm(
         orientation_reference,
         dim=1,

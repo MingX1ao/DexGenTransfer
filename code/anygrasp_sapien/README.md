@@ -34,13 +34,17 @@ python code/anygrasp_sapien/scripts/datasets/build_dexgraspnet_robodex_rollouts.
   --gpu-ids 0,1,2,3,4,5,6,7
 ```
 
-as small amount test:
+Small multi-object smoke build:
 
 ```bash
 python code/anygrasp_sapien/scripts/datasets/build_dexgraspnet_robodex_rollouts.py \
   --filter-root outputs/grasp_generator/dexgraspnet_workspace_filter \
   --output-root outputs/anygrasp_sapien/dexgraspnet_robodex_rollout \
-  --gpu-ids 0,1,2,3,4,5,6,7  --max-samples 8  --overwrite
+  --gpu-ids 0,1,2,3,4,5,6,7 \
+  --num-objects 8 \
+  --grasps-per-object 2 \
+  --seed 0 \
+  --overwrite
 ```
 
 GRAB multi-GPU build:

@@ -185,6 +185,48 @@ class ShadowHandMeshBuilder:
             points.append(point + translations)
         return torch.stack(points, dim=1).detach().cpu().numpy().astype(np.float32)
 
+    def minimum_vertex_z_from_hand_poses(self, hand_poses: np.ndarray) -> np.ndarray:
+        """Return the lowest world-frame visual-mesh vertex for each hand pose."""
+        hand_poses = np.asarray(hand_poses, dtype=np.float32)
+        expected_dim = 3 + 6 + len(self.chain.get_joint_parameter_names())
+        if hand_poses.ndim != 2 or hand_poses.shape[1] != expected_dim:
+            raise ValueError(
+                f"hand_poses must have shape (B, {expected_dim}), got {hand_poses.shape}"
+            )
+        translations = torch.as_tensor(
+            hand_poses[:, :3],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        rotations = _rotation_from_ortho6d_batch_torch(
+            torch.as_tensor(hand_poses[:, 3:9], dtype=torch.float32, device=self.device)
+        )
+        joint_values = torch.as_tensor(
+            hand_poses[:, 9:],
+            dtype=torch.float32,
+            device=self.device,
+        )
+        status = self.chain.forward_kinematics(joint_values)
+        minimum_z = torch.full(
+            (hand_poses.shape[0],),
+            torch.inf,
+            dtype=torch.float32,
+            device=self.device,
+        )
+        for link_name, link_mesh in self.link_meshes.items():
+            if link_name not in status:
+                raise ValueError(f"FK status missing link: {link_name}")
+            local_vertices = torch.as_tensor(
+                link_mesh.vertices,
+                dtype=torch.float32,
+                device=self.device,
+            ).unsqueeze(0).expand(hand_poses.shape[0], -1, -1)
+            vertices = status[link_name].transform_points(local_vertices)
+            vertices = torch.bmm(vertices, rotations.transpose(1, 2))
+            link_minimum_z = vertices[:, :, 2].amin(dim=1) + translations[:, 2]
+            minimum_z = torch.minimum(minimum_z, link_minimum_z)
+        return minimum_z.detach().cpu().numpy().astype(np.float32)
+
     def _build_link_meshes(self) -> dict[str, HandMesh]:
         meshes: dict[str, HandMesh] = {}
 

@@ -156,25 +156,26 @@ class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
                 dtype=torch.long,
             )
         if self.include_debug_fields:
-            sample.update(
-                {
-                    "partial_points_raw": scene_world,
-                    "full_points_raw": full_world,
-                    "wrist_translation_raw": wrist_world,
-                    "mano_orient_raw": orient_world,
-                    "grasp_pose_raw": grasp_pose,
-                    "hand_pose_raw": hand_pose,
-                    "world_T_object": _tensor(arrays["world_T_object"][row_index]),
-                    "world_T_wrist": _tensor(arrays["world_T_wrist"][row_index]),
-                    "view_origin_world": _tensor(
-                        arrays[
-                            "world_T_side_camera"
-                            if self.view in ("side", "fused")
-                            else "world_T_top_camera"
-                        ][row_index, :3, 3]
-                    ),
-                }
+            debug_fields = {
+                "partial_points_raw": scene_world,
+                "full_points_raw": full_world,
+                "wrist_translation_raw": wrist_world,
+                "mano_orient_raw": orient_world,
+                "grasp_pose_raw": grasp_pose,
+                "hand_pose_raw": hand_pose,
+                "world_T_object": _tensor(arrays["world_T_object"][row_index]),
+                "world_T_wrist": _tensor(arrays["world_T_wrist"][row_index]),
+            }
+            camera_key = (
+                "world_T_side_camera"
+                if self.view in ("side", "fused")
+                else "world_T_top_camera"
             )
+            if camera_key in arrays:
+                debug_fields["view_origin_world"] = _tensor(
+                    arrays[camera_key][row_index, :3, 3]
+                )
+            sample.update(debug_fields)
         if self.include_metadata:
             row = self._metadata_rows(shard_id)[row_index]
             sample["object_code"] = _object_identifier(row)

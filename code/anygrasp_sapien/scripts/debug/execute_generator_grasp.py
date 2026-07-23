@@ -294,7 +294,6 @@ def main() -> None:
         refined = refiner.refine(
             object_points=generated.contact_points,
             contact_scores=generated.contact_scores,
-            object_camera_position=world_t_policy_camera[:3, 3],
             sdf_object_points=generated.object_points,
             seed_trans=generated.robot_trans,
             seed_global_orient=generated.robot_global_orient,
