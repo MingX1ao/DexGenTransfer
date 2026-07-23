@@ -29,6 +29,14 @@ SUPPORTED_FORMATS = {
 }
 GRAB_FORMAT = "grasp_generator_grab_robodex_world_views_packed_v1"
 POINT_VIEWS = ("top", "side", "fused")
+VIEW_ARRAY_FIELDS = (
+    ("partial_points", "_world"),
+    ("point_semantic", ""),
+    ("object_partial_points", "_world"),
+    ("contact_target", ""),
+    ("contact_distance_m", ""),
+    ("contact_binary", ""),
+)
 SPLIT_NAMES = ("train", "val")
 POINT_SEMANTIC_OBJECT = 1
 LEGACY_GOAL_OFFSET_WORLD = np.asarray((0.0, 0.0, 0.30), dtype=np.float32)
@@ -95,7 +103,16 @@ def export_rollout_ply(args: argparse.Namespace) -> dict[str, Any]:
         grasps_per_object=args.grasps_per_object,
         seed=args.seed,
     )
-    views = POINT_VIEWS if args.view == "all" else (args.view,)
+    available_views = _available_views(rollout_root)
+    if args.view == "all":
+        views = available_views
+    elif args.view not in available_views:
+        raise ValueError(
+            f"requested view {args.view!r} is unavailable; "
+            f"available views: {', '.join(available_views)}"
+        )
+    else:
+        views = (args.view,)
     is_grab = dataset_format == GRAB_FORMAT
     mano_model = None
     if not args.skip_mano and not is_grab:
@@ -124,7 +141,9 @@ def export_rollout_ply(args: argparse.Namespace) -> dict[str, Any]:
         dynamic_ncols=True,
     )
     for selected_index, record in enumerate(iterator):
-        arrays = arrays_cache.setdefault(record["shard_root"], _load_arrays(record["shard_root"]))
+        arrays = arrays_cache.setdefault(
+            record["shard_root"], _load_arrays(record["shard_root"], views)
+        )
         records.append(
             _export_sample(
                 arrays=arrays,
@@ -149,6 +168,7 @@ def export_rollout_ply(args: argparse.Namespace) -> dict[str, Any]:
         "dataset_format": dataset_format,
         "frame": "robodex_world_z_up",
         "view": args.view,
+        "available_views": list(available_views),
         "split": args.split,
         "seed": args.seed,
         "mano_exported": not args.skip_mano,
@@ -216,14 +236,32 @@ def _select_rows(records, *, split, num_objects, grasps_per_object, seed):
     return selected
 
 
-def _load_arrays(shard_root: Path) -> dict[str, np.ndarray]:
+def _available_views(rollout_root: Path) -> tuple[str, ...]:
+    shard_roots = sorted((rollout_root / "shards").glob("shard_*"))
+    available = tuple(
+        view
+        for view in POINT_VIEWS
+        if all(
+            all(
+                (shard_root / "arrays" / f"{prefix}_{view}{suffix}.npy").is_file()
+                for prefix, suffix in VIEW_ARRAY_FIELDS
+            )
+            for shard_root in shard_roots
+        )
+    )
+    if not available:
+        raise FileNotFoundError(
+            f"no complete point-cloud views found under: {rollout_root / 'shards'}"
+        )
+    return available
+
+
+def _load_arrays(shard_root: Path, views) -> dict[str, np.ndarray]:
     arrays_root = shard_root / "arrays"
     keys = (
         "full_points_world",
         "world_T_object",
         "world_T_wrist",
-        "world_T_top_camera",
-        "world_T_side_camera",
         "mano_global_orient_world",
         "mano_root_translation_world",
         "mano_hand_pose",
@@ -234,17 +272,17 @@ def _load_arrays(shard_root: Path) -> dict[str, np.ndarray]:
     )
     keys += tuple(
         f"{prefix}_{view}{suffix}"
-        for view in POINT_VIEWS
-        for prefix, suffix in (
-            ("partial_points", "_world"),
-            ("point_semantic", ""),
-            ("object_partial_points", "_world"),
-            ("contact_target", ""),
-            ("contact_distance_m", ""),
-            ("contact_binary", ""),
-        )
+        for view in views
+        for prefix, suffix in VIEW_ARRAY_FIELDS
     )
-    return {key: np.load(arrays_root / f"{key}.npy", mmap_mode="r") for key in keys}
+    arrays = {
+        key: np.load(arrays_root / f"{key}.npy", mmap_mode="r") for key in keys
+    }
+    for key in ("world_T_top_camera", "world_T_side_camera"):
+        path = arrays_root / f"{key}.npy"
+        if path.is_file():
+            arrays[key] = np.load(path, mmap_mode="r")
+    return arrays
 
 
 def _export_sample(
@@ -393,9 +431,9 @@ def _export_sample(
 
 def _view_transforms(arrays, row_index, view):
     transforms = [np.asarray(arrays["world_T_wrist"][row_index], np.float32)]
-    if view in ("top", "fused"):
+    if view in ("top", "fused") and "world_T_top_camera" in arrays:
         transforms.append(np.asarray(arrays["world_T_top_camera"][row_index], np.float32))
-    if view in ("side", "fused"):
+    if view in ("side", "fused") and "world_T_side_camera" in arrays:
         transforms.append(np.asarray(arrays["world_T_side_camera"][row_index], np.float32))
     return transforms
 

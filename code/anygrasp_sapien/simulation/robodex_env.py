@@ -156,7 +156,7 @@ def make_grasping_env(
             pose = sapien_utils.look_at(eye=eye, target=target)
             configs.append(
                 CameraConfig(
-                    name, pose, width, height, np.deg2rad(58), 0.01, 100
+                    name, pose, width, height, np.deg2rad(40), 0.01, 100
                 )
             )
         if "recording_camera" in enabled_scene_camera_set:
@@ -174,7 +174,7 @@ def make_grasping_env(
                     pose,
                     width,
                     height,
-                    np.deg2rad(58),
+                    np.deg2rad(40),
                     0.01,
                     100,
                 )

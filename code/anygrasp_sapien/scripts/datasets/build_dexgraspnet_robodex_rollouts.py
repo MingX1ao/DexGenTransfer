@@ -41,7 +41,8 @@ from grasp_generator.retargeting.mano_model import create_mano_model_quietly
 FORMAT = "grasp_generator_dexgraspnet_robodex_world_views_packed_v1"
 GRAB_FORMAT = "grasp_generator_grab_robodex_world_views_packed_v1"
 POINT_SEMANTIC_OBJECT = 1
-POINT_VIEWS = ("top", "side", "fused")
+POINT_VIEWS = ("fused",)
+UNSTORED_POINT_VIEWS = ("top", "side")
 
 
 def parse_args() -> argparse.Namespace:
@@ -103,7 +104,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--mano-root", type=Path, default=Path("data/HandsAndObejects/mano"))
     parser.add_argument("--mano-landmark-fit-steps", type=int, default=100)
-    parser.add_argument("--mano-retarget-batch-size", type=int, default=32)
+    parser.add_argument("--mano-retarget-batch-size", type=int, default=128)
     parser.add_argument(
         "--split-source-root",
         type=Path,
@@ -119,7 +120,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--shard-count", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--max-samples", type=int, default=None)
-    parser.add_argument("--num-points", type=int, default=16384)
+    parser.add_argument("--num-points", type=int, default=8192)
     parser.add_argument("--object-num-points", type=int, default=2048)
     parser.add_argument("--full-num-points", type=int, default=2048)
     parser.add_argument("--surface-sample-count", type=int, default=4096)
@@ -128,8 +129,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--contact-binary-threshold-m", type=float, default=0.005)
     parser.add_argument("--camera-width", type=int, default=224)
     parser.add_argument("--camera-height", type=int, default=224)
-    parser.add_argument("--min-depth-m", type=float, default=0.3)
-    parser.add_argument("--max-depth-m", type=float, default=0.9)
+    parser.add_argument("--min-depth-m", type=float, default=0.4)
+    parser.add_argument("--max-depth-m", type=float, default=0.85)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--no-progress", action="store_true")
@@ -216,6 +217,8 @@ def build_dexgraspnet_shard(args: argparse.Namespace) -> None:
     if shard_root.exists() and not args.overwrite:
         raise FileExistsError(f"incomplete shard exists; pass --overwrite: {shard_root}")
     shard_root.mkdir(parents=True, exist_ok=True)
+    if args.overwrite:
+        _remove_unstored_view_arrays(shard_root / "arrays")
     arrays = _create_arrays(shard_root / "arrays", len(specs), args)
     if args.dry_run:
         _flush_arrays(arrays)
@@ -313,9 +316,9 @@ def build_dexgraspnet_shard(args: argparse.Namespace) -> None:
                     )
                     world_t_object = scene["world_T_object"]
                     _set_sim_object_pose(env, world_t_object)
-                    side_eye, side_target, side_pose = _sample_side_camera(args, object_code, grasp_index)
+                    _, _, side_pose = _sample_side_camera(args, object_code, grasp_index)
                     set_world_camera_pose(env, "side_camera", side_pose)
-                    clouds, object_clouds, camera_poses = capture_initial_world_pointclouds(
+                    clouds, object_clouds, _ = capture_initial_world_pointclouds(
                         env,
                         top_camera="base_camera",
                         side_camera="side_camera",
@@ -342,7 +345,7 @@ def build_dexgraspnet_shard(args: argparse.Namespace) -> None:
                         num_points=args.surface_sample_count,
                         seed=stable_seed(args.seed, object_code, grasp_index, "mano_surface"),
                     )
-                    _write_static_arrays(arrays, local_index, filter_row, object_index, grasp_index, source_index, int(split_ids[source_index]), target, world_t_object, camera_poses, clouds, object_clouds, full_world, mano, mano_surface, args)
+                    _write_static_arrays(arrays, local_index, filter_row, object_index, grasp_index, source_index, int(split_ids[source_index]), target, world_t_object, clouds, object_clouds, full_world, mano, mano_surface, args)
                     arrays["static_data_valid"][local_index] = 1
                     row = {
                         "dataset_index": local_index,
@@ -352,8 +355,6 @@ def build_dexgraspnet_shard(args: argparse.Namespace) -> None:
                         "object_index": object_index,
                         "grasp_index": grasp_index,
                         "scale": float(target.scale),
-                        "side_camera_eye": side_eye.tolist(),
-                        "side_camera_target": side_target.tolist(),
                         "alignment_mode": scene["alignment_mode"],
                         "yaw_deg": scene["yaw_deg"],
                         "approach_source_azimuth_deg": scene[
@@ -433,6 +434,8 @@ def build_grab_shard(args: argparse.Namespace) -> None:
     if shard_root.exists() and not args.overwrite:
         raise FileExistsError(f"incomplete shard exists; pass --overwrite: {shard_root}")
     shard_root.mkdir(parents=True, exist_ok=True)
+    if args.overwrite:
+        _remove_unstored_view_arrays(shard_root / "arrays")
     arrays = _create_arrays(shard_root / "arrays", len(specs), args)
     if args.dry_run:
         _flush_arrays(arrays)
@@ -505,9 +508,9 @@ def build_grab_shard(args: argparse.Namespace) -> None:
                         min_approach_xy_m=float(args.min_approach_xy_m),
                     )
                     _set_sim_object_pose(env, scene["world_T_object"])
-                    side_eye, side_target, side_pose = _sample_side_camera(args, sample_id, source_index)
+                    _, _, side_pose = _sample_side_camera(args, sample_id, source_index)
                     set_world_camera_pose(env, "side_camera", side_pose)
-                    clouds, object_clouds, camera_poses = capture_initial_world_pointclouds(
+                    clouds, object_clouds, _ = capture_initial_world_pointclouds(
                         env, top_camera="base_camera", side_camera="side_camera",
                         num_points=args.num_points, object_num_points=args.object_num_points,
                         min_depth_m=args.min_depth_m, max_depth_m=args.max_depth_m,
@@ -528,7 +531,7 @@ def build_grab_shard(args: argparse.Namespace) -> None:
                     split_id = _grab_split_id(args.seed, subject_id)
                     _write_grab_static_arrays(
                         arrays, local_index, source_index, object_index, grasp_index,
-                        split_id, scene, camera_poses, clouds, object_clouds,
+                        split_id, scene, clouds, object_clouds,
                         full_world, mano, mano_surface, args,
                     )
                     arrays["static_data_valid"][local_index] = 1
@@ -538,7 +541,6 @@ def build_grab_shard(args: argparse.Namespace) -> None:
                     "subject_id": str(row["subject_id"]), "object_name": str(row["object_name"]),
                     "object_index": object_index, "grasp_index": grasp_index,
                     "motion_intent": str(row["motion_intent"]), "split_id": split_id,
-                    "side_camera_eye": side_eye.tolist(), "side_camera_target": side_target.tolist(),
                     "alignment_mode": scene["alignment_mode"],
                     "yaw_deg": scene["yaw_deg"],
                     "approach_source": scene["approach_source"],
@@ -601,6 +603,8 @@ def _make_env(args, roots, target):
         control_mode="pd_ee_delta_pose",
         render_mode="rgb_array",
         max_episode_steps=1,
+        head_camera_eye=(-0.5, 0.00, 0.5),
+        head_camera_target=(0.00, 0.00, 0.00),
     )
 
 
@@ -622,6 +626,8 @@ def _make_grab_env(args, mesh_path: Path, object_name: str):
         control_mode="pd_ee_delta_pose",
         render_mode="rgb_array",
         max_episode_steps=1,
+        head_camera_eye=(-0.5, 0.00, 0.5),
+        head_camera_target=(0.00, 0.00, 0.00),
     )
 
 
@@ -640,21 +646,64 @@ def _sample_side_camera(args, object_code, grasp_index):
 def _create_arrays(root: Path, count: int, args) -> dict[str, np.memmap]:
     root.mkdir(parents=True, exist_ok=True)
     shapes = {
-        "partial_points_top_world": (count, args.num_points, 3), "partial_points_side_world": (count, args.num_points, 3), "partial_points_fused_world": (count, args.num_points, 3),
-        "object_partial_points_top_world": (count, args.object_num_points, 3), "object_partial_points_side_world": (count, args.object_num_points, 3), "object_partial_points_fused_world": (count, args.object_num_points, 3),
-        "object_partial_bbox_center_top_world": (count, 3), "object_partial_bbox_center_side_world": (count, 3), "object_partial_bbox_center_fused_world": (count, 3),
-        "contact_target_top": (count, args.num_points), "contact_target_side": (count, args.num_points), "contact_target_fused": (count, args.num_points),
-        "contact_distance_m_top": (count, args.num_points), "contact_distance_m_side": (count, args.num_points), "contact_distance_m_fused": (count, args.num_points),
-        "contact_binary_top": (count, args.num_points), "contact_binary_side": (count, args.num_points), "contact_binary_fused": (count, args.num_points),
-        "full_points_world": (count, args.full_num_points, 3), "world_T_object": (count, 4, 4), "world_T_wrist": (count, 4, 4), "world_T_top_camera": (count, 4, 4), "world_T_side_camera": (count, 4, 4),
+        **{
+            f"partial_points_{view}_world": (count, args.num_points, 3)
+            for view in POINT_VIEWS
+        },
+        **{
+            f"object_partial_points_{view}_world":
+                (count, args.object_num_points, 3)
+            for view in POINT_VIEWS
+        },
+        **{
+            f"object_partial_bbox_center_{view}_world": (count, 3)
+            for view in POINT_VIEWS
+        },
+        **{
+            f"contact_target_{view}": (count, args.num_points)
+            for view in POINT_VIEWS
+        },
+        **{
+            f"contact_distance_m_{view}": (count, args.num_points)
+            for view in POINT_VIEWS
+        },
+        **{
+            f"contact_binary_{view}": (count, args.num_points)
+            for view in POINT_VIEWS
+        },
+        "full_points_world": (count, args.full_num_points, 3), "world_T_object": (count, 4, 4), "world_T_wrist": (count, 4, 4),
         "wrist_translation_world": (count, 3), "wrist_rotation_world": (count, 3, 3), "grasp_pose_world": (count, 6), "grasp_target_world": (count, 51), "mano_global_orient_world": (count, 3), "mano_root_translation_world": (count, 3), "mano_wrist_translation_world": (count, 3), "mano_hand_pose": (count, 45), "mano_betas": (count, 10), "hand_target": (count, 22), "hand_joint_positions": (count, 22), "scale": (count,),
     }
-    int_shapes = {"point_semantic_top": (count, args.num_points), "point_semantic_side": (count, args.num_points), "point_semantic_fused": (count, args.num_points), "filter_row": (count,), "source_index": (count,), "object_index": (count,), "grasp_index": (count,), "split_id": (count,), "static_data_valid": (count,)}
+    int_shapes = {
+        **{
+            f"point_semantic_{view}": (count, args.num_points)
+            for view in POINT_VIEWS
+        },
+        "filter_row": (count,), "source_index": (count,), "object_index": (count,), "grasp_index": (count,), "split_id": (count,), "static_data_valid": (count,),
+    }
     arrays = {name: _create_array(root / f"{name}.npy", np.float32, shape) for name, shape in shapes.items()}
     for name, shape in int_shapes.items():
         dtype = np.int64 if name in {"filter_row", "source_index", "object_index", "grasp_index"} else np.uint8
         arrays[name] = _create_array(root / f"{name}.npy", dtype, shape)
     return arrays
+
+
+def _remove_unstored_view_arrays(root: Path) -> None:
+    if not root.is_dir():
+        return
+    view_array_stems = (
+        "partial_points_{view}_world",
+        "object_partial_points_{view}_world",
+        "object_partial_bbox_center_{view}_world",
+        "contact_target_{view}",
+        "contact_distance_m_{view}",
+        "contact_binary_{view}",
+        "point_semantic_{view}",
+        "world_T_{view}_camera",
+    )
+    for view in UNSTORED_POINT_VIEWS:
+        for stem in view_array_stems:
+            (root / f"{stem.format(view=view)}.npy").unlink(missing_ok=True)
 
 
 def _retarget_batch(retargeter, targets):
@@ -1023,10 +1072,11 @@ def _set_sim_object_pose(env, world_t_object):
     env.unwrapped.obj.set_pose(pose)
 
 
-def _write_static_arrays(arrays, i, filter_row, object_index, grasp_index, source_index, split_id, target, world_t_object, camera_poses, clouds, object_clouds, full_world, mano, mano_surface, args):
+def _write_static_arrays(arrays, i, filter_row, object_index, grasp_index, source_index, split_id, target, world_t_object, clouds, object_clouds, full_world, mano, mano_surface, args):
     world_t_wrist = world_t_object @ _make_transform(target.wrist_rotation_matrix, target.wrist_translation)
     mano_surface_tree = cKDTree(mano_surface)
-    for name, cloud in clouds.items():
+    for name in POINT_VIEWS:
+        cloud = clouds[name]
         arrays[f"partial_points_{name}_world"][i] = cloud.points; arrays[f"point_semantic_{name}"][i] = cloud.semantic
         contact_target, contact_distance, contact_binary = _compute_contact_maps(
             cloud.points,
@@ -1046,15 +1096,16 @@ def _write_static_arrays(arrays, i, filter_row, object_index, grasp_index, sourc
         arrays[f"object_partial_bbox_center_{name}_world"][i] = (
             bbox_min + bbox_max
         ) * np.float32(0.5)
-    arrays["full_points_world"][i] = full_world; arrays["world_T_object"][i] = world_t_object; arrays["world_T_wrist"][i] = world_t_wrist; arrays["world_T_top_camera"][i] = camera_poses["base_camera"]; arrays["world_T_side_camera"][i] = camera_poses["side_camera"]
+    arrays["full_points_world"][i] = full_world; arrays["world_T_object"][i] = world_t_object; arrays["world_T_wrist"][i] = world_t_wrist
     grasp_pose = np.concatenate([mano["wrist"], mano["orient"]]).astype(np.float32)
     arrays["wrist_translation_world"][i] = mano["wrist"]; arrays["wrist_rotation_world"][i] = Rotation.from_rotvec(mano["orient"]).as_matrix().astype(np.float32); arrays["grasp_pose_world"][i] = grasp_pose; arrays["grasp_target_world"][i] = np.concatenate([grasp_pose, mano["hand"]]); arrays["mano_global_orient_world"][i] = mano["orient"]; arrays["mano_root_translation_world"][i] = mano["transl"]; arrays["mano_wrist_translation_world"][i] = mano["wrist"]; arrays["mano_hand_pose"][i] = mano["hand"]; arrays["mano_betas"][i] = mano["betas"]; arrays["hand_target"][i] = target.hand_joint_positions / np.float32(np.pi); arrays["hand_joint_positions"][i] = target.hand_joint_positions; arrays["scale"][i] = target.scale
     arrays["filter_row"][i] = filter_row; arrays["object_index"][i] = object_index; arrays["grasp_index"][i] = grasp_index; arrays["source_index"][i] = source_index; arrays["split_id"][i] = split_id
 
 
-def _write_grab_static_arrays(arrays, i, source_index, object_index, grasp_index, split_id, scene, camera_poses, clouds, object_clouds, full_world, mano, mano_surface, args):
+def _write_grab_static_arrays(arrays, i, source_index, object_index, grasp_index, split_id, scene, clouds, object_clouds, full_world, mano, mano_surface, args):
     mano_surface_tree = cKDTree(mano_surface)
-    for name, cloud in clouds.items():
+    for name in POINT_VIEWS:
+        cloud = clouds[name]
         arrays[f"partial_points_{name}_world"][i] = cloud.points
         arrays[f"point_semantic_{name}"][i] = cloud.semantic
         contact_target, contact_distance, contact_binary = _compute_contact_maps(
@@ -1076,8 +1127,6 @@ def _write_grab_static_arrays(arrays, i, source_index, object_index, grasp_index
     arrays["full_points_world"][i] = full_world
     arrays["world_T_object"][i] = scene["world_T_object"]
     arrays["world_T_wrist"][i] = scene["world_T_wrist"]
-    arrays["world_T_top_camera"][i] = camera_poses["base_camera"]
-    arrays["world_T_side_camera"][i] = camera_poses["side_camera"]
     grasp_pose = np.concatenate([mano["wrist"], mano["orient"]]).astype(np.float32)
     arrays["wrist_translation_world"][i] = mano["wrist"]
     arrays["wrist_rotation_world"][i] = Rotation.from_rotvec(mano["orient"]).as_matrix()
