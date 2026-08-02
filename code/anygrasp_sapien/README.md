@@ -29,20 +29,24 @@ Full DexGraspNet multi-GPU build:
 
 ```bash
 python code/anygrasp_sapien/scripts/datasets/build_dexgraspnet_robodex_rollouts.py \
-  --filter-root outputs/grasp_generator/dexgraspnet_workspace_filter \
   --output-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts \
   --gpu-ids 0,1,2,3,4,5,6,7
 ```
+
+By default, each DexGraspNet object is placed so the Shadow Hand local `z`
+approach axis lies in a RoboDex-world solid cone centered at azimuth `45`
+degrees and elevation `0` degrees, with a `15` degree half-angle. Configure it
+with `--wrist-axis`, `--approach-azimuth-center-deg`,
+`--approach-cone-elevation-deg`, and `--approach-cone-half-angle-deg`.
 
 Small multi-object smoke build:
 
 ```bash
 python code/anygrasp_sapien/scripts/datasets/build_dexgraspnet_robodex_rollouts.py \
-  --filter-root outputs/grasp_generator/dexgraspnet_workspace_filter \
   --output-root outputs/anygrasp_sapien/dexgraspnet_robodex_rollout \
   --gpu-ids 0,1,2,3,4,5,6,7 \
-  --num-objects 8 \
-  --grasps-per-object 2 \
+  --num-objects 4 \
+  --grasps-per-object 4 \
   --seed 0 \
   --overwrite
 ```

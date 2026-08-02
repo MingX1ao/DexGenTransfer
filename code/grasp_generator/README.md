@@ -151,7 +151,7 @@ OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   --output-root outputs/grasp_generator/train_point_segmentation \
   --batch-size 128 \
   --num-workers 8 \
-  --epochs 20 \
+  --epochs 50 \
   --learning-rate 1e-4 \
   --amp-dtype bf16 \
   --seed 0
@@ -215,7 +215,7 @@ OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts \
   --segmentation-cache-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v8 \
   --output-root outputs/grasp_generator/train_grasp_generator_packed \
-  --batch-size 128 \
+  --batch-size 64 \
   --num-workers 8 \
   --epochs 50 \
   --partial-points-source segmentation_cache \
@@ -292,11 +292,6 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --num-objects 4 \
   --grasps-per-object 1 \
   --diffusion-steps 100 \
-  --hand-type sharpa \
-  --retarget-landmark-fit-steps 75 \
-  --refinement-steps 10 \
-  --refinement-learning-rate 1e-2 \
-  --refinement-contact-normal-weight 1e-2 \
   --seed 0 \
   --device cuda:0 \
   --overwrite

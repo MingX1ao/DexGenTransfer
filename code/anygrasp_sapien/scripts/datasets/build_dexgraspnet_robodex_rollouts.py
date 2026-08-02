@@ -24,6 +24,7 @@ from anygrasp_sapien.simulation.robodex_env import add_robodex_to_path, make_gra
 from grasp_generator.datasets.dexgraspnet import (
     DexGraspNetRoots,
     dexgraspnet_up_alignment,
+    list_grasp_files,
     load_grasp_entries,
     load_obj_mesh,
     mesh_path_for_object,
@@ -55,7 +56,6 @@ def parse_args() -> argparse.Namespace:
         choices=("dexgraspnet", "grab"),
         default="dexgraspnet",
     )
-    parser.add_argument("--filter-root", type=Path)
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument(
         "--dexgraspnet-root", type=Path, default=Path("data/githubRepo/DexGraspNet")
@@ -75,9 +75,15 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Optional fixed world-Z rotation applied to both the object and "
-            "hand. By default each sample is aligned from its measured "
-            "approach direction into the configured reachable azimuth sector."
+            "hand. By default the hand approach is aligned into the configured "
+            "RoboDex-world cone."
         ),
+    )
+    parser.add_argument(
+        "--wrist-axis",
+        choices=("x", "y", "z"),
+        default="z",
+        help="Shadow Hand local axis that points along the grasp approach.",
     )
     parser.add_argument(
         "--approach-frame-offset",
@@ -89,31 +95,36 @@ def parse_args() -> argparse.Namespace:
         "--approach-azimuth-center-deg",
         type=float,
         default=45.0,
-        help="Center of the reachable world-XY grasp-facing sector.",
+        help="Azimuth of the RoboDex-world approach-cone axis.",
     )
     parser.add_argument(
+        "--approach-cone-elevation-deg",
+        type=float,
+        default=0.0,
+        help="Elevation of the RoboDex-world approach-cone axis.",
+    )
+    parser.add_argument(
+        "--approach-cone-half-angle-deg",
         "--approach-azimuth-half-range-deg",
+        dest="approach_cone_half_angle_deg",
         type=float,
         default=15.0,
-        help="Half-width of the reachable world-XY approach sector.",
+        help=(
+            "Half-angle of the solid approach cone. The old "
+            "--approach-azimuth-half-range-deg spelling remains an alias."
+        ),
     )
     parser.add_argument(
         "--min-approach-xy-m",
         type=float,
         default=5e-4,
-        help="Minimum horizontal displacement before an approach estimate is used.",
+        help="Minimum norm used to reject a degenerate approach estimate.",
     )
     parser.add_argument("--mano-root", type=Path, default=Path("data/HandsAndObejects/mano"))
     parser.add_argument("--mano-landmark-fit-steps", type=int, default=100)
     parser.add_argument("--mano-retarget-batch-size", type=int, default=128)
-    parser.add_argument(
-        "--split-source-root",
-        type=Path,
-        default=Path(
-            "/mnt/ceph3/wjh/outputs/grasp_generator/"
-            "dexgraspnet_mano_world_scene_packed_v7"
-        ),
-    )
+    parser.add_argument("--val-object-ratio", type=float, default=0.1)
+    parser.add_argument("--split-seed", type=int, default=0)
     parser.add_argument("--robot-uid", default="panda_dual_shadow_hand_trapezoid_base")
     parser.add_argument("--gpu-ids", default="0,1,2,3,4,5,6,7")
     parser.add_argument("--num-shards", type=int, default=None)
@@ -216,8 +227,6 @@ def build_dexgraspnet_shard(args: argparse.Namespace) -> None:
         or args.contact_binary_threshold_m <= 0.0
     ):
         raise ValueError("contact distance parameters must be positive")
-    if args.filter_root is None:
-        raise ValueError("--filter-root is required for --source-dataset dexgraspnet")
     _validate_approach_args(args)
     roots = DexGraspNetRoots(args.dexgraspnet_root.expanduser().resolve())
     add_robodex_to_path(args.robodex_root)
@@ -247,7 +256,11 @@ def build_dexgraspnet_shard(args: argparse.Namespace) -> None:
         )
         (shard_root / "metadata.jsonl").touch()
         return
-    split_ids = _open_split_ids(args.split_source_root)
+    split_by_object = _make_object_splits(
+        object_codes,
+        val_object_ratio=float(args.val_object_ratio),
+        seed=int(args.split_seed),
+    )
     mano_model = ManoModel(ManoModelConfig(mano_root=args.mano_root, device="cpu"))
     retargeter = ShadowHandToManoRetargeter(
         ShadowToManoRetargetConfig(
@@ -322,9 +335,13 @@ def build_dexgraspnet_shard(args: argparse.Namespace) -> None:
                         approach_azimuth_center_degrees=float(
                             args.approach_azimuth_center_deg
                         ),
-                        approach_azimuth_half_range_degrees=float(
-                            args.approach_azimuth_half_range_deg
+                        approach_cone_elevation_degrees=float(
+                            args.approach_cone_elevation_deg
                         ),
+                        approach_cone_half_angle_degrees=float(
+                            args.approach_cone_half_angle_deg
+                        ),
+                        wrist_axis=str(args.wrist_axis),
                         min_approach_xy_m=float(args.min_approach_xy_m),
                     )
                     world_t_object = scene["world_T_object"]
@@ -358,7 +375,7 @@ def build_dexgraspnet_shard(args: argparse.Namespace) -> None:
                         num_points=args.surface_sample_count,
                         seed=stable_seed(args.seed, object_code, grasp_index, "mano_surface"),
                     )
-                    _write_static_arrays(arrays, local_index, filter_row, object_index, grasp_index, source_index, int(split_ids[source_index]), target, world_t_object, clouds, object_clouds, full_world, mano, mano_surface, args)
+                    _write_static_arrays(arrays, local_index, filter_row, object_index, grasp_index, source_index, split_by_object[object_code], target, world_t_object, clouds, object_clouds, full_world, mano, mano_surface, args)
                     arrays["static_data_valid"][local_index] = 1
                     row = {
                         "dataset_index": local_index,
@@ -373,8 +390,17 @@ def build_dexgraspnet_shard(args: argparse.Namespace) -> None:
                         "approach_source_azimuth_deg": scene[
                             "approach_source_azimuth_deg"
                         ],
+                        "approach_source_elevation_deg": scene[
+                            "approach_source_elevation_deg"
+                        ],
                         "approach_target_azimuth_deg": scene[
                             "approach_target_azimuth_deg"
+                        ],
+                        "approach_target_elevation_deg": scene[
+                            "approach_target_elevation_deg"
+                        ],
+                        "approach_target_cone_angle_deg": scene[
+                            "approach_target_cone_angle_deg"
                         ],
                         "static_data_valid": True,
                         "mano_retarget_fit_error": fit_error,
@@ -395,7 +421,11 @@ def build_dexgraspnet_shard(args: argparse.Namespace) -> None:
         "num_samples": len(specs),
         "num_static_valid": int(np.count_nonzero(arrays["static_data_valid"])),
         "split_names": ["train", "val"],
-        "split_source_root": args.split_source_root.expanduser().resolve().as_posix(),
+        "split_contract": {
+            "unit": "DexGraspNet object_code",
+            "val_object_ratio": float(args.val_object_ratio),
+            "seed": int(args.split_seed),
+        },
         "mano_retargeting": {
             "source": "online_shadow_hand_landmark_fit",
             "landmark_fit_steps": int(args.mano_landmark_fit_steps),
@@ -519,8 +549,11 @@ def build_grab_shard(args: argparse.Namespace) -> None:
                         approach_azimuth_center_degrees=float(
                             args.approach_azimuth_center_deg
                         ),
-                        approach_azimuth_half_range_degrees=float(
-                            args.approach_azimuth_half_range_deg
+                        approach_cone_elevation_degrees=float(
+                            args.approach_cone_elevation_deg
+                        ),
+                        approach_cone_half_angle_degrees=float(
+                            args.approach_cone_half_angle_deg
                         ),
                         min_approach_xy_m=float(args.min_approach_xy_m),
                     )
@@ -564,8 +597,17 @@ def build_grab_shard(args: argparse.Namespace) -> None:
                     "approach_source_azimuth_deg": scene[
                         "approach_source_azimuth_deg"
                     ],
+                    "approach_source_elevation_deg": scene[
+                        "approach_source_elevation_deg"
+                    ],
                     "approach_target_azimuth_deg": scene[
                         "approach_target_azimuth_deg"
+                    ],
+                    "approach_target_elevation_deg": scene[
+                        "approach_target_elevation_deg"
+                    ],
+                    "approach_target_cone_angle_deg": scene[
+                        "approach_target_cone_angle_deg"
                     ],
                     "static_data_valid": True,
                 }
@@ -801,7 +843,9 @@ def _prepare_dexgraspnet_scene(
     seed,
     fixed_yaw_degrees,
     approach_azimuth_center_degrees,
-    approach_azimuth_half_range_degrees,
+    approach_cone_elevation_degrees,
+    approach_cone_half_angle_degrees,
+    wrist_axis,
     min_approach_xy_m,
 ):
     scaled_vertices = np.asarray(object_vertices, np.float32) * np.float32(
@@ -816,16 +860,23 @@ def _prepare_dexgraspnet_scene(
         np.asarray(target.wrist_translation, np.float32)
         @ source_alignment.T
     )
-    approach_direction = object_center - np.asarray(
-        up_aligned_wrist, np.float32
-    )
+    aligned_wrist_rotation = source_alignment @ np.asarray(
+        target.wrist_rotation_matrix, np.float32
+    ).reshape(3, 3)
+    approach_direction = _axis_from_rotation(aligned_wrist_rotation, wrist_axis)
+    to_object = object_center - np.asarray(up_aligned_wrist, np.float32)
+    if float(np.dot(approach_direction, to_object)) < 0.0:
+        approach_direction = -approach_direction
+    palm_direction = -aligned_wrist_rotation[:, 1]
     alignment = _sample_approach_alignment(
         approach_direction,
+        source_palm=palm_direction,
         sample_id=sample_id,
         seed=seed,
         fixed_yaw_degrees=fixed_yaw_degrees,
         approach_azimuth_center_degrees=approach_azimuth_center_degrees,
-        approach_azimuth_half_range_degrees=approach_azimuth_half_range_degrees,
+        approach_cone_elevation_degrees=approach_cone_elevation_degrees,
+        approach_cone_half_angle_degrees=approach_cone_half_angle_degrees,
         min_approach_xy_m=min_approach_xy_m,
     )
     world_object_rotation = alignment["rotation"] @ source_alignment
@@ -851,7 +902,8 @@ def _prepare_grab_scene(
     fixed_yaw_degrees,
     approach_frame_offset,
     approach_azimuth_center_degrees,
-    approach_azimuth_half_range_degrees,
+    approach_cone_elevation_degrees,
+    approach_cone_half_angle_degrees,
     min_approach_xy_m,
 ):
     # GRAB ObjectModel applies row-vector vertices as v @ R + t, hence the
@@ -880,11 +932,13 @@ def _prepare_grab_scene(
     )
     alignment = _sample_approach_alignment(
         approach_direction,
+        source_palm=None,
         sample_id=sample_id,
         seed=seed,
         fixed_yaw_degrees=fixed_yaw_degrees,
         approach_azimuth_center_degrees=approach_azimuth_center_degrees,
-        approach_azimuth_half_range_degrees=approach_azimuth_half_range_degrees,
+        approach_cone_elevation_degrees=approach_cone_elevation_degrees,
+        approach_cone_half_angle_degrees=approach_cone_half_angle_degrees,
         min_approach_xy_m=min_approach_xy_m,
     )
     alignment_rotation = alignment["rotation"]
@@ -919,8 +973,17 @@ def _prepare_grab_scene(
         "approach_source_azimuth_deg": alignment[
             "approach_source_azimuth_deg"
         ],
+        "approach_source_elevation_deg": alignment[
+            "approach_source_elevation_deg"
+        ],
         "approach_target_azimuth_deg": alignment[
             "approach_target_azimuth_deg"
+        ],
+        "approach_target_elevation_deg": alignment[
+            "approach_target_elevation_deg"
+        ],
+        "approach_target_cone_angle_deg": alignment[
+            "approach_target_cone_angle_deg"
         ],
     }
 
@@ -928,49 +991,78 @@ def _prepare_grab_scene(
 def _sample_approach_alignment(
     approach_direction,
     *,
+    source_palm,
     sample_id,
     seed,
     fixed_yaw_degrees,
     approach_azimuth_center_degrees,
-    approach_azimuth_half_range_degrees,
+    approach_cone_elevation_degrees,
+    approach_cone_half_angle_degrees,
     min_approach_xy_m,
 ):
     direction = np.asarray(approach_direction, np.float32).reshape(3)
-    xy_norm = float(np.linalg.norm(direction[:2]))
-    if not np.all(np.isfinite(direction)) or xy_norm < float(min_approach_xy_m):
-        raise ValueError("cannot estimate a finite horizontal approach direction")
+    direction_norm = float(np.linalg.norm(direction))
+    if not np.all(np.isfinite(direction)) or direction_norm < float(min_approach_xy_m):
+        raise ValueError("cannot estimate a finite approach direction")
+    direction = direction / np.float32(direction_norm)
     source_azimuth_degrees = float(
         np.rad2deg(np.arctan2(direction[1], direction[0]))
     )
+    source_elevation_degrees = float(
+        np.rad2deg(np.arcsin(np.clip(direction[2], -1.0, 1.0)))
+    )
     if fixed_yaw_degrees is None:
         rng = np.random.default_rng(
-            stable_seed(seed, sample_id, "approach_target_azimuth")
+            stable_seed(seed, sample_id, "approach_target_cone_direction")
+        )
+        cone_axis = _direction_from_azimuth_elevation(
+            approach_azimuth_center_degrees,
+            approach_cone_elevation_degrees,
+        )
+        target_direction, cone_angle_degrees = _sample_direction_in_cone(
+            cone_axis,
+            half_angle_degrees=approach_cone_half_angle_degrees,
+            rng=rng,
         )
         target_azimuth_degrees = float(
-            approach_azimuth_center_degrees
-            + rng.uniform(
-                -approach_azimuth_half_range_degrees,
-                approach_azimuth_half_range_degrees,
+            np.rad2deg(np.arctan2(target_direction[1], target_direction[0]))
+        )
+        target_elevation_degrees = float(
+            np.rad2deg(np.arcsin(np.clip(target_direction[2], -1.0, 1.0)))
+        )
+        if source_palm is None:
+            rotation = _rotation_between_vectors(direction, target_direction)
+        else:
+            rotation = _align_approach_and_palm_frames(
+                source_approach=direction,
+                source_palm=np.asarray(source_palm, np.float32),
+                target_approach=target_direction,
+                target_palm=_downward_palm_direction(target_direction),
             )
-        )
-        yaw_degrees = _wrap_degrees(
-            target_azimuth_degrees - source_azimuth_degrees
-        )
-        alignment_mode = "approach_sector"
+        yaw_degrees = None
+        alignment_mode = "approach_cone"
     else:
         yaw_degrees = float(fixed_yaw_degrees)
         target_azimuth_degrees = _wrap_degrees(
             source_azimuth_degrees + yaw_degrees
         )
+        target_elevation_degrees = source_elevation_degrees
+        cone_angle_degrees = None
+        rotation = Rotation.from_euler(
+            "z", yaw_degrees, degrees=True
+        ).as_matrix().astype(np.float32)
         alignment_mode = "fixed_yaw"
     return {
-        "rotation": Rotation.from_euler(
-            "z", yaw_degrees, degrees=True
-        ).as_matrix().astype(np.float32),
+        "rotation": rotation,
         "alignment_mode": alignment_mode,
-        "yaw_deg": float(yaw_degrees),
+        "yaw_deg": None if yaw_degrees is None else float(yaw_degrees),
         "approach_source_azimuth_deg": source_azimuth_degrees,
+        "approach_source_elevation_deg": source_elevation_degrees,
         "approach_target_azimuth_deg": float(target_azimuth_degrees),
+        "approach_target_elevation_deg": float(target_elevation_degrees),
+        "approach_target_cone_angle_deg": (
+            None if cone_angle_degrees is None else float(cone_angle_degrees)
+        ),
     }
 
 
@@ -1028,6 +1120,98 @@ def _estimate_grab_approach_direction(
 
 def _wrap_degrees(value):
     return float((float(value) + 180.0) % 360.0 - 180.0)
+
+
+def _axis_from_rotation(rotation, axis):
+    index = {"x": 0, "y": 1, "z": 2}[str(axis)]
+    return np.asarray(rotation, dtype=np.float32).reshape(3, 3)[:, index]
+
+
+def _normalize(vector):
+    vector = np.asarray(vector, dtype=np.float32).reshape(3)
+    norm = float(np.linalg.norm(vector))
+    if not np.isfinite(norm) or norm <= 1e-8:
+        raise ValueError("cannot normalize a zero or non-finite vector")
+    return vector / np.float32(norm)
+
+
+def _direction_from_azimuth_elevation(azimuth_degrees, elevation_degrees):
+    azimuth = float(np.deg2rad(azimuth_degrees))
+    elevation = float(np.deg2rad(elevation_degrees))
+    return np.asarray(
+        [
+            np.cos(elevation) * np.cos(azimuth),
+            np.cos(elevation) * np.sin(azimuth),
+            np.sin(elevation),
+        ],
+        dtype=np.float32,
+    )
+
+
+def _sample_direction_in_cone(axis, *, half_angle_degrees, rng):
+    axis = _normalize(axis)
+    half_angle = float(np.deg2rad(half_angle_degrees))
+    cos_angle = float(rng.uniform(np.cos(half_angle), 1.0))
+    angle = float(np.arccos(np.clip(cos_angle, -1.0, 1.0)))
+    azimuth = float(rng.uniform(-np.pi, np.pi))
+    reference = np.asarray([0.0, 0.0, 1.0], dtype=np.float32)
+    if abs(float(np.dot(axis, reference))) > 0.95:
+        reference = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+    tangent_x = _normalize(np.cross(reference, axis))
+    tangent_y = _normalize(np.cross(axis, tangent_x))
+    direction = (
+        np.float32(cos_angle) * axis
+        + np.float32(np.sin(angle) * np.cos(azimuth)) * tangent_x
+        + np.float32(np.sin(angle) * np.sin(azimuth)) * tangent_y
+    )
+    return _normalize(direction), float(np.rad2deg(angle))
+
+
+def _downward_palm_direction(approach):
+    approach = _normalize(approach)
+    downward = np.asarray([0.0, 0.0, -1.0], dtype=np.float32)
+    palm = downward - np.float32(np.dot(downward, approach)) * approach
+    if float(np.linalg.norm(palm)) <= 1e-8:
+        fallback = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+        palm = fallback - np.float32(np.dot(fallback, approach)) * approach
+    return _normalize(palm)
+
+
+def _rotation_between_vectors(source, target):
+    source = _normalize(source)
+    target = _normalize(target)
+    cross = np.cross(source, target)
+    cross_norm = float(np.linalg.norm(cross))
+    dot = float(np.clip(np.dot(source, target), -1.0, 1.0))
+    if cross_norm <= 1e-8:
+        if dot > 0.0:
+            return np.eye(3, dtype=np.float32)
+        reference = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+        if abs(float(np.dot(source, reference))) > 0.95:
+            reference = np.asarray([0.0, 1.0, 0.0], dtype=np.float32)
+        axis = _normalize(np.cross(source, reference))
+        return Rotation.from_rotvec(axis * np.float32(np.pi)).as_matrix().astype(np.float32)
+    axis = cross / np.float32(cross_norm)
+    angle = float(np.arctan2(cross_norm, dot))
+    return Rotation.from_rotvec(axis * np.float32(angle)).as_matrix().astype(np.float32)
+
+
+def _align_approach_and_palm_frames(
+    *, source_approach, source_palm, target_approach, target_palm
+):
+    source_approach = _normalize(source_approach)
+    source_palm = _normalize(
+        source_palm - np.float32(np.dot(source_palm, source_approach)) * source_approach
+    )
+    target_approach = _normalize(target_approach)
+    target_palm = _normalize(
+        target_palm - np.float32(np.dot(target_palm, target_approach)) * target_approach
+    )
+    source_side = _normalize(np.cross(source_palm, source_approach))
+    target_side = _normalize(np.cross(target_palm, target_approach))
+    source_frame = np.stack([source_side, source_palm, source_approach], axis=1)
+    target_frame = np.stack([target_side, target_palm, target_approach], axis=1)
+    return (target_frame @ source_frame.T).astype(np.float32)
 
 
 def _create_grab_mano_model(mano_root: Path, v_template: np.ndarray):
@@ -1183,15 +1367,42 @@ def _compute_contact_maps(points, point_semantic, mano_surface_tree, *, sigma_m,
 
 
 def _load_specs(args, roots):
-    root = args.filter_root.expanduser().resolve(); codes = json.loads((root / "object_codes.json").read_text())["object_codes"]; oi = np.load(root / "kept_object_indices.npy"); gi = np.load(root / "kept_grasp_indices.npy")
-    lengths = [len(load_grasp_entries(roots.grasp_root / f"{code}.npy")) for code in codes]; offsets = np.cumsum([0, *lengths[:-1]], dtype=np.int64)
+    grasp_files = list_grasp_files(roots.grasp_root)
+    codes = [path.stem for path in grasp_files]
+    lengths = np.asarray(
+        [len(load_grasp_entries(path)) for path in grasp_files], dtype=np.int64
+    )
+    oi = np.repeat(np.arange(len(codes), dtype=np.int64), lengths)
+    gi = np.concatenate(
+        [np.arange(int(length), dtype=np.int64) for length in lengths]
+    )
     rows = _select_rows_by_object(
         oi,
         num_objects=args.num_objects,
         grasps_per_object=args.grasps_per_object,
         seed=int(args.seed),
     )
-    return [(row, int(oi[row]), int(gi[row]), int(offsets[int(oi[row])] + gi[row])) for row in rows], codes
+    return [
+        (row, int(oi[row]), int(gi[row]), row)
+        for row in rows
+    ], codes
+
+
+def _make_object_splits(object_codes, *, val_object_ratio, seed):
+    if not 0.0 < float(val_object_ratio) < 1.0:
+        raise ValueError("--val-object-ratio must be in (0, 1)")
+    object_codes = list(object_codes)
+    if len(object_codes) < 2:
+        raise ValueError("at least two DexGraspNet objects are required for train/val splits")
+    shuffled = list(object_codes)
+    np.random.default_rng(seed).shuffle(shuffled)
+    val_count = max(1, int(round(len(shuffled) * float(val_object_ratio))))
+    val_count = min(val_count, len(shuffled) - 1)
+    val_objects = set(shuffled[:val_count])
+    return {
+        object_code: int(object_code in val_objects)
+        for object_code in object_codes
+    }
 
 
 def _load_grab_specs(dataset_root: Path, args):
@@ -1306,16 +1517,6 @@ def _grab_split_id(seed: int, subject_id: str) -> int:
     return int(stable_seed(seed, subject_id, "grab_subject_split") % 10 == 0)
 
 
-def _open_split_ids(path):
-    split_path = path.expanduser().resolve() / "arrays" / "split_id.npy"
-    if not split_path.is_file():
-        raise FileNotFoundError(f"missing v7 split array: {split_path}")
-    split_ids = np.load(split_path, mmap_mode="r")
-    if split_ids.ndim != 1:
-        raise ValueError(f"split_id must be one-dimensional: {split_path}")
-    return split_ids
-
-
 def _flush_arrays(arrays):
     for array in arrays.values():
         if isinstance(array, np.memmap):
@@ -1365,6 +1566,11 @@ def write_dataset_manifest(args, shard_count):
     payload = {
         "dataset_format": FORMAT,
         "source_dataset": "DexGraspNet",
+        "source_root": args.dexgraspnet_root.expanduser().resolve().as_posix(),
+        "source_index_contract": (
+            "Zero-based row in the concatenation of lexicographically sorted "
+            "raw dexgraspnet/*.npy grasp arrays; legacy filter_row stores the same value."
+        ),
         "storage": "sharded_npy_memmap",
         "default_training_view": "fused",
         "available_training_views": list(POINT_VIEWS),
@@ -1392,12 +1598,17 @@ def write_dataset_manifest(args, shard_count):
         "num_samples": sum(row["num_samples"] for row in shards),
         "num_static_valid": sum(row.get("num_static_valid", 0) for row in shards),
         "selection": {
+            "source": "all raw DexGraspNet grasp files",
             "num_objects": args.num_objects,
             "grasps_per_object": args.grasps_per_object,
             "seed": int(args.seed),
         },
         "split_names": ["train", "val"],
-        "split_source_root": args.split_source_root.expanduser().resolve().as_posix(),
+        "split_contract": {
+            "unit": "DexGraspNet object_code",
+            "val_object_ratio": float(args.val_object_ratio),
+            "seed": int(args.split_seed),
+        },
         "pointcloud_views": list(POINT_VIEWS),
         "static_validity": {
             "array": "static_data_valid",
@@ -1531,8 +1742,10 @@ def _contact_schema(args):
 def _validate_approach_args(args, *, require_frame_offset=False):
     if require_frame_offset and args.approach_frame_offset <= 0:
         raise ValueError("--approach-frame-offset must be positive")
-    if not 0.0 <= args.approach_azimuth_half_range_deg <= 180.0:
-        raise ValueError("--approach-azimuth-half-range-deg must be in [0, 180]")
+    if not -90.0 <= args.approach_cone_elevation_deg <= 90.0:
+        raise ValueError("--approach-cone-elevation-deg must be in [-90, 90]")
+    if not 0.0 <= args.approach_cone_half_angle_deg <= 180.0:
+        raise ValueError("--approach-cone-half-angle-deg must be in [0, 180]")
     if args.min_approach_xy_m <= 0.0:
         raise ValueError("--min-approach-xy-m must be positive")
 
@@ -1544,15 +1757,20 @@ def _approach_alignment_config(args):
             "fixed_yaw_deg": float(args.approach_yaw_deg),
         }
     return {
-        "mode": "approach_sector",
+        "mode": "approach_cone",
         "direction_source": (
-            "wrist-to-object-bbox-center; GRAB uses wrist-motion fallbacks"
+            f"Shadow Hand local {args.wrist_axis} axis directed toward the object; "
+            "GRAB uses wrist-to-object/motion fallbacks"
+        ),
+        "roll_alignment": (
+            "Shadow Hand palm (-local-y) aligned with projected world-down; "
+            "GRAB preserves source roll via shortest-arc direction alignment"
         ),
         "grab_frame_offset": int(args.approach_frame_offset),
-        "azimuth_center_deg": float(args.approach_azimuth_center_deg),
-        "azimuth_half_range_deg": float(args.approach_azimuth_half_range_deg),
-        "min_approach_xy_m": float(args.min_approach_xy_m),
-        "sampling": "deterministic per sample and seed",
+        "cone_axis_azimuth_deg": float(args.approach_azimuth_center_deg),
+        "cone_axis_elevation_deg": float(args.approach_cone_elevation_deg),
+        "cone_half_angle_deg": float(args.approach_cone_half_angle_deg),
+        "sampling": "uniform solid angle; deterministic per sample and seed",
     }
 
 
