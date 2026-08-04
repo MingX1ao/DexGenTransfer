@@ -23,7 +23,11 @@ from anygrasp_sapien.perception.generator_points import (
     build_world_fused_generator_pointcloud,
 )
 from anygrasp_sapien.perception.rgbd import copy_rgbd_frame, extract_base_camera_rgbd
-from anygrasp_sapien.refinement.contact_refiner import ContactRefinementConfig, ContactRefiner
+from anygrasp_sapien.refinement.contact_refiner import (
+    ContactRefinementConfig,
+    ContactRefinementResult,
+    ContactRefiner,
+)
 from anygrasp_sapien.simulation.robodex_env import (
     add_robodex_to_path,
     anygrasp_vertical_arm_qpos,
@@ -134,7 +138,12 @@ def parse_args() -> argparse.Namespace:
         help="World-frame look-at target of the video-only legacy base-camera view.",
     )
     parser.add_argument("--generator-checkpoint", type=Path, required=True)
-    parser.add_argument("--contact-checkpoint", type=Path, required=True)
+    parser.add_argument(
+        "--contact-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional contact checkpoint. Refinement is skipped when omitted.",
+    )
     parser.add_argument("--segmentation-checkpoint", type=Path, required=True)
     parser.add_argument("--generator-weights", choices=("ema", "model"), default="ema")
     parser.add_argument(
@@ -283,22 +292,36 @@ def main() -> None:
         )
         generated = runtime.run(pointcloud.world_points)
         robot_spec = hand_adapter.create_spec(args.hand_assets_root)
-        refiner = ContactRefiner(
-            robot_spec=robot_spec,
-            config=ContactRefinementConfig(
-                steps=args.refine_steps,
-                contact_normal_weight=args.refine_contact_normal_weight,
-                device=args.device,
-            ),
-        )
-        refined = refiner.refine(
-            object_points=generated.contact_points,
-            contact_scores=generated.contact_scores,
-            sdf_object_points=generated.object_points,
-            seed_trans=generated.robot_trans,
-            seed_global_orient=generated.robot_global_orient,
-            seed_joints=generated.robot_joints,
-        )
+        if args.contact_checkpoint is None:
+            refined = ContactRefinementResult(
+                robot_trans=generated.robot_trans,
+                robot_global_orient=generated.robot_global_orient,
+                robot_joints=generated.robot_joints,
+                history=[],
+                metadata={
+                    "enabled": False,
+                    "reason": "contact_checkpoint_not_provided",
+                },
+            )
+        else:
+            assert generated.contact_points is not None
+            assert generated.contact_scores is not None
+            refiner = ContactRefiner(
+                robot_spec=robot_spec,
+                config=ContactRefinementConfig(
+                    steps=args.refine_steps,
+                    contact_normal_weight=args.refine_contact_normal_weight,
+                    device=args.device,
+                ),
+            )
+            refined = refiner.refine(
+                object_points=generated.contact_points,
+                contact_scores=generated.contact_scores,
+                sdf_object_points=generated.object_points,
+                seed_trans=generated.robot_trans,
+                seed_global_orient=generated.robot_global_orient,
+                seed_joints=generated.robot_joints,
+            )
         execution = None
         execution_error = None
         execution_traceback = None
@@ -417,7 +440,11 @@ def main() -> None:
                 float
             ).tolist(),
             "segmentation_score_stats": _score_stats(generated.segmentation_scores),
-            "contact_score_stats": _score_stats(generated.contact_scores),
+            "contact_score_stats": (
+                None
+                if generated.contact_scores is None
+                else _score_stats(generated.contact_scores)
+            ),
             "runtime": generated.metadata,
             "mano": {
                 "wrist_translation": generated.wrist_translation.astype(float).tolist(),
@@ -433,6 +460,7 @@ def main() -> None:
                 "fit_error": generated.retarget_fit_error,
             },
             "refined": {
+                "enabled": args.contact_checkpoint is not None,
                 "robot_trans": refined.robot_trans.astype(float).tolist(),
                 "robot_global_orient": refined.robot_global_orient.astype(float).tolist(),
                 "robot_joints": refined.robot_joints.astype(float).tolist(),
@@ -513,11 +541,12 @@ def _export_debug(
         generated.object_points,
         (80, 170, 255),
     )
-    write_colored_point_cloud_ply(
-        output_dir / "scene_contact_scores_world.ply",
-        generated.contact_points,
-        _heatmap_colors(generated.contact_scores),
-    )
+    if generated.contact_points is not None and generated.contact_scores is not None:
+        write_colored_point_cloud_ply(
+            output_dir / "scene_contact_scores_world.ply",
+            generated.contact_points,
+            _heatmap_colors(generated.contact_scores),
+        )
     mano_vertices = generated.mano_vertices
     write_colored_mesh_ply(
         output_dir / "mano_prior_world.ply",

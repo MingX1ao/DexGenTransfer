@@ -91,6 +91,19 @@ python code/anygrasp_sapien/scripts/debug/execute_generator_grasp.py \
   --output-dir outputs/anygrasp_sapien/execute_generator_grasp_seed0_obj2
 ```
 
+dexgraspnet's objects:
+
+```bash
+python code/anygrasp_sapien/scripts/debug/execute_generator_grasp.py \
+  --env-id AnyGraspDexGraspNetPick-v1 \
+  --hand-type sharpa_wave_right \
+  --obj-id 2 --seed 0 \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
+  --output-dir outputs/anygrasp_sapien/execute_generator_grasp_seed0_obj2_dexgraspnet \
+  --execute
+```
+
 Batch execution:
 
 ```bash

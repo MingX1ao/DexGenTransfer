@@ -26,7 +26,7 @@ from grasp_generator.retargeting.mano_model import (
 @dataclass(frozen=True)
 class GeneratorRuntimeConfig:
     generator_checkpoint: Path
-    contact_checkpoint: Path
+    contact_checkpoint: Path | None
     segmentation_checkpoint: Path
     generator_weights: str = "ema"
     posterior_conditioning: str = "auto"
@@ -46,8 +46,8 @@ class GeneratorRuntimeOutput:
     scene_points: np.ndarray
     object_points: np.ndarray
     segmentation_scores: np.ndarray
-    contact_points: np.ndarray
-    contact_scores: np.ndarray
+    contact_points: np.ndarray | None
+    contact_scores: np.ndarray | None
     object_center: np.ndarray
     wrist_translation: np.ndarray
     mano_orient: np.ndarray
@@ -77,19 +77,9 @@ class GeneratorRuntime:
         torch.manual_seed(int(config.seed))
 
         generator_checkpoint = _load_checkpoint(config.generator_checkpoint, self.device)
-        contact_checkpoint = _load_checkpoint(config.contact_checkpoint, self.device)
-        contact_backbone_path = _resolve_backbone_checkpoint_path(contact_checkpoint)
         segmentation_checkpoint = _load_checkpoint(config.segmentation_checkpoint, self.device)
         _require_world_contract(generator_checkpoint, "generator")
         _require_world_contract(segmentation_checkpoint, "segmentation")
-        _require_world_contract(contact_checkpoint, "contact")
-        _validate_shared_backbone_contract(
-            generator_checkpoint_path=config.generator_checkpoint,
-            generator_checkpoint=generator_checkpoint,
-            generator_weights=config.generator_weights,
-            contact_checkpoint=contact_checkpoint,
-            contact_backbone_path=contact_backbone_path,
-        )
 
         self.generator_normalizer = _data_normalizer_from_checkpoint(generator_checkpoint)
         self.segmentation_normalizer = _data_normalizer_from_checkpoint(segmentation_checkpoint)
@@ -97,12 +87,9 @@ class GeneratorRuntime:
         self.mano_flat_hand_mean = flat_hand_mean_from_contract(generator_checkpoint)
         self.generator_source = _partial_points_source(generator_checkpoint)
         self.generator_translation = _point_translation_normalization(generator_checkpoint)
-        self.contact_source = _checkpoint_contract(contact_checkpoint, "partial_points_source")
-        self.contact_translation = _checkpoint_contract(contact_checkpoint, "point_translation_normalization")
-        _validate_contact_points_contract(
-            generator_source=self.generator_source,
-            contact_source=self.contact_source,
-        )
+        self.contact_source: str | None = None
+        self.contact_translation: str | None = None
+        contact_backbone_path: Path | None = None
 
         generator_conditioning = _resolve_posterior_conditioning(
             generator_checkpoint,
@@ -118,9 +105,31 @@ class GeneratorRuntime:
         )
         self.generator.eval()
 
-        self.contact_head = _make_contact_head(contact_checkpoint).to(self.device)
-        self.contact_head.load_state_dict(contact_checkpoint["contact_head_state_dict"])
-        self.contact_head.eval()
+        self.contact_head = None
+        if config.contact_checkpoint is not None:
+            contact_checkpoint = _load_checkpoint(config.contact_checkpoint, self.device)
+            contact_backbone_path = _resolve_backbone_checkpoint_path(contact_checkpoint)
+            _require_world_contract(contact_checkpoint, "contact")
+            _validate_shared_backbone_contract(
+                generator_checkpoint_path=config.generator_checkpoint,
+                generator_checkpoint=generator_checkpoint,
+                generator_weights=config.generator_weights,
+                contact_checkpoint=contact_checkpoint,
+                contact_backbone_path=contact_backbone_path,
+            )
+            self.contact_source = _checkpoint_contract(
+                contact_checkpoint, "partial_points_source"
+            )
+            self.contact_translation = _checkpoint_contract(
+                contact_checkpoint, "point_translation_normalization"
+            )
+            _validate_contact_points_contract(
+                generator_source=self.generator_source,
+                contact_source=self.contact_source,
+            )
+            self.contact_head = _make_contact_head(contact_checkpoint).to(self.device)
+            self.contact_head.load_state_dict(contact_checkpoint["contact_head_state_dict"])
+            self.contact_head.eval()
 
         self.segmentation = _make_segmentation_model(segmentation_checkpoint).to(self.device)
         self.segmentation.load_state_dict(segmentation_checkpoint["model_state_dict"])
@@ -153,12 +162,20 @@ class GeneratorRuntime:
             "generator_weights": config.generator_weights,
             "generator_partial_points_source": self.generator_source,
             "generator_point_translation_normalization": self.generator_translation,
-            "contact_checkpoint": Path(config.contact_checkpoint).as_posix(),
-            "contact_backbone_checkpoint": contact_backbone_path.as_posix(),
-            "contact_backbone_weights": config.generator_weights,
+            "contact_checkpoint": (
+                None
+                if config.contact_checkpoint is None
+                else Path(config.contact_checkpoint).as_posix()
+            ),
+            "contact_backbone_checkpoint": (
+                None if contact_backbone_path is None else contact_backbone_path.as_posix()
+            ),
+            "contact_backbone_weights": (
+                None if config.contact_checkpoint is None else config.generator_weights
+            ),
             "contact_query_points_source": self.contact_source,
             "contact_point_translation_normalization": self.contact_translation,
-            "shared_backbone_forward": True,
+            "shared_backbone_forward": config.contact_checkpoint is not None,
             "segmentation_checkpoint": Path(config.segmentation_checkpoint).as_posix(),
             "segmentation_threshold": float(config.segmentation_threshold),
             "segmentation_point_count": int(config.segmentation_point_count),
@@ -219,29 +236,38 @@ class GeneratorRuntime:
         if self.generator_translation == "object_partial_bbox":
             wrist = wrist + object_center
 
-        if self.contact_source == "segmentation_cache":
-            # Offline cached points are online segmentation outputs at runtime.
-            contact_raw = object_raw
-        else:
-            contact_raw = _select_runtime_points(
-                scene_points=scene_raw,
-                object_points=object_raw,
-                source=self.contact_source,
-                role="contact query",
+        contact_raw = None
+        contact_scores = None
+        if self.contact_head is not None:
+            assert self.contact_source is not None
+            assert self.contact_translation is not None
+            if self.contact_source == "segmentation_cache":
+                # Offline cached points are online segmentation outputs at runtime.
+                contact_raw = object_raw
+            else:
+                contact_raw = _select_runtime_points(
+                    scene_points=scene_raw,
+                    object_points=object_raw,
+                    source=self.contact_source,
+                    role="contact query",
+                )
+            contact_query_points = self.generator_normalizer.normalize_points(contact_raw)
+            if self.contact_translation == "object_partial_bbox":
+                contact_query_points = (
+                    contact_query_points
+                    - self.generator_normalizer.normalize_points(object_center)[None, :]
+                )
+            contact_query_t = torch.as_tensor(
+                contact_query_points, dtype=torch.float32, device=self.device
+            ).unsqueeze(0)
+            contact_output = self.contact_head(
+                points=contact_query_t,
+                condition_feature=prediction.condition_feature,
+                prior_mu=prediction.prior_mu,
             )
-        contact_query_points = self.generator_normalizer.normalize_points(contact_raw)
-        if self.contact_translation == "object_partial_bbox":
-            contact_query_points = contact_query_points - self.generator_normalizer.normalize_points(
-                object_center
-            )[None, :]
-        contact_query_t = torch.as_tensor(
-            contact_query_points, dtype=torch.float32, device=self.device
-        ).unsqueeze(0)
-        contact_output = self.contact_head(
-            points=contact_query_t,
-            condition_feature=prediction.condition_feature,
-            prior_mu=prediction.prior_mu,
-        )
+            contact_scores = (
+                contact_output.scores[0].detach().cpu().numpy().astype(np.float32)
+            )
 
         init_orient = None
         if self.hand_adapter.orient_seed_from_mano_frame is not None:
@@ -270,8 +296,7 @@ class GeneratorRuntime:
             object_points=object_raw,
             segmentation_scores=segmentation_scores,
             contact_points=contact_raw,
-            contact_scores=contact_output.scores[0]
-            .detach().cpu().numpy().astype(np.float32),
+            contact_scores=contact_scores,
             object_center=object_center,
             wrist_translation=wrist.astype(np.float32),
             mano_orient=mano_orient,
