@@ -13,7 +13,7 @@ class RewardConfig:
     success_lift_bonus: float = 10.0
     grasp_after_close_bonus: float = 2.0
     lift_progress_weight: float = 2.0
-    pose_failure_penalty: float = 2.0
+    initial_collision_penalty: float = 2.0
     early_termination_penalty: float = 1.0
     residual_penalty_weight: float = 0.05
     retarget_penalty_weight: float = 0.1
@@ -43,7 +43,8 @@ def compute_reward(
         lift_delta >= config.lift_success_threshold_m
     )
     failure = None if success else classify_failure(execution, lift_delta, config)
-    pose_failure = failure in {"pregrasp_pose_failure", "grasp_pose_failure"}
+    initial_collision = failure == "initial_collision"
+    shaped_lift_delta = 0.0 if initial_collision else lift_delta
     early_termination = str(execution.execution_status) == "terminated_early"
     terms = {
         "success_lift_bonus": config.success_lift_bonus if success else 0.0,
@@ -53,8 +54,10 @@ def compute_reward(
             else 0.0
         ),
         "lift_progress": config.lift_progress_weight
-        * min(lift_delta / config.lift_height_m, 1.0),
-        "pose_failure": -config.pose_failure_penalty if pose_failure else 0.0,
+        * min(shaped_lift_delta / config.lift_height_m, 1.0),
+        "initial_collision": (
+            -config.initial_collision_penalty if initial_collision else 0.0
+        ),
         "early_termination": (
             -config.early_termination_penalty if early_termination else 0.0
         ),
@@ -79,14 +82,10 @@ def classify_failure(
     reason = str(execution.failure_reason or "")
     if status in {"invalid_action", "retarget_failure", "execution_exception"}:
         return status
-    if "pregrasp" in reason:
+    if status == "initial_collision" or "placement" in reason:
         if "terminated_or_truncated" in reason:
-            return "terminated_during_pregrasp"
-        return "pregrasp_pose_failure"
-    if reason.startswith("grasp_"):
-        return "grasp_pose_failure"
-    if "approach" in reason:
-        return "terminated_during_approach"
+            return "terminated_during_placement"
+        return "initial_collision"
     if any(phase in reason for phase in ("close", "settle", "contract")):
         return "terminated_during_close"
     if "lift" in reason:

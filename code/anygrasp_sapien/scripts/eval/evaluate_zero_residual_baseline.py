@@ -14,7 +14,7 @@ PACKAGE_PARENT = Path(__file__).resolve().parents[3]
 if str(PACKAGE_PARENT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_PARENT))
 
-from anygrasp_sapien.control.dexhand_execute import DexHandExecutionConfig
+from anygrasp_sapien.control.free_hand_execute import FreeHandExecutionConfig
 from anygrasp_sapien.generator.hand_registry import get_hand_adapter
 from anygrasp_sapien.rl.baseline import load_object_list, sha256_file, summarize_attempts
 
@@ -115,10 +115,8 @@ def main() -> None:
 
 
 def _build_contract(args: argparse.Namespace, objects: tuple[str, ...]) -> dict:
-    executor_config = DexHandExecutionConfig(
+    executor_config = FreeHandExecutionConfig(
         lift_height_m=0.10,
-        move_steps=200,
-        approach_steps=80,
         lift_steps=100,
     )
     return {
@@ -128,8 +126,9 @@ def _build_contract(args: argparse.Namespace, objects: tuple[str, ...]) -> dict:
         "python": sys.executable,
         "env_id": "AnyGraspDexGraspNetPick-v1",
         "hand_type": args.hand_type,
-        "robot_uid": get_hand_adapter(args.hand_type).robodex_robot_uid,
-        "control_mode": "pd_ee_delta_pose",
+        "robot_uid": get_hand_adapter(args.hand_type).robodex_free_hand_uid,
+        "control_mode": "pd_joint_pos",
+        "execution_mode": "free_hand_spawn_at_generated_root",
         "camera_names": ["base_camera", "side_camera"],
         "lift_height_m": 0.10,
         "lift_success_threshold_m": 0.025,

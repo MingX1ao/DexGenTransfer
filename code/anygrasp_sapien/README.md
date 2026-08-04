@@ -105,12 +105,14 @@ python code/anygrasp_sapien/scripts/debug/execute_generator_grasp.py \
 ```
 
 The RL environment has a separate entry point. With no `--action`, it executes
-the zero robot-space residual and uses the required 0.10 m lift:
+the zero robot-space residual. The hand-only Sharpa root is spawned at the
+generated pose, its fingers close dynamically, and the root then performs the
+required 0.10 m lift:
 
 ```bash
 /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   code/anygrasp_sapien/scripts/debug/debug_grasp_generator_rl_env.py \
-  --env-id SharpaPickSpecificSingleYCB-v1 \
+  --env-id AnyGraspDexGraspNetPick-v1 \
   --obj-id 2 --seed 0 \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
@@ -153,7 +155,9 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
 ```
 
 Each attempt is an independent `AnyGraspDexGraspNetPick-v1` process with a zero
-robot-space residual and the canonical 0.10 m commanded lift. The evaluator
+robot-space residual and the canonical 0.10 m commanded lift. It uses
+`anygrasp_sharpa_hand_free` with no arm or IK: the root is placed at the generated
+pose and only the fingers are dynamically closed. The evaluator
 incrementally writes `baseline_report.json` and can resume with
 `--skip-existing --continue-on-error`. It records physical failure taxonomy
 separately from subprocess failures. No contact checkpoint or contact refiner is
@@ -164,8 +168,9 @@ SAPIEN.
 
 The first trainable policy is a small robot-space residual actor-critic. The
 GeneratorRuntime, segmentation model, MANO prediction, and retargeting remain
-frozen; each environment step still executes the complete pregrasp-to-lift
-macro action. A short run can be started with:
+frozen; each environment step executes the complete free-hand macro action
+(placement check, close, settle, contract, lift). A short
+run can be started with:
 
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \

@@ -42,43 +42,44 @@ class RewardTest(unittest.TestCase):
         )
         self.assertAlmostEqual(reward.terms["lift_progress"], 2.0)
 
-    def test_pregrasp_failure_is_classified_and_penalized(self):
+    def test_initial_collision_is_classified_and_penalized(self):
         execution = SimpleNamespace(
             initial_object_height=0.0,
             final_object_height=0.0,
             is_grasping_after_close=False,
             is_grasping_after_lift=False,
-            execution_status="rejected_pregrasp_pose",
-            failure_reason="pregrasp_position_error",
+            execution_status="initial_collision",
+            failure_reason="object_displaced_during_hand_placement",
         )
         reward = compute_reward(
             execution,
             action=np.zeros(8),
             retarget_error=0.0,
         )
-        self.assertEqual(reward.failure, "pregrasp_pose_failure")
-        self.assertEqual(reward.terms["pose_failure"], -2.0)
+        self.assertEqual(reward.failure, "initial_collision")
+        self.assertEqual(reward.terms["initial_collision"], -2.0)
+        self.assertEqual(reward.terms["lift_progress"], 0.0)
 
-    def test_grasp_pose_failure_is_classified(self):
+    def test_placement_termination_is_classified(self):
         execution = SimpleNamespace(
             initial_object_height=0.0,
             final_object_height=0.0,
             is_grasping_after_close=False,
             is_grasping_after_lift=False,
-            execution_status="rejected_grasp_pose",
-            failure_reason="grasp_position_not_converged",
+            execution_status="terminated_early",
+            failure_reason="environment_terminated_or_truncated_during_placement",
         )
         reward = compute_reward(
             execution,
             action=np.zeros(8),
             retarget_error=0.0,
         )
-        self.assertEqual(reward.failure, "grasp_pose_failure")
+        self.assertEqual(reward.failure, "terminated_during_placement")
 
     def test_phase_termination_categories(self):
         for phase, expected in (
-            ("approach", "terminated_during_approach"),
             ("close", "terminated_during_close"),
+            ("lift", "lost_during_lift"),
         ):
             execution = SimpleNamespace(
                 initial_object_height=0.0,

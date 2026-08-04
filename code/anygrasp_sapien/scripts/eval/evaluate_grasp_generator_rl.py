@@ -141,6 +141,9 @@ def main() -> None:
                     "grasping_after_close": bool(execution.is_grasping_after_close),
                     "initial_object_height": float(execution.initial_object_height),
                     "final_object_height": float(execution.final_object_height),
+                    "placement_object_displacement_m": float(
+                        execution.placement_object_displacement_m
+                    ),
                     "elapsed_s": time.perf_counter() - started_at,
                     "retarget_fit_error": {
                         name: float(value)
@@ -162,6 +165,10 @@ def main() -> None:
         "mean_elapsed_s": sum(row["elapsed_s"] for row in rows) / len(rows),
         "mean_final_height_delta_m": sum(
             row["final_object_height"] - row["initial_object_height"] for row in rows
+        )
+        / len(rows),
+        "mean_placement_object_displacement_m": sum(
+            row["placement_object_displacement_m"] for row in rows
         )
         / len(rows),
         "failure_counts": _failure_counts(rows),

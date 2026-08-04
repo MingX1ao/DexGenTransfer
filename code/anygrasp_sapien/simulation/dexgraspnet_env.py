@@ -6,6 +6,8 @@ import numpy as np
 import sapien
 import torch
 
+from anygrasp_sapien.simulation.free_hand_agent import FREE_SHARPA_ROBOT_UID
+
 
 ENV_ID = "AnyGraspDexGraspNetPick-v1"
 
@@ -71,6 +73,11 @@ def _install_env_class() -> None:
         This class lives outside RoboDex and reuses its robot/camera/reward logic.
         Only object discovery and scene loading are replaced.
         """
+
+        SUPPORTED_ROBOTS = [
+            *grasping.DexPickSingleYCBEnv.SUPPORTED_ROBOTS,
+            FREE_SHARPA_ROBOT_UID,
+        ]
 
         def __init__(
             self,
@@ -255,8 +262,43 @@ def _install_env_class() -> None:
                     init_qpos = init_qpos.expand(b, -1).clone()
                     self.agent.reset(init_qpos)
                     self.agent.robot.set_root_pose(sapien.Pose([-0.615, 0, 0]))
+                elif self.robot_uids == FREE_SHARPA_ROBOT_UID:
+                    init_qpos = torch.zeros(
+                        (b, len(self.agent.hand_joint_names)), device=self.device
+                    )
+                    self.agent.reset(init_qpos)
+                    # Keep the hand out of both scene cameras until generator inference
+                    # finishes. The RL executor places it at the generated root pose.
+                    self.agent.robot.set_root_pose(sapien.Pose([-1.5, 0, 0.5]))
                 else:
                     raise NotImplementedError(self.robot_uids)
+
+        def evaluate(self):
+            if self.robot_uids != FREE_SHARPA_ROBOT_UID:
+                return super().evaluate()
+            obj_to_goal_pos = self.goal_site.pose.p - self.obj.pose.p
+            is_obj_placed = (
+                torch.linalg.norm(obj_to_goal_pos, axis=1) <= self.goal_thresh
+            )
+            tip_positions = torch.stack(
+                [link.pose.p for link in self.agent.tip_links], dim=1
+            )
+            tip_distances = torch.linalg.norm(
+                tip_positions - self.obj.pose.p[:, None, :], dim=-1
+            )
+            is_grasped = torch.logical_and(
+                (tip_distances < 0.07).sum(dim=1) >= 2,
+                tip_distances.mean(dim=1) < 0.09,
+            )
+            return {
+                "is_grasped": is_grasped,
+                "obj_to_goal_pos": obj_to_goal_pos,
+                "is_obj_placed": is_obj_placed,
+                "is_robot_static": self.agent.is_static(0.2),
+                "success": torch.logical_and(
+                    is_obj_placed, self.agent.is_static(0.2)
+                ),
+            }
 
     DexGraspNetPickEnv = _DexGraspNetPickEnv
 

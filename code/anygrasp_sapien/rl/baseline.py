@@ -57,6 +57,9 @@ def summarize_attempts(attempts: list[dict[str, Any]]) -> dict[str, Any]:
         "grasp_after_close_rate": _mean_bool(completed, "grasping_after_close"),
         "mean_final_height_delta_m": _mean_delta(completed, "final_object_height"),
         "mean_max_height_delta_m": _mean_delta(completed, "max_object_height"),
+        "mean_placement_object_displacement_m": _mean_optional(
+            completed, "placement_object_displacement_m"
+        ),
         "mean_elapsed_s": _mean(completed, "elapsed_s"),
         "failure_counts": dict(sorted(failures.items())),
         "per_object": per_object,
@@ -83,3 +86,8 @@ def _mean(rows: list[dict[str, Any]], field: str) -> float | None:
     if not rows:
         return None
     return sum(float(row["summary"][field]) for row in rows) / len(rows)
+
+
+def _mean_optional(rows: list[dict[str, Any]], field: str) -> float | None:
+    values = [float(row["summary"][field]) for row in rows if field in row["summary"]]
+    return sum(values) / len(values) if values else None

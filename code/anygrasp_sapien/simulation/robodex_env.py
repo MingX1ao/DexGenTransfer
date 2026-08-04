@@ -56,6 +56,14 @@ def make_grasping_env(
     from mani_skill.utils import sapien_utils
     import numpy as np
 
+    from anygrasp_sapien.simulation.free_hand_agent import (
+        FREE_SHARPA_ROBOT_UID,
+        register_free_sharpa_agent,
+    )
+
+    if robot_uids == FREE_SHARPA_ROBOT_UID:
+        register_free_sharpa_agent()
+
     env_kwargs = {}
     if str(env_id) == "AnyGraspDexGraspNetPick-v1":
         from anygrasp_sapien.simulation.dexgraspnet_env import register_dexgraspnet_env

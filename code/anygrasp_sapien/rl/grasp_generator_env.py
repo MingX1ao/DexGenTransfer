@@ -8,10 +8,10 @@ import gymnasium as gym
 import numpy as np
 from gymnasium.error import ResetNeeded
 
-from anygrasp_sapien.control.dexhand_execute import (
-    DexHandExecutionConfig,
-    dexhand_joint_limits,
-    execute_refined_dexhand_grasp,
+from anygrasp_sapien.control.free_hand_execute import (
+    FreeHandExecutionConfig,
+    execute_free_hand_grasp,
+    free_hand_joint_limits,
 )
 from anygrasp_sapien.rl.action_transform import (
     RobotHandTarget,
@@ -35,7 +35,7 @@ class GraspGeneratorEnv(gym.Env):
         action_transform: RobotResidualTransform,
         executor: Callable[..., Any],
         camera_names: tuple[str, ...] = (),
-        execution_config: DexHandExecutionConfig | None = None,
+        execution_config: FreeHandExecutionConfig | None = None,
         reward_config: RewardConfig | None = None,
         condition_feature_size: int = 384,
         prior_size: int = 128,
@@ -47,7 +47,7 @@ class GraspGeneratorEnv(gym.Env):
         self.action_transform = action_transform
         self.executor = executor
         self.camera_names = list(camera_names)
-        self.execution_config = execution_config or DexHandExecutionConfig(
+        self.execution_config = execution_config or FreeHandExecutionConfig(
             lift_height_m=0.10
         )
         self.reward_config = reward_config or RewardConfig()
@@ -85,7 +85,7 @@ class GraspGeneratorEnv(gym.Env):
         joint_names = generator_runtime.retargeter.robot_joint_names
         action_transform = RobotResidualTransform(
             joint_names=joint_names,
-            joint_limits=dexhand_joint_limits(simulation_env, joint_names),
+            joint_limits=free_hand_joint_limits(simulation_env, joint_names),
             limits=residual_limits,
         )
         return cls(
@@ -93,7 +93,7 @@ class GraspGeneratorEnv(gym.Env):
             scene_points_fn=scene_points_fn,
             generator_runtime=generator_runtime,
             action_transform=action_transform,
-            executor=execute_refined_dexhand_grasp,
+            executor=execute_free_hand_grasp,
             **kwargs,
         )
 
@@ -186,9 +186,12 @@ class GraspGeneratorEnv(gym.Env):
             "observation": self.observation_packer.contract(runtime_observation),
             "action": self.action_transform.contract(),
             "execution": {
+                "mode": "free_hand_spawn_at_generated_root",
                 "lift_height_m": float(self.execution_config.lift_height_m),
-                "move_steps": int(self.execution_config.move_steps),
-                "approach_steps": int(self.execution_config.approach_steps),
+                "placement_steps": int(self.execution_config.placement_steps),
+                "close_steps": int(self.execution_config.close_steps),
+                "settle_steps": int(self.execution_config.settle_steps),
+                "contract_steps": int(self.execution_config.contract_steps),
                 "lift_steps": int(self.execution_config.lift_steps),
             },
             "reward": {
@@ -244,6 +247,7 @@ class _FailedExecution:
     initial_object_height: float = 0.0
     final_object_height: float = 0.0
     max_object_height: float = 0.0
+    placement_object_displacement_m: float = 0.0
     is_grasping_after_close: bool = False
     is_grasping_after_lift: bool = False
     execution_status: str = ""

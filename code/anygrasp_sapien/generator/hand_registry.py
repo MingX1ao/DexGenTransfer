@@ -21,6 +21,7 @@ RobotOrientSeedFn = Callable[[np.ndarray], np.ndarray | None]
 class HandAdapter:
     hand_type: str
     robodex_robot_uid: str
+    robodex_free_hand_uid: str
     default_policy_camera: str
     spec_factory: RobotHandSpecFactory
     orient_seed_from_mano_frame: RobotOrientSeedFn | None = None
@@ -59,6 +60,7 @@ _HAND_ADAPTERS: dict[str, HandAdapter] = {
     "sharpa_wave_right": HandAdapter(
         hand_type="sharpa_wave_right",
         robodex_robot_uid="panda_dual_sharpa_hand_trapezoid_base",
+        robodex_free_hand_uid="anygrasp_sharpa_hand_free",
         default_policy_camera="right_wrist_camera",
         spec_factory=_sharpa_spec,
         orient_seed_from_mano_frame=_sharpa_orient_seed,

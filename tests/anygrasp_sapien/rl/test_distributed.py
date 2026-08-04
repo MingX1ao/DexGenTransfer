@@ -51,10 +51,10 @@ def _rollout(rewards):
         "failures": ["lost_after_close"] * count,
         "reward_terms": [{} for _ in rewards],
         "retarget_errors": [{} for _ in rewards],
+        "placement_displacements_m": [0.0] * count,
         "rank": 0,
     }
 
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -13,7 +13,7 @@ PACKAGE_PARENT = Path(__file__).resolve().parents[3]
 if str(PACKAGE_PARENT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_PARENT))
 
-from anygrasp_sapien.control.dexhand_execute import DexHandExecutionConfig
+from anygrasp_sapien.control.free_hand_execute import FreeHandExecutionConfig
 from anygrasp_sapien.debug.video import save_mp4
 from anygrasp_sapien.generator.hand_registry import get_hand_adapter
 from anygrasp_sapien.generator.runtime import GeneratorRuntime, GeneratorRuntimeConfig
@@ -30,7 +30,7 @@ def parse_args() -> argparse.Namespace:
         description="Run one grasp-generator robot-space RL macro action."
     )
     parser.add_argument("--robodex-root", default="data/githubRepo/RoboDex")
-    parser.add_argument("--env-id", default="SharpaPickSpecificSingleYCB-v1")
+    parser.add_argument("--env-id", default="AnyGraspDexGraspNetPick-v1")
     parser.add_argument("--hand-type", default="sharpa_wave_right")
     parser.add_argument("--obj-id", type=int, default=2)
     parser.add_argument("--object-code", default=None)
@@ -68,8 +68,8 @@ def parse_args() -> argparse.Namespace:
         default=[],
         help="Camera to record; may be repeated.",
     )
-    parser.add_argument("--move-steps", type=int, default=200)
-    parser.add_argument("--approach-steps", type=int, default=80)
+    parser.add_argument("--placement-steps", type=int, default=2)
+    parser.add_argument("--close-steps", type=int, default=40)
     parser.add_argument("--lift-steps", type=int, default=100)
     return parser.parse_args()
 
@@ -78,16 +78,14 @@ def main() -> None:
     args = parse_args()
     hand_adapter = get_hand_adapter(args.hand_type)
     add_robodex_to_path(args.robodex_root)
-    execution_config = DexHandExecutionConfig(
+    execution_config = FreeHandExecutionConfig(
         lift_height_m=0.10,
-        move_steps=args.move_steps,
-        approach_steps=args.approach_steps,
+        placement_steps=args.placement_steps,
+        close_steps=args.close_steps,
         lift_steps=args.lift_steps,
     )
     max_episode_steps = (
-        execution_config.move_steps
-        + execution_config.preshape_steps
-        + execution_config.approach_steps
+        execution_config.placement_steps
         + execution_config.close_steps
         + execution_config.settle_steps
         + execution_config.contract_steps
@@ -97,13 +95,13 @@ def main() -> None:
     simulation_env = make_grasping_env(
         args.env_id,
         args.obj_id,
-        robot_uids=hand_adapter.robodex_robot_uid,
+        robot_uids=hand_adapter.robodex_free_hand_uid,
         dexgraspnet_mesh_root=args.dexgraspnet_mesh_root,
         dexgraspnet_mesh_scale=args.dexgraspnet_mesh_scale,
         dexgraspnet_object_code=args.object_code,
         enabled_scene_cameras=("base_camera", "side_camera"),
         enable_agent_cameras=False,
-        control_mode="pd_ee_delta_pose",
+        control_mode="pd_joint_pos",
         max_episode_steps=max_episode_steps,
     )
     runtime = GeneratorRuntime(
@@ -182,6 +180,9 @@ def main() -> None:
             "initial_object_height": execution.initial_object_height,
             "final_object_height": execution.final_object_height,
             "max_object_height": execution.max_object_height,
+            "placement_object_displacement_m": (
+                execution.placement_object_displacement_m
+            ),
             "retarget_fit_error": runtime_output_retarget_error(env),
             "elapsed_s": elapsed_s,
             "video_paths": video_paths,

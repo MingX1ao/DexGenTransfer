@@ -15,7 +15,7 @@ PACKAGE_PARENT = Path(__file__).resolve().parents[3]
 if str(PACKAGE_PARENT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_PARENT))
 
-from anygrasp_sapien.control.dexhand_execute import DexHandExecutionConfig
+from anygrasp_sapien.control.free_hand_execute import FreeHandExecutionConfig
 from anygrasp_sapien.generator.hand_registry import get_hand_adapter
 from anygrasp_sapien.generator.runtime import GeneratorRuntime, GeneratorRuntimeConfig
 from anygrasp_sapien.perception.generator_points import (
@@ -274,6 +274,7 @@ def collect_rollout(
         "failures": [],
         "reward_terms": [],
         "retarget_errors": [],
+        "placement_displacements_m": [],
         "rank": context.rank,
     }
     for episode in shard_episode_indices(args.episodes_per_update, context):
@@ -300,6 +301,9 @@ def collect_rollout(
             rollout["failures"].append(info.get("failure"))
             rollout["reward_terms"].append(info["reward_terms"])
             rollout["retarget_errors"].append(env._generated.retarget_fit_error)
+            rollout["placement_displacements_m"].append(
+                float(getattr(info["execution"], "placement_object_displacement_m", 0.0))
+            )
         finally:
             env.close()
     return rollout
@@ -317,6 +321,7 @@ def merge_rollouts(parts: list[dict]) -> dict:
         "failures",
         "reward_terms",
         "retarget_errors",
+        "placement_displacements_m",
     )}
     merged["episodes_per_rank"] = []
     for part in parts:
@@ -351,6 +356,9 @@ def rollout_metrics(
         },
         "reward_terms": _mean_dicts(rollout["reward_terms"]),
         "retarget_fit_error": _mean_dicts(rollout["retarget_errors"]),
+        "mean_placement_object_displacement_m": float(
+            np.mean(rollout["placement_displacements_m"])
+        ),
         "failure_counts": _counts(rollout["failures"]),
         "elapsed_s": elapsed_s,
         "episodes_per_second": len(rollout["rewards"]) / elapsed_s,
@@ -375,11 +383,9 @@ def _counts(values: list[str | None]) -> dict[str, int]:
 
 def make_episode_env(args: argparse.Namespace, runtime: GeneratorRuntime, object_code: str | None):
     hand_adapter = get_hand_adapter(args.hand_type)
-    execution_config = DexHandExecutionConfig(lift_height_m=0.10)
+    execution_config = FreeHandExecutionConfig(lift_height_m=0.10)
     max_episode_steps = (
-        execution_config.move_steps
-        + execution_config.preshape_steps
-        + execution_config.approach_steps
+        execution_config.placement_steps
         + execution_config.close_steps
         + execution_config.settle_steps
         + execution_config.contract_steps
@@ -389,12 +395,12 @@ def make_episode_env(args: argparse.Namespace, runtime: GeneratorRuntime, object
     simulation_env = make_grasping_env(
         args.env_id,
         args.obj_id,
-        robot_uids=hand_adapter.robodex_robot_uid,
+        robot_uids=hand_adapter.robodex_free_hand_uid,
         dexgraspnet_mesh_root=args.dexgraspnet_mesh_root,
         dexgraspnet_object_code=object_code,
         enabled_scene_cameras=("base_camera", "side_camera"),
         enable_agent_cameras=False,
-        control_mode="pd_ee_delta_pose",
+        control_mode="pd_joint_pos",
         max_episode_steps=max_episode_steps,
         sim_backend=getattr(args, "sim_backend", None),
         render_backend=getattr(args, "render_backend", None),
@@ -437,7 +443,7 @@ def build_rl_contract(
         joint_names=env.action_transform.joint_names,
         joint_limits=env.action_transform.joint_limits,
         hand_type=args.hand_type,
-        robot_uid=hand_adapter.robodex_robot_uid,
+        robot_uid=hand_adapter.robodex_free_hand_uid,
         normalization={
             "policy": {
                 "schema_version": ObservationNormalizer.schema_version,
@@ -452,7 +458,8 @@ def build_rl_contract(
         reward=asdict(env.reward_config),
         environment={
             "env_id": args.env_id,
-            "control_mode": "pd_ee_delta_pose",
+            "control_mode": "pd_joint_pos",
+            "execution_mode": "free_hand_spawn_at_generated_root",
             "camera_names": ["base_camera", "side_camera"],
             "lift_height_m": env.execution_config.lift_height_m,
             "executor": asdict(env.execution_config),
