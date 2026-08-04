@@ -176,6 +176,29 @@ class GraspGeneratorEnv(gym.Env):
     def render(self):
         return self.simulation_env.render()
 
+    def contract(self) -> dict[str, Any]:
+        if self._generated is None:
+            raise ResetNeeded("reset must be called before reading the contract")
+        runtime_observation = _runtime_observation(self._generated)
+        return {
+            "observation_dim": int(self.observation_space.shape[0]),
+            "action_dim": int(self.action_space.shape[0]),
+            "observation": self.observation_packer.contract(runtime_observation),
+            "action": self.action_transform.contract(),
+            "execution": {
+                "lift_height_m": float(self.execution_config.lift_height_m),
+                "move_steps": int(self.execution_config.move_steps),
+                "approach_steps": int(self.execution_config.approach_steps),
+                "lift_steps": int(self.execution_config.lift_steps),
+            },
+            "reward": {
+                "lift_height_m": float(self.reward_config.lift_height_m),
+                "lift_success_threshold_m": float(
+                    self.reward_config.lift_success_threshold_m
+                ),
+            },
+        }
+
     def close(self) -> None:
         self.simulation_env.close()
 

@@ -31,6 +31,37 @@ class ObservationPacker:
         self.action_transform = action_transform
         self.position_scale_m = float(position_scale_m)
 
+    @property
+    def field_sizes(self) -> dict[str, int]:
+        return {
+            "condition_feature": 0,
+            "prior_mu": 0,
+            "prior_logvar": 0,
+            "normalized_mano_grasp": 0,
+            "robot_root_translation": 3,
+            "robot_root_orientation": 3,
+            "robot_joints": len(self.action_transform.joint_names),
+            "object_bbox_center": 3,
+            "object_bbox_extent": 3,
+            "selected_point_fraction": 1,
+        }
+
+    def contract(self, observation: GraspRlObservation | None = None) -> dict[str, object]:
+        sizes = self.field_sizes
+        if observation is not None:
+            sizes["condition_feature"] = int(np.asarray(observation.condition_feature).size)
+            sizes["prior_mu"] = int(np.asarray(observation.prior_mu).size)
+            sizes["prior_logvar"] = int(np.asarray(observation.prior_logvar).size)
+            sizes["normalized_mano_grasp"] = int(
+                np.asarray(observation.normalized_mano_grasp).size
+            )
+        return {
+            "schema_version": self.schema_version,
+            "position_scale_m": self.position_scale_m,
+            "fields": [{"name": name, "size": size} for name, size in sizes.items()],
+            "action_transform": self.action_transform.contract(),
+        }
+
     def pack(self, observation: GraspRlObservation) -> np.ndarray:
         robot = observation.robot_target
         fields = (

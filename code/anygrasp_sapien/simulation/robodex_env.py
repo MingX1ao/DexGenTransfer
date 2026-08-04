@@ -48,6 +48,8 @@ def make_grasping_env(
     control_mode: str = "pd_joint_pos",
     render_mode: str = "rgb_array",
     max_episode_steps: int | None = None,
+    sim_backend: str | None = None,
+    render_backend: str | None = None,
 ):
     import task.grasping as grasping
     from mani_skill.sensors.camera import CameraConfig
@@ -195,6 +197,10 @@ def make_grasping_env(
     )
     if max_episode_steps is not None:
         make_kwargs["max_episode_steps"] = int(max_episode_steps)
+    if sim_backend is not None:
+        make_kwargs["sim_backend"] = str(sim_backend)
+    if render_backend is not None:
+        make_kwargs["render_backend"] = str(render_backend)
     return gym.make(env_id, **make_kwargs)
 
 

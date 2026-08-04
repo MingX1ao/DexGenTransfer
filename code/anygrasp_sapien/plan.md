@@ -355,7 +355,7 @@ Completed:
   observation.
 - Added CPU tests for action transformation, zero-residual equivalence, SO(3)
   composition, joint scaling and limits, observation packing, reward terms,
-  failure classification, and the terminal environment contract. All 15 tests
+  failure classification, and the terminal environment contract. All 22 tests
   pass with `/data/home/wjh/miniforge3/envs/grasp-generator/bin/python`.
 - Completed one real SAPIEN smoke test with the earlier DexGraspNet default: the
   environment produced a 726D observation, a 28D Sharpa action, executed the
@@ -370,20 +370,60 @@ Completed:
   close, and lift phase failures.
 - Added optional per-camera MP4 export to the independent RL debug script using
   the executor's existing recorded frames.
-- Expanded the focused CPU suite to 15 passing tests.
+- Expanded the focused CPU suite to 22 passing tests.
 - Added explicit DexGraspNet train/validation/test object lists under
   `configs/grasp_generator_rl/` and a resumable zero-residual baseline evaluator
   at `code/anygrasp_sapien/scripts/eval/evaluate_zero_residual_baseline.py`.
   The evaluator records checkpoint/object-list hashes, git commit, environment
   settings, per-object/per-seed summaries, and process/physical failure counts.
+- Added a frozen-backbone residual actor-critic with zero-mean initialization,
+  tanh-squashed Gaussian actions, residual anchoring, one-step/generalized PPO
+  updates, running observation normalization, and deterministic action means.
+- Added versioned RL checkpoint save/load with source checkpoint hashes, action
+  and observation contracts, reward/environment settings, optimizer state, and
+  RNG state. Incompatible contract fields are rejected on load.
+- Added `scripts/train/train_grasp_generator_rl.py` and
+  `scripts/eval/evaluate_grasp_generator_rl.py`; both use the existing fused
+  RGB-D point-cloud path and the no-contact frozen runtime. Training reuses the
+  complete macro executor and writes JSONL metrics plus resumable checkpoints.
+- Added torchrun-based multi-GPU rollout collection. Each rank binds the
+  generator and SAPIEN renderer to its local GPU and owns an independent PhysX
+  instance; global episode indices are sharded without overlap, rank 0 performs
+  PPO updates, and policy plus normalizer state are broadcast before the next
+  rollout.
 
 Latest verification (2026-08-04):
 
 - Command: `PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python -m unittest discover -s tests/anygrasp_sapien/rl -v`.
-- Result: 15 tests passed, including Gymnasium `check_env`, invalid action
-  handling, structured executor-exception handling, object-list validation, and
-  baseline metric aggregation.
+- Result: 22 tests passed, including policy sampling/log-probability, one-step
+  GAE, PPO parameter updates and zero-learning-rate stability, checkpoint round
+  trips, incompatible-contract rejection, distributed episode partitioning,
+  uneven-rank rollout merging, and local-GPU backend assignment.
 - `compileall` and `git diff --check` also pass.
+- Training and evaluation entry points parse successfully; a training dry run
+  prints the complete configuration without loading SAPIEN or checkpoints.
+- GPU PhysX initialization in SAPIEN 3 produces `SIGBUS` on this host even in a
+  single process. CPU PhysX with a rank-local SAPIEN CUDA renderer is stable, so
+  `physx_cpu` is the training default while segmentation, generation, rendering,
+  and policy inference remain on each rank's A100.
+- Completed a real two-GPU PPO smoke: both ranks collected one episode, rank 0
+  merged and updated the two-episode batch, and `latest.pt` recorded update 1,
+  step 2, and distributed world size 2. Artifacts:
+  `outputs/anygrasp_sapien/rl/smoke_2gpu/`.
+- Completed a real eight-GPU PPO smoke: all eight ranks collected one episode,
+  rank 0 updated the eight-episode batch and wrote metrics plus `latest.pt`.
+  The rollout took 16.80 s at 0.476 episodes/s. The global batch was 8 episodes,
+  with `episodes_per_rank=[1,1,1,1,1,1,1,1]`.
+- Resumed that eight-GPU checkpoint for update 2. Policy, optimizer, and
+  normalizer state loaded on rank 0, policy and normalizer were broadcast to all
+  ranks, and the next eight-episode update completed in 15.44 s at 0.518
+  episodes/s. The resulting checkpoint records update 2, step 16, and world
+  size 8. Artifacts: `outputs/anygrasp_sapien/rl/smoke_8gpu/latest.pt` and
+  `outputs/anygrasp_sapien/rl/smoke_8gpu/metrics.jsonl`.
+- Both eight-GPU smoke updates had 0/8 lift successes and all attempts were
+  classified as `lost_after_close`. These runs validate distributed execution,
+  checkpointing, and resume behavior only; they are too short to assess policy
+  learning.
 - A real-SAPIEN zero-residual smoke test selected a validation DexGraspNet object
   by stable object code, produced a 726D observation and 28D action, completed
   the 0.10 m lift sequence, and returned `lost_after_close` with structured
@@ -407,13 +447,25 @@ Partially completed:
   optional episode video export, invalid-action outcomes, and unexpected
   execution-exception conversion. Real-SAPIEN regression coverage for each
   failure category remains to be completed.
+- Phase 4 now has the residual policy, PPO update, checkpoint contract, and
+  train/eval entry points with CPU coverage plus real two/eight-GPU rollout and
+  eight-GPU resume validation. A longer training run and comparison against
+  random residuals remain to be measured.
+
+Next development steps:
+
+1. Run the documented eight-GPU configuration with a meaningful global batch,
+   initially `--total-updates 100 --episodes-per-update 64`.
+2. Evaluate saved policies on the fixed validation/test object lists and seeds,
+   comparing deterministic policy means against zero and random residuals.
+3. Inspect success rate, grasp-after-close rate, failure distribution, action
+   group magnitudes, PPO KL, and throughput before tuning reward or PPO settings.
+4. Complete the remaining zero-residual baseline seeds so the RL comparison is
+   multi-seed rather than seed-0 only.
 
 Not started:
 
 - Batched/vectorized execution and throughput profiling from Phase 3.
-- Residual actor, critic, PPO updates, checkpointing, resume, and evaluation from
-  Phase 4. The current debug script performs one attempt only and never updates
-  parameters.
 - Backbone or diffusion fine-tuning from Phases 5 and 6.
 
 ### Phase 0: Freeze the Baseline

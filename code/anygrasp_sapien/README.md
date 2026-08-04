@@ -160,6 +160,56 @@ separately from subprocess failures. No contact checkpoint or contact refiner is
 used by this command. Use `--dry-run` to inspect commands without starting
 SAPIEN.
 
+## Frozen Residual PPO
+
+The first trainable policy is a small robot-space residual actor-critic. The
+GeneratorRuntime, segmentation model, MANO prediction, and retargeting remain
+frozen; each environment step still executes the complete pregrasp-to-lift
+macro action. A short run can be started with:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/train/train_grasp_generator_rl.py \
+  --object-list configs/grasp_generator_rl/train_objects.txt \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
+  --total-updates 10 --episodes-per-update 8 \
+  --output-dir outputs/anygrasp_sapien/rl/train_seed0
+```
+
+Checkpoints store the source hashes and full action/observation/environment
+contract. Evaluate deterministic actor means with
+`scripts/eval/evaluate_grasp_generator_rl.py`; loading a checkpoint with a
+different hand, joint order, normalization, or feature dimension is rejected.
+
+For eight-GPU rollout collection, launch one process per GPU with `torchrun`:
+
+```bash
+VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json \
+  CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 PYTHONPATH=code \
+  /data/home/wjh/miniforge3/envs/grasp-generator/bin/torchrun \
+  --standalone --nproc_per_node=8 \
+  code/anygrasp_sapien/scripts/train/train_grasp_generator_rl.py \
+  --distributed \
+  --object-list configs/grasp_generator_rl/train_objects.txt \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
+  --sim-backend physx_cpu \
+  --total-updates 100 --episodes-per-update 64 \
+  --output-dir outputs/anygrasp_sapien/rl/train_seed0_8gpu
+```
+
+`episodes-per-update` remains the global PPO batch size, so 64 means eight
+episodes per GPU with eight processes. Each rank owns its SAPIEN environment,
+GeneratorRuntime, and local CUDA backends. Rank 0 merges rollouts, performs the
+PPO update, writes metrics/checkpoints, and broadcasts the updated policy and
+observation normalizer before the next rollout.
+
+The default simulation backend is `physx_cpu` because this host's PhysX GPU
+initialization is not stable in SAPIEN 3. GPU rendering, segmentation, grasp
+generation, and policy inference still run on the rank-local A100. If a host has
+validated GPU PhysX, pass `--sim-backend physx_cuda` explicitly.
+
 ## AnyGrasp Execution
 
 Single-object execution:

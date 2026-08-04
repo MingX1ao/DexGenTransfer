@@ -5,6 +5,39 @@ from anygrasp_sapien.rl.action_transform import (
 )
 from anygrasp_sapien.rl.observation import GraspRlObservation, ObservationPacker
 from anygrasp_sapien.rl.reward import GraspReward, RewardConfig, compute_reward
+from anygrasp_sapien.rl.policy import (
+    PolicyOutput,
+    ResidualActorCritic,
+    ResidualPolicy,
+    ResidualPolicyConfig,
+    SquashedGaussian,
+    SquashedNormal,
+)
+from anygrasp_sapien.rl.ppo import (
+    ObservationNormalizer,
+    PPOConfig,
+    PPOTrainer,
+    PPOUpdateMetrics,
+    RolloutBatch,
+    compute_gae,
+    make_rollout_batch,
+)
+from anygrasp_sapien.rl.checkpoint import (
+    CHECKPOINT_SCHEMA_VERSION,
+    CheckpointContractError,
+    build_contract,
+    capture_rng_state,
+    file_identity,
+    load_checkpoint,
+    restore_rng_state,
+    save_checkpoint,
+    validate_contract,
+)
+from anygrasp_sapien.rl.distributed import (
+    DistributedContext,
+    initialize_distributed,
+    shard_episode_indices,
+)
 
 __all__ = [
     "GraspReward",
@@ -15,4 +48,29 @@ __all__ = [
     "RobotResidualLimits",
     "RobotResidualTransform",
     "compute_reward",
+    "CHECKPOINT_SCHEMA_VERSION",
+    "CheckpointContractError",
+    "DistributedContext",
+    "ObservationNormalizer",
+    "PolicyOutput",
+    "PPOConfig",
+    "PPOTrainer",
+    "PPOUpdateMetrics",
+    "ResidualActorCritic",
+    "ResidualPolicy",
+    "ResidualPolicyConfig",
+    "RolloutBatch",
+    "SquashedNormal",
+    "SquashedGaussian",
+    "build_contract",
+    "capture_rng_state",
+    "compute_gae",
+    "file_identity",
+    "load_checkpoint",
+    "initialize_distributed",
+    "make_rollout_batch",
+    "restore_rng_state",
+    "save_checkpoint",
+    "shard_episode_indices",
+    "validate_contract",
 ]

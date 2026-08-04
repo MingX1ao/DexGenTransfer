@@ -22,6 +22,8 @@ class RobotResidualLimits:
 
 
 class RobotResidualTransform:
+    schema_version = 1
+
     def __init__(
         self,
         *,
@@ -40,6 +42,17 @@ class RobotResidualTransform:
     @property
     def action_size(self) -> int:
         return 6 + len(self.joint_names)
+
+    def contract(self) -> dict[str, object]:
+        return {
+            "schema_version": self.schema_version,
+            "palm_translation_m": float(self.limits.palm_translation_m),
+            "palm_rotation_rad": float(self.limits.palm_rotation_rad),
+            "joint_range_fraction": float(self.limits.joint_range_fraction),
+            "palm_offset_from_hand_root_m": self.palm_offset_from_hand_root_m,
+            "joint_names": list(self.joint_names),
+            "joint_limits": self.joint_limits.tolist(),
+        }
 
     def apply(self, baseline: RobotHandTarget, action: np.ndarray) -> RobotHandTarget:
         if tuple(baseline.joint_names) != self.joint_names:

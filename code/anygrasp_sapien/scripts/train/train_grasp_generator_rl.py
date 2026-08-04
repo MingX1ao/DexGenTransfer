@@ -1,0 +1,491 @@
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import json
+from pathlib import Path
+import sys
+import time
+
+import numpy as np
+import torch
+
+
+PACKAGE_PARENT = Path(__file__).resolve().parents[3]
+if str(PACKAGE_PARENT) not in sys.path:
+    sys.path.insert(0, str(PACKAGE_PARENT))
+
+from anygrasp_sapien.control.dexhand_execute import DexHandExecutionConfig
+from anygrasp_sapien.generator.hand_registry import get_hand_adapter
+from anygrasp_sapien.generator.runtime import GeneratorRuntime, GeneratorRuntimeConfig
+from anygrasp_sapien.perception.generator_points import (
+    build_world_fused_generator_pointcloud,
+)
+from anygrasp_sapien.perception.rgbd import extract_base_camera_rgbd
+from anygrasp_sapien.rl.baseline import load_object_list
+from anygrasp_sapien.rl.checkpoint import (
+    build_contract,
+    file_identity,
+    load_checkpoint,
+    save_checkpoint,
+)
+from anygrasp_sapien.rl.grasp_generator_env import GraspGeneratorEnv
+from anygrasp_sapien.rl.distributed import (
+    DistributedContext,
+    broadcast_int,
+    broadcast_module,
+    close_distributed,
+    gather_objects,
+    initialize_distributed,
+    shard_episode_indices,
+)
+from anygrasp_sapien.rl.ppo import (
+    ObservationNormalizer,
+    PPOConfig,
+    PPOTrainer,
+    make_rollout_batch,
+    seed_everything,
+)
+from anygrasp_sapien.rl.policy import ResidualActorCritic, ResidualPolicyConfig
+from anygrasp_sapien.simulation.robodex_env import add_robodex_to_path, make_grasping_env
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Train a frozen-backbone residual PPO grasp policy."
+    )
+    parser.add_argument("--robodex-root", default="data/githubRepo/RoboDex")
+    parser.add_argument("--env-id", default="AnyGraspDexGraspNetPick-v1")
+    parser.add_argument("--hand-type", default="sharpa_wave_right")
+    parser.add_argument("--obj-id", type=int, default=0)
+    parser.add_argument("--object-list", type=Path, default=None)
+    parser.add_argument("--generator-checkpoint", type=Path, required=True)
+    parser.add_argument("--segmentation-checkpoint", type=Path, required=True)
+    parser.add_argument("--generator-weights", choices=("ema", "model"), default="ema")
+    parser.add_argument("--dexgraspnet-mesh-root", type=Path, default=Path("data/githubRepo/DexGraspNet/meshdata"))
+    parser.add_argument("--mano-root", type=Path, default=Path("data/HandsAndObejects/mano"))
+    parser.add_argument("--hand-assets-root", type=Path, default=Path("data/HandsAndObejects/hands"))
+    parser.add_argument("--num-points", type=int, default=8192)
+    parser.add_argument("--segmentation-point-count", type=int, default=2048)
+    parser.add_argument("--diffusion-steps", type=int, default=100)
+    parser.add_argument("--retarget-landmark-fit-steps", type=int, default=75)
+    parser.add_argument("--source-max-depth-m", type=float, default=1.0)
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--policy-device", default="auto")
+    parser.add_argument(
+        "--sim-backend",
+        default="physx_cpu",
+        help="PhysX backend. CPU is the stable default for this one-env-per-rank path; use physx_cuda after validating the host driver.",
+    )
+    parser.add_argument("--render-backend", default="sapien_cuda")
+    parser.add_argument(
+        "--distributed",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Infer distributed rollout collection from torchrun by default.",
+    )
+    parser.add_argument("--dist-backend", choices=("nccl", "gloo"), default="nccl")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--total-updates", type=int, default=1000)
+    parser.add_argument("--episodes-per-update", type=int, default=32)
+    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    parser.add_argument("--update-epochs", type=int, default=4)
+    parser.add_argument("--minibatch-size", type=int, default=64)
+    parser.add_argument("--entropy-coef", type=float, default=0.01)
+    parser.add_argument("--residual-anchor-coef", type=float, default=0.01)
+    parser.add_argument("--hidden-size", type=int, nargs="+", default=(256, 256))
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--save-every", type=int, default=1)
+    parser.add_argument("--dry-run", action="store_true")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if args.dry_run:
+        print(json.dumps(vars(args), default=str, indent=2))
+        return
+    if args.total_updates <= 0 or args.episodes_per_update <= 0:
+        raise ValueError("--total-updates and --episodes-per-update must be positive")
+    context = initialize_distributed(args.distributed, backend=args.dist_backend)
+    try:
+        train(args, context)
+    finally:
+        close_distributed(context)
+
+
+def train(args: argparse.Namespace, context: DistributedContext) -> None:
+    _configure_rank_devices(args, context)
+    seed_everything(args.seed)
+    add_robodex_to_path(args.robodex_root)
+    hand_adapter = get_hand_adapter(args.hand_type)
+    runtime = GeneratorRuntime(
+        config=GeneratorRuntimeConfig(
+            generator_checkpoint=args.generator_checkpoint,
+            contact_checkpoint=None,
+            segmentation_checkpoint=args.segmentation_checkpoint,
+            generator_weights=args.generator_weights,
+            segmentation_point_count=args.segmentation_point_count,
+            mano_root=args.mano_root,
+            hand_assets_root=args.hand_assets_root,
+            diffusion_steps=args.diffusion_steps,
+            retarget_landmark_fit_steps=args.retarget_landmark_fit_steps,
+            device=args.device,
+            seed=args.seed + context.rank,
+        ),
+        hand_adapter=hand_adapter,
+    )
+    object_codes = (
+        load_object_list(args.object_list) if args.object_list is not None else (None,)
+    )
+    first_env = make_episode_env(args, runtime, object_codes[0])
+    try:
+        first_observation, _ = first_env.reset(seed=args.seed + context.rank)
+        contract = build_rl_contract(args, first_env, runtime, hand_adapter, object_codes)
+    finally:
+        first_env.close()
+
+    seed_everything(args.seed)
+    policy_device = _resolve_policy_device(args.policy_device)
+    policy = ResidualActorCritic(
+        first_observation.size,
+        contract["action_dim"],
+        config=ResidualPolicyConfig(hidden_sizes=tuple(args.hidden_size)),
+    ).to(policy_device)
+    normalizer = ObservationNormalizer(first_observation.size).to(policy_device)
+    trainer = PPOTrainer(
+        policy,
+        config=PPOConfig(
+            learning_rate=args.learning_rate,
+            update_epochs=args.update_epochs,
+            minibatch_size=args.minibatch_size,
+            entropy_coef=args.entropy_coef,
+            residual_anchor_coef=args.residual_anchor_coef,
+        ),
+        normalizer=normalizer,
+    )
+    start_update = 0
+    if args.resume is not None and context.is_main:
+        payload = load_checkpoint(
+            args.resume,
+            policy=policy,
+            expected_contract=contract,
+            optimizer=trainer.optimizer,
+            normalizer=normalizer,
+            map_location=policy_device,
+        )
+        start_update = int(payload.get("update", 0))
+    start_update = broadcast_int(start_update, context)
+    broadcast_module(policy, context)
+    broadcast_module(normalizer, context)
+    seed_everything(args.seed + context.rank)
+
+    if context.is_main:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        metrics_path = args.output_dir / "metrics.jsonl"
+    for update in range(start_update, args.total_updates):
+        started_at = time.perf_counter()
+        local_rollout = collect_rollout(
+            args,
+            context,
+            update,
+            object_codes,
+            runtime,
+            trainer,
+        )
+        gathered = gather_objects(local_rollout, context)
+        if context.is_main:
+            rollout = merge_rollouts(gathered)
+            normalizer.update(np.asarray(rollout["raw_observations"], dtype=np.float32))
+            batch = make_rollout_batch(
+                np.asarray(rollout["policy_observations"], dtype=np.float32),
+                np.asarray(rollout["actions"], dtype=np.float32),
+                np.asarray(rollout["log_probs"], dtype=np.float32),
+                np.asarray(rollout["rewards"], dtype=np.float32),
+                np.ones(len(rollout["rewards"]), dtype=np.float32),
+                np.asarray(rollout["values"], dtype=np.float32),
+                gamma=trainer.config.gamma,
+                gae_lambda=trainer.config.gae_lambda,
+            )
+            metrics = trainer.update(batch, normalize_observations=False)
+            row = rollout_metrics(
+                rollout,
+                metrics.as_dict(),
+                update=update + 1,
+                world_size=context.world_size,
+                elapsed_s=time.perf_counter() - started_at,
+            )
+            with metrics_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(row) + "\n")
+            print(json.dumps(row), flush=True)
+            if (update + 1) % args.save_every == 0 or update + 1 == args.total_updates:
+                save_checkpoint(
+                    args.output_dir / "latest.pt",
+                    policy=policy,
+                    contract=contract,
+                    optimizer=trainer.optimizer,
+                    normalizer=normalizer,
+                    step=(update + 1) * args.episodes_per_update,
+                    update=update + 1,
+                    metadata={
+                        "ppo": trainer.config.as_dict(),
+                        "policy": asdict(policy.config),
+                        "distributed_world_size": context.world_size,
+                    },
+                )
+        broadcast_module(policy, context)
+        broadcast_module(normalizer, context)
+
+
+def collect_rollout(
+    args: argparse.Namespace,
+    context: DistributedContext,
+    update: int,
+    object_codes: tuple[str | None, ...],
+    runtime: GeneratorRuntime,
+    trainer: PPOTrainer,
+) -> dict:
+    rollout = {
+        "raw_observations": [],
+        "policy_observations": [],
+        "actions": [],
+        "log_probs": [],
+        "values": [],
+        "rewards": [],
+        "successes": [],
+        "failures": [],
+        "reward_terms": [],
+        "retarget_errors": [],
+        "rank": context.rank,
+    }
+    for episode in shard_episode_indices(args.episodes_per_update, context):
+        global_episode = update * args.episodes_per_update + episode
+        object_code = object_codes[global_episode % len(object_codes)]
+        env = make_episode_env(args, runtime, object_code)
+        try:
+            observation, _ = env.reset(seed=args.seed + global_episode)
+            output = trainer.act(observation)
+            action = output.action.squeeze(0).cpu().numpy()
+            _, reward, _, _, info = env.step(action)
+            policy_observation = trainer.normalizer(
+                torch.as_tensor(
+                    observation, dtype=torch.float32, device=trainer.device
+                )
+            )
+            rollout["raw_observations"].append(observation)
+            rollout["policy_observations"].append(policy_observation.cpu().numpy())
+            rollout["actions"].append(action)
+            rollout["log_probs"].append(float(output.log_prob.squeeze(0).cpu()))
+            rollout["values"].append(float(output.value.squeeze(0).cpu()))
+            rollout["rewards"].append(float(reward))
+            rollout["successes"].append(bool(info["success"]))
+            rollout["failures"].append(info.get("failure"))
+            rollout["reward_terms"].append(info["reward_terms"])
+            rollout["retarget_errors"].append(env._generated.retarget_fit_error)
+        finally:
+            env.close()
+    return rollout
+
+
+def merge_rollouts(parts: list[dict]) -> dict:
+    merged = {key: [] for key in (
+        "raw_observations",
+        "policy_observations",
+        "actions",
+        "log_probs",
+        "values",
+        "rewards",
+        "successes",
+        "failures",
+        "reward_terms",
+        "retarget_errors",
+    )}
+    merged["episodes_per_rank"] = []
+    for part in parts:
+        merged["episodes_per_rank"].append(len(part["rewards"]))
+        for key in merged:
+            if key != "episodes_per_rank":
+                merged[key].extend(part[key])
+    return merged
+
+
+def rollout_metrics(
+    rollout: dict,
+    ppo_metrics: dict[str, float],
+    *,
+    update: int,
+    world_size: int,
+    elapsed_s: float,
+) -> dict:
+    actions = np.asarray(rollout["actions"])
+    return {
+        "update": update,
+        "episodes": len(rollout["rewards"]),
+        "world_size": world_size,
+        "episodes_per_rank": rollout["episodes_per_rank"],
+        "mean_reward": float(np.mean(rollout["rewards"])),
+        "success_rate": float(np.mean(rollout["successes"])),
+        "action_abs_mean": np.mean(np.abs(actions), axis=0).astype(float).tolist(),
+        "action_group_abs_mean": {
+            "palm_translation": float(np.abs(actions[:, :3]).mean()),
+            "palm_rotation": float(np.abs(actions[:, 3:6]).mean()),
+            "hand_joints": float(np.abs(actions[:, 6:]).mean()),
+        },
+        "reward_terms": _mean_dicts(rollout["reward_terms"]),
+        "retarget_fit_error": _mean_dicts(rollout["retarget_errors"]),
+        "failure_counts": _counts(rollout["failures"]),
+        "elapsed_s": elapsed_s,
+        "episodes_per_second": len(rollout["rewards"]) / elapsed_s,
+        "metrics": ppo_metrics,
+    }
+
+
+def _mean_dicts(rows: list[dict]) -> dict[str, float]:
+    names = sorted({name for row in rows for name in row})
+    return {
+        name: float(np.mean([float(row[name]) for row in rows if name in row]))
+        for name in names
+    }
+
+
+def _counts(values: list[str | None]) -> dict[str, int]:
+    return {
+        value: values.count(value)
+        for value in sorted({value for value in values if value is not None})
+    }
+
+
+def make_episode_env(args: argparse.Namespace, runtime: GeneratorRuntime, object_code: str | None):
+    hand_adapter = get_hand_adapter(args.hand_type)
+    execution_config = DexHandExecutionConfig(lift_height_m=0.10)
+    max_episode_steps = (
+        execution_config.move_steps
+        + execution_config.preshape_steps
+        + execution_config.approach_steps
+        + execution_config.close_steps
+        + execution_config.settle_steps
+        + execution_config.contract_steps
+        + execution_config.lift_steps
+        + 10
+    )
+    simulation_env = make_grasping_env(
+        args.env_id,
+        args.obj_id,
+        robot_uids=hand_adapter.robodex_robot_uid,
+        dexgraspnet_mesh_root=args.dexgraspnet_mesh_root,
+        dexgraspnet_object_code=object_code,
+        enabled_scene_cameras=("base_camera", "side_camera"),
+        enable_agent_cameras=False,
+        control_mode="pd_ee_delta_pose",
+        max_episode_steps=max_episode_steps,
+        sim_backend=getattr(args, "sim_backend", None),
+        render_backend=getattr(args, "render_backend", None),
+    )
+
+    def scene_points_fn(env, observation):
+        frames = {
+            name: extract_base_camera_rgbd(observation, name)
+            for name in ("base_camera", "side_camera")
+        }
+        return build_world_fused_generator_pointcloud(
+            frames,
+            num_points=args.num_points,
+            source_min_depth_m=0.0,
+            source_max_depth_m=args.source_max_depth_m,
+            seed=args.seed,
+        ).world_points
+
+    return GraspGeneratorEnv.from_runtime(
+        simulation_env=simulation_env,
+        scene_points_fn=scene_points_fn,
+        generator_runtime=runtime,
+        execution_config=execution_config,
+    )
+
+
+def build_rl_contract(
+    args: argparse.Namespace,
+    env: GraspGeneratorEnv,
+    runtime: GeneratorRuntime,
+    hand_adapter,
+    object_codes: tuple[str | None, ...],
+) -> dict:
+    return build_contract(
+        observation_dim=env.observation_space.shape[0],
+        action_dim=env.action_space.shape[0],
+        observation_fields=env.contract()["observation"]["fields"],
+        action_transform_version=env.action_transform.schema_version,
+        action_group_limits=env.action_transform.contract(),
+        joint_names=env.action_transform.joint_names,
+        joint_limits=env.action_transform.joint_limits,
+        hand_type=args.hand_type,
+        robot_uid=hand_adapter.robodex_robot_uid,
+        normalization={
+            "policy": {
+                "schema_version": ObservationNormalizer.schema_version,
+                "type": "running_mean_variance",
+                "observation_dim": int(env.observation_space.shape[0]),
+                "clip": 10.0,
+            },
+            "position_scale_m": env.observation_packer.position_scale_m,
+            "generator": runtime.metadata["generator_normalization"],
+            "target": runtime.metadata["target_normalization"],
+        },
+        reward=asdict(env.reward_config),
+        environment={
+            "env_id": args.env_id,
+            "control_mode": "pd_ee_delta_pose",
+            "camera_names": ["base_camera", "side_camera"],
+            "lift_height_m": env.execution_config.lift_height_m,
+            "executor": asdict(env.execution_config),
+            "sim_backend": _canonical_backend(getattr(args, "sim_backend", None)),
+            "render_backend": _canonical_backend(
+                getattr(args, "render_backend", None)
+            ),
+        },
+        source_generator_checkpoint=args.generator_checkpoint,
+        source_segmentation_checkpoint=args.segmentation_checkpoint,
+        generator_weights=args.generator_weights,
+        object_split={
+            "identity": (
+                None if args.object_list is None else file_identity(args.object_list)
+            ),
+            "objects": list(object_codes),
+        },
+    )
+
+
+def _resolve_policy_device(value: str) -> torch.device:
+    if value == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(value)
+
+
+def _configure_rank_devices(
+    args: argparse.Namespace, context: DistributedContext
+) -> None:
+    if not context.enabled:
+        return
+    if args.device == "auto":
+        args.device = f"cuda:{context.local_rank}"
+    if args.policy_device == "auto":
+        args.policy_device = f"cuda:{context.local_rank}"
+    args.sim_backend = _local_backend(args.sim_backend, context.local_rank)
+    args.render_backend = _local_backend(args.render_backend, context.local_rank)
+
+
+def _local_backend(backend: str | None, local_rank: int) -> str | None:
+    if backend is None or ":" in backend:
+        return backend
+    if backend in {"physx_cuda", "sapien_cuda", "cuda", "gpu"}:
+        return f"{backend}:{local_rank}"
+    return backend
+
+
+def _canonical_backend(backend: str | None) -> str | None:
+    return None if backend is None else backend.split(":", maxsplit=1)[0]
+
+
+if __name__ == "__main__":
+    main()
