@@ -49,6 +49,10 @@ class GeneratorRuntimeOutput:
     contact_points: np.ndarray | None
     contact_scores: np.ndarray | None
     object_center: np.ndarray
+    condition_feature: np.ndarray
+    prior_mu: np.ndarray
+    prior_logvar: np.ndarray
+    normalized_mano_grasp: np.ndarray
     wrist_translation: np.ndarray
     mano_orient: np.ndarray
     mano_hand_pose: np.ndarray
@@ -298,6 +302,22 @@ class GeneratorRuntime:
             contact_points=contact_raw,
             contact_scores=contact_scores,
             object_center=object_center,
+            condition_feature=prediction.condition_feature[0]
+            .detach()
+            .cpu()
+            .numpy()
+            .astype(np.float32),
+            prior_mu=prediction.prior_mu[0].detach().cpu().numpy().astype(np.float32),
+            prior_logvar=prediction.prior_logvar[0]
+            .detach()
+            .cpu()
+            .numpy()
+            .astype(np.float32),
+            normalized_mano_grasp=prediction.grasp_target[0]
+            .detach()
+            .cpu()
+            .numpy()
+            .astype(np.float32),
             wrist_translation=wrist.astype(np.float32),
             mano_orient=mano_orient,
             mano_hand_pose=mano_hand_pose,

@@ -104,6 +104,19 @@ python code/anygrasp_sapien/scripts/debug/execute_generator_grasp.py \
   --execute
 ```
 
+The RL environment has a separate entry point. With no `--action`, it executes
+the zero robot-space residual and uses the required 0.10 m lift:
+
+```bash
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/debug/debug_grasp_generator_rl_env.py \
+  --env-id SharpaPickSpecificSingleYCB-v1 \
+  --obj-id 2 --seed 0 \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
+  --output outputs/anygrasp_sapien/rl_zero_residual_obj2_seed0.json
+```
+
 Batch execution:
 
 ```bash

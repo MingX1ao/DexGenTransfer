@@ -24,3 +24,7 @@ code/archived/
 
 # .env
 .*
+
+
+# test
+tests/

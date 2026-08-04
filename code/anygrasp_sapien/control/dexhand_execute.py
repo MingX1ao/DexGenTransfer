@@ -67,6 +67,23 @@ class DexHandLiftResult:
     rotation_error_deg: float
 
 
+def dexhand_joint_limits(env, joint_names: list[str]) -> np.ndarray:
+    """Return controlled hand limits in retargeting joint order."""
+    agent = env.unwrapped.agent
+    hand_controller = _controller_contract(agent, agent.controller).hand
+    controller_names = getattr(
+        agent, "right_hand_joint_names", agent.hand_joint_names
+    )
+    normalized_controller_names = [
+        name.removeprefix("right_") for name in controller_names
+    ]
+    indices = {name: index for index, name in enumerate(normalized_controller_names)}
+    order = [indices[name.removeprefix("right_")] for name in joint_names]
+    low = np.asarray(hand_controller.single_action_space.low, dtype=np.float32)
+    high = np.asarray(hand_controller.single_action_space.high, dtype=np.float32)
+    return np.stack([low[order], high[order]], axis=1).astype(np.float32)
+
+
 def execute_ik_lift_dexhand_grasp(
     env,
     *,
@@ -376,7 +393,8 @@ def execute_refined_dexhand_grasp(
             failure_reason = _pose_failure_reason("lift", phase_records[-1])
     if terminated and execution_status == "completed":
         execution_status = "terminated_early"
-        failure_reason = "environment_terminated_or_truncated"
+        phase = phase_records[-1]["name"]
+        failure_reason = f"environment_terminated_or_truncated_during_{phase}"
     lift_arm_qpos = _current_arm_qpos(agent, arm_controller)
     phase_records.insert(
         0,
