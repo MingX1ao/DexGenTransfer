@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
+import time
 
 import numpy as np
 
@@ -32,6 +33,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--env-id", default="SharpaPickSpecificSingleYCB-v1")
     parser.add_argument("--hand-type", default="sharpa_wave_right")
     parser.add_argument("--obj-id", type=int, default=2)
+    parser.add_argument("--object-code", default=None)
+    parser.add_argument(
+        "--dexgraspnet-mesh-root",
+        type=Path,
+        default=Path("data/githubRepo/DexGraspNet/meshdata"),
+    )
+    parser.add_argument("--dexgraspnet-mesh-scale", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--generator-checkpoint", type=Path, required=True)
     parser.add_argument("--segmentation-checkpoint", type=Path, required=True)
@@ -90,6 +98,9 @@ def main() -> None:
         args.env_id,
         args.obj_id,
         robot_uids=hand_adapter.robodex_robot_uid,
+        dexgraspnet_mesh_root=args.dexgraspnet_mesh_root,
+        dexgraspnet_mesh_scale=args.dexgraspnet_mesh_scale,
+        dexgraspnet_object_code=args.object_code,
         enabled_scene_cameras=("base_camera", "side_camera"),
         enable_agent_cameras=False,
         control_mode="pd_ee_delta_pose",
@@ -133,6 +144,7 @@ def main() -> None:
         camera_names=tuple(args.video_camera),
     )
     try:
+        started_at = time.perf_counter()
         observation, _ = env.reset(seed=args.seed)
         action = (
             np.zeros(env.action_space.shape, dtype=np.float32)
@@ -140,6 +152,7 @@ def main() -> None:
             else np.asarray(args.action, dtype=np.float32)
         )
         _, reward, _, _, info = env.step(action)
+        elapsed_s = time.perf_counter() - started_at
         execution = info["execution"]
         video_paths = {}
         if args.video_dir is not None:
@@ -152,6 +165,7 @@ def main() -> None:
                     video_paths[camera_name] = str(video_path)
         summary = {
             "obj_id": args.obj_id,
+            "object_code": args.object_code,
             "seed": args.seed,
             "observation_size": int(observation.size),
             "action_size": int(env.action_space.shape[0]),
@@ -168,6 +182,8 @@ def main() -> None:
             "initial_object_height": execution.initial_object_height,
             "final_object_height": execution.final_object_height,
             "max_object_height": execution.max_object_height,
+            "retarget_fit_error": runtime_output_retarget_error(env),
+            "elapsed_s": elapsed_s,
             "video_paths": video_paths,
         }
         text = json.dumps(summary, indent=2)
@@ -177,6 +193,13 @@ def main() -> None:
             args.output.write_text(text + "\n")
     finally:
         env.close()
+
+
+def runtime_output_retarget_error(env: GraspGeneratorEnv) -> dict[str, float]:
+    return {
+        str(name): float(value)
+        for name, value in env._generated.retarget_fit_error.items()
+    }
 
 
 if __name__ == "__main__":

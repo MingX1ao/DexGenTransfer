@@ -355,7 +355,7 @@ Completed:
   observation.
 - Added CPU tests for action transformation, zero-residual equivalence, SO(3)
   composition, joint scaling and limits, observation packing, reward terms,
-  failure classification, and the terminal environment contract. All nine tests
+  failure classification, and the terminal environment contract. All 15 tests
   pass with `/data/home/wjh/miniforge3/envs/grasp-generator/bin/python`.
 - Completed one real SAPIEN smoke test with the earlier DexGraspNet default: the
   environment produced a 726D observation, a 28D Sharpa action, executed the
@@ -370,19 +370,35 @@ Completed:
   close, and lift phase failures.
 - Added optional per-camera MP4 export to the independent RL debug script using
   the executor's existing recorded frames.
-- Expanded the focused CPU suite to 13 passing tests.
+- Expanded the focused CPU suite to 15 passing tests.
+- Added explicit DexGraspNet train/validation/test object lists under
+  `configs/grasp_generator_rl/` and a resumable zero-residual baseline evaluator
+  at `code/anygrasp_sapien/scripts/eval/evaluate_zero_residual_baseline.py`.
+  The evaluator records checkpoint/object-list hashes, git commit, environment
+  settings, per-object/per-seed summaries, and process/physical failure counts.
 
 Latest verification (2026-08-04):
 
 - Command: `PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python -m unittest discover -s tests/anygrasp_sapien/rl -v`.
-- Result: 13 tests passed, including Gymnasium `check_env`, invalid action
-  handling, and structured executor-exception handling.
+- Result: 15 tests passed, including Gymnasium `check_env`, invalid action
+  handling, structured executor-exception handling, object-list validation, and
+  baseline metric aggregation.
 - `compileall` and `git diff --check` also pass.
-- The documented real-SAPIEN smoke test and independent debug smoke test remain
-  the latest GPU/simulator validation; they were not rerun during this update.
+- A real-SAPIEN zero-residual smoke test selected a validation DexGraspNet object
+  by stable object code, produced a 726D observation and 28D action, completed
+  the 0.10 m lift sequence, and returned `lost_after_close` with structured
+  retarget and timing diagnostics.
+- Completed the test split zero-residual baseline on 8 objects with seed 0:
+  8/8 processes completed, success rate 0/8, grasp-after-close rate 3/8,
+  failures `insufficient_lift=3` and `lost_after_close=5`, and mean runtime
+  12.67 s/attempt. Report:
+  `outputs/anygrasp_sapien/rl_baseline/test_seed0/baseline_report.json`.
 
 Partially completed:
 
+- Phase 0 has fixed 32/8/8 object lists and a completed test split seed-0
+  baseline. Test seeds 1 and 2 and train/validation reports remain before a
+  multi-seed RL comparison.
 - Phase 1 runtime exposure is sufficient for the single-environment baseline,
   but a batched torch-native runtime and explicit gradient-mode refactor are not
   implemented.
@@ -394,8 +410,6 @@ Partially completed:
 
 Not started:
 
-- Reproducible multi-object baseline reports and fixed train/validation/test
-  object lists from Phase 0.
 - Batched/vectorized execution and throughput profiling from Phase 3.
 - Residual actor, critic, PPO updates, checkpointing, resume, and evaluation from
   Phase 4. The current debug script performs one attempt only and never updates
@@ -424,6 +438,12 @@ Acceptance criteria:
   generator output;
 - failure categories cover all attempted episodes;
 - contact checkpoint and contact refiner are absent from the command and report.
+
+Current Phase 0 result: the fixed test split seed-0 report has complete attempt
+coverage, complete failure classification, and no process failures. Its
+zero-residual lift success is 0/8, so it is a frozen reference rather than a
+performance target. Run seeds 1 and 2 plus train/validation reports before PPO
+comparisons.
 
 ### Phase 1: Refactor Generator Inference
 

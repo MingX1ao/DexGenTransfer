@@ -135,6 +135,31 @@ Arguments after `--` are forwarded to `execute_generator_grasp.py`. Use
 `--obj-ids 2 3 4` instead of a range, or add `--dry-run` before `--` to inspect
 the generated commands.
 
+## Frozen RL Baseline
+
+The RL baseline uses explicit DexGraspNet object codes. The lists are fixed in
+`configs/grasp_generator_rl/{train,val,test}_objects.txt`; validation and test
+objects are disjoint from training and from each other. Run the zero-residual
+baseline with the same generator and segmentation checkpoints used by RL:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/eval/evaluate_zero_residual_baseline.py \
+  --object-list configs/grasp_generator_rl/test_objects.txt \
+  --seeds 0 1 2 \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
+  --output-dir outputs/anygrasp_sapien/rl_baseline/test
+```
+
+Each attempt is an independent `AnyGraspDexGraspNetPick-v1` process with a zero
+robot-space residual and the canonical 0.10 m commanded lift. The evaluator
+incrementally writes `baseline_report.json` and can resume with
+`--skip-existing --continue-on-error`. It records physical failure taxonomy
+separately from subprocess failures. No contact checkpoint or contact refiner is
+used by this command. Use `--dry-run` to inspect commands without starting
+SAPIEN.
+
 ## AnyGrasp Execution
 
 Single-object execution:
