@@ -27,6 +27,7 @@ from anygrasp_sapien.rl.checkpoint import (
     build_contract,
     file_identity,
     load_checkpoint,
+    resume_compatibility_contract,
     save_checkpoint,
 )
 from anygrasp_sapien.rl.grasp_generator_env import GraspGeneratorEnv
@@ -88,9 +89,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--total-updates", type=int, default=1000)
     parser.add_argument("--episodes-per-update", type=int, default=32)
-    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--update-epochs", type=int, default=4)
     parser.add_argument("--minibatch-size", type=int, default=64)
+    parser.add_argument("--clip-coef", type=float, default=0.2)
+    parser.add_argument("--target-kl", type=float, default=0.02)
+    parser.add_argument("--max-grad-norm", type=float, default=0.5)
     parser.add_argument("--entropy-coef", type=float, default=0.01)
     parser.add_argument("--residual-anchor-coef", type=float, default=0.01)
     parser.add_argument("--hidden-size", type=int, nargs="+", default=(256, 256))
@@ -108,6 +112,16 @@ def main() -> None:
         return
     if args.total_updates <= 0 or args.episodes_per_update <= 0:
         raise ValueError("--total-updates and --episodes-per-update must be positive")
+    if args.learning_rate < 0.0:
+        raise ValueError("--learning-rate must be non-negative")
+    if args.target_kl < 0.0:
+        raise ValueError("--target-kl must be non-negative")
+    if not 0.0 < args.clip_coef < 1.0:
+        raise ValueError("--clip-coef must be between 0 and 1")
+    if args.update_epochs <= 0 or args.minibatch_size <= 0:
+        raise ValueError("--update-epochs and --minibatch-size must be positive")
+    if args.max_grad_norm <= 0.0:
+        raise ValueError("--max-grad-norm must be positive")
     context = initialize_distributed(args.distributed, backend=args.dist_backend)
     try:
         train(args, context)
@@ -160,6 +174,9 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
             learning_rate=args.learning_rate,
             update_epochs=args.update_epochs,
             minibatch_size=args.minibatch_size,
+            clip_coef=args.clip_coef,
+            target_kl=(None if args.target_kl == 0.0 else args.target_kl),
+            max_grad_norm=args.max_grad_norm,
             entropy_coef=args.entropy_coef,
             residual_anchor_coef=args.residual_anchor_coef,
         ),
@@ -170,7 +187,7 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
         payload = load_checkpoint(
             args.resume,
             policy=policy,
-            expected_contract=contract,
+            expected_contract=resume_compatibility_contract(contract),
             optimizer=trainer.optimizer,
             normalizer=normalizer,
             map_location=policy_device,

@@ -181,6 +181,26 @@ Checkpoints store the source hashes and full action/observation/environment
 contract. Evaluate deterministic actor means with
 `scripts/eval/evaluate_grasp_generator_rl.py`; loading a checkpoint with a
 different hand, joint order, normalization, or feature dimension is rejected.
+The evaluation object list may differ from the training split, so held-out
+validation and test lists do not invalidate the checkpoint. Evaluation defaults
+to the stable `physx_cpu` backend on this host:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/eval/evaluate_grasp_generator_rl.py \
+  --checkpoint outputs/anygrasp_sapien/rl/train_seed0_8gpu/latest.pt \
+  --object-list configs/grasp_generator_rl/val_objects.txt \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
+  --episodes 32 \
+  --output outputs/anygrasp_sapien/rl/train_seed0_8gpu/val.json
+```
+
+PPO defaults to `--learning-rate 1e-4 --target-kl 0.02`. After each update
+epoch, the trainer recomputes KL over the complete rollout batch and skips the
+remaining epochs when the threshold is exceeded. Set `--target-kl 0` only to
+disable this guard. Metrics include `charts/update_epochs` and
+`charts/kl_early_stop`.
 
 For eight-GPU rollout collection, launch one process per GPU with `torchrun`:
 
@@ -195,6 +215,7 @@ VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
   --sim-backend physx_cpu \
+  --learning-rate 1e-4 --target-kl 0.02 \
   --total-updates 100 --episodes-per-update 64 \
   --output-dir outputs/anygrasp_sapien/rl/train_seed0_8gpu
 ```

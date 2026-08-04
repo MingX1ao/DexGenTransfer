@@ -15,6 +15,11 @@ import torch
 
 CHECKPOINT_SCHEMA_VERSION = 1
 
+# These fields describe where and how a policy was trained, but they do not
+# affect whether the policy can run in an otherwise compatible environment.
+RUNTIME_PROVENANCE_FIELDS = frozenset({"object_split", "source_git_commit"})
+RESUME_PROVENANCE_FIELDS = frozenset({"source_git_commit"})
+
 
 class CheckpointContractError(ValueError):
     pass
@@ -179,6 +184,28 @@ def validate_contract(
                 f"checkpoint contract mismatch for {key!r}: "
                 f"expected {expected_value!r}, got {actual_value!r}"
             )
+
+
+def runtime_compatibility_contract(contract: Mapping[str, Any]) -> dict[str, Any]:
+    """Return contract fields that must match when running a saved policy."""
+
+    return _without_contract_fields(contract, RUNTIME_PROVENANCE_FIELDS)
+
+
+def resume_compatibility_contract(contract: Mapping[str, Any]) -> dict[str, Any]:
+    """Return contract fields that must match when resuming policy training."""
+
+    return _without_contract_fields(contract, RESUME_PROVENANCE_FIELDS)
+
+
+def _without_contract_fields(
+    contract: Mapping[str, Any], fields: frozenset[str]
+) -> dict[str, Any]:
+    return {
+        str(key): _json_value(value)
+        for key, value in contract.items()
+        if key not in fields
+    }
 
 
 def capture_rng_state() -> dict[str, Any]:

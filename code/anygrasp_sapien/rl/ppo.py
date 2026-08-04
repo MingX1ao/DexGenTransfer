@@ -13,7 +13,7 @@ from anygrasp_sapien.rl.policy import PolicyOutput, ResidualActorCritic
 
 @dataclass(frozen=True)
 class PPOConfig:
-    learning_rate: float = 3e-4
+    learning_rate: float = 1e-4
     gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_coef: float = 0.2
@@ -25,7 +25,7 @@ class PPOConfig:
     minibatch_size: int = 64
     max_grad_norm: float = 0.5
     normalize_advantages: bool = True
-    target_kl: float | None = None
+    target_kl: float | None = 0.02
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -68,8 +68,10 @@ class PPOUpdateMetrics:
     clip_fraction: float
     explained_variance: float
     learning_rate: float
+    update_epochs: int
+    stopped_early: bool
 
-    def as_dict(self) -> dict[str, float]:
+    def as_dict(self) -> dict[str, float | int | bool]:
         return {
             "losses/policy_loss": self.policy_loss,
             "losses/value_loss": self.value_loss,
@@ -79,6 +81,8 @@ class PPOUpdateMetrics:
             "losses/clip_fraction": self.clip_fraction,
             "losses/explained_variance": self.explained_variance,
             "charts/learning_rate": self.learning_rate,
+            "charts/update_epochs": self.update_epochs,
+            "charts/kl_early_stop": self.stopped_early,
         }
 
 
@@ -281,11 +285,19 @@ class PPOTrainer:
 
         indices = np.arange(observations.shape[0])
         minibatch_size = max(1, min(self.config.minibatch_size, len(indices)))
-        metrics: list[tuple[float, float, float, float, float, float]] = []
-        for _ in range(self.config.update_epochs):
+        metrics: list[tuple[float, float, float, float]] = []
+        approx_kl = 0.0
+        clip_fraction = 0.0
+        epochs_completed = 0
+        stopped_early = False
+        for epoch in range(self.config.update_epochs):
             np.random.shuffle(indices)
             for start in range(0, len(indices), minibatch_size):
-                mb = torch.as_tensor(indices[start : start + minibatch_size], dtype=torch.long)
+                mb = torch.as_tensor(
+                    indices[start : start + minibatch_size],
+                    dtype=torch.long,
+                    device=self.device,
+                )
                 _, new_log_prob, entropy, new_value = self.policy.get_action_and_value(
                     observations[mb], actions[mb]
                 )
@@ -320,20 +332,34 @@ class PPOTrainer:
                 loss.backward()
                 nn.utils.clip_grad_norm_(self.policy.parameters(), self.config.max_grad_norm)
                 self.optimizer.step()
-                with torch.no_grad():
-                    approx_kl = ((ratio - 1.0) - log_ratio).mean()
-                    clip_fraction = (ratio.sub(1.0).abs() > self.config.clip_coef).float().mean()
                 metrics.append(
                     (
                         float(policy_loss.item()),
                         float(value_loss.item()),
                         float(entropy.mean().item()),
                         float(anchor_loss.item()),
-                        float(approx_kl.item()),
-                        float(clip_fraction.item()),
                     )
                 )
-            if self.config.target_kl is not None and metrics[-1][4] > self.config.target_kl:
+            epochs_completed = epoch + 1
+            with torch.no_grad():
+                _, current_log_probs, _, _ = self.policy.get_action_and_value(
+                    observations, actions
+                )
+                full_log_ratio = current_log_probs - old_log_probs
+                full_ratio = full_log_ratio.exp()
+                approx_kl = float(
+                    ((full_ratio - 1.0) - full_log_ratio).mean().item()
+                )
+                clip_fraction = float(
+                    (
+                        full_ratio.sub(1.0).abs() > self.config.clip_coef
+                    ).float().mean().item()
+                )
+            if (
+                self.config.target_kl is not None
+                and approx_kl > self.config.target_kl
+            ):
+                stopped_early = epochs_completed < self.config.update_epochs
                 break
         if not metrics:
             raise ValueError("rollout batch is empty")
@@ -352,10 +378,12 @@ class PPOTrainer:
             value_loss=float(mean_metrics[1]),
             entropy=float(mean_metrics[2]),
             anchor_loss=float(mean_metrics[3]),
-            approx_kl=float(mean_metrics[4]),
-            clip_fraction=float(mean_metrics[5]),
+            approx_kl=approx_kl,
+            clip_fraction=clip_fraction,
             explained_variance=explained_variance,
             learning_rate=float(self.optimizer.param_groups[0]["lr"]),
+            update_epochs=epochs_completed,
+            stopped_early=stopped_early,
         )
 
     def state_dict(self) -> dict[str, Any]:

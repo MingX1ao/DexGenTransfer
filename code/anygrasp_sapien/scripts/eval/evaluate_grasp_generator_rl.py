@@ -17,7 +17,10 @@ if str(PACKAGE_PARENT) not in sys.path:
 from anygrasp_sapien.generator.hand_registry import get_hand_adapter
 from anygrasp_sapien.generator.runtime import GeneratorRuntime, GeneratorRuntimeConfig
 from anygrasp_sapien.rl.baseline import load_object_list
-from anygrasp_sapien.rl.checkpoint import load_checkpoint
+from anygrasp_sapien.rl.checkpoint import (
+    load_checkpoint,
+    runtime_compatibility_contract,
+)
 from anygrasp_sapien.rl.ppo import ObservationNormalizer, PPOTrainer
 from anygrasp_sapien.rl.policy import ResidualActorCritic, ResidualPolicyConfig
 from anygrasp_sapien.simulation.robodex_env import add_robodex_to_path
@@ -52,7 +55,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--generator-weights", choices=("ema", "model"), default="ema")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--policy-device", default="auto")
-    parser.add_argument("--sim-backend", default="physx_cuda")
+    parser.add_argument(
+        "--sim-backend",
+        default="physx_cpu",
+        help="PhysX backend. CPU is the stable default on the validated host.",
+    )
     parser.add_argument("--render-backend", default="sapien_cuda")
     return parser.parse_args()
 
@@ -106,7 +113,7 @@ def main() -> None:
     load_checkpoint(
         args.checkpoint,
         policy=policy,
-        expected_contract=contract,
+        expected_contract=runtime_compatibility_contract(contract),
         optimizer=None,
         normalizer=normalizer,
         map_location=policy_device,

@@ -355,7 +355,7 @@ Completed:
   observation.
 - Added CPU tests for action transformation, zero-residual equivalence, SO(3)
   composition, joint scaling and limits, observation packing, reward terms,
-  failure classification, and the terminal environment contract. All 22 tests
+  failure classification, and the terminal environment contract. All 24 tests
   pass with `/data/home/wjh/miniforge3/envs/grasp-generator/bin/python`.
 - Completed one real SAPIEN smoke test with the earlier DexGraspNet default: the
   environment produced a 726D observation, a 28D Sharpa action, executed the
@@ -370,7 +370,7 @@ Completed:
   close, and lift phase failures.
 - Added optional per-camera MP4 export to the independent RL debug script using
   the executor's existing recorded frames.
-- Expanded the focused CPU suite to 22 passing tests.
+- Expanded the focused CPU suite to 24 passing tests.
 - Added explicit DexGraspNet train/validation/test object lists under
   `configs/grasp_generator_rl/` and a resumable zero-residual baseline evaluator
   at `code/anygrasp_sapien/scripts/eval/evaluate_zero_residual_baseline.py`.
@@ -395,10 +395,11 @@ Completed:
 Latest verification (2026-08-04):
 
 - Command: `PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python -m unittest discover -s tests/anygrasp_sapien/rl -v`.
-- Result: 22 tests passed, including policy sampling/log-probability, one-step
+- Result: 24 tests passed, including policy sampling/log-probability, one-step
   GAE, PPO parameter updates and zero-learning-rate stability, checkpoint round
-  trips, incompatible-contract rejection, distributed episode partitioning,
-  uneven-rank rollout merging, and local-GPU backend assignment.
+  trips, held-out runtime compatibility, KL early stopping,
+  incompatible-contract rejection, distributed episode partitioning, uneven-rank
+  rollout merging, and local-GPU backend assignment.
 - `compileall` and `git diff --check` also pass.
 - Training and evaluation entry points parse successfully; a training dry run
   prints the complete configuration without loading SAPIEN or checkpoints.
@@ -449,18 +450,24 @@ Partially completed:
   failure category remains to be completed.
 - Phase 4 now has the residual policy, PPO update, checkpoint contract, and
   train/eval entry points with CPU coverage plus real two/eight-GPU rollout and
-  eight-GPU resume validation. A longer training run and comparison against
-  random residuals remain to be measured.
+  eight-GPU resume validation. Held-out evaluation now ignores training-only
+  object-split and source-commit provenance while retaining strict runtime
+  compatibility checks. PPO now uses a conservative `1e-4` default learning
+  rate, recomputes full-batch KL after every update epoch, and stops remaining
+  epochs above the default `0.02` target. A longer training run and comparison
+  against random residuals remain to be measured.
 
 Next development steps:
 
-1. Run the documented eight-GPU configuration with a meaningful global batch,
-   initially `--total-updates 100 --episodes-per-update 64`.
-2. Evaluate saved policies on the fixed validation/test object lists and seeds,
+1. Run an eight-GPU stability check with global batch 64 for 3-5 updates and
+   confirm PPO KL, clip fraction, update epochs, and action magnitudes remain
+   controlled.
+2. If stable, run the documented eight-GPU configuration for 100 updates.
+3. Evaluate saved policies on the fixed validation/test object lists and seeds,
    comparing deterministic policy means against zero and random residuals.
-3. Inspect success rate, grasp-after-close rate, failure distribution, action
+4. Inspect success rate, grasp-after-close rate, failure distribution, action
    group magnitudes, PPO KL, and throughput before tuning reward or PPO settings.
-4. Complete the remaining zero-residual baseline seeds so the RL comparison is
+5. Complete the remaining zero-residual baseline seeds so the RL comparison is
    multi-seed rather than seed-0 only.
 
 Not started:
