@@ -388,7 +388,6 @@ def make_episode_env(args: argparse.Namespace, runtime: GeneratorRuntime, object
         execution_config.placement_steps
         + execution_config.close_steps
         + execution_config.settle_steps
-        + execution_config.contract_steps
         + execution_config.lift_steps
         + 10
     )
@@ -459,7 +458,7 @@ def build_rl_contract(
         environment={
             "env_id": args.env_id,
             "control_mode": "pd_joint_pos",
-            "execution_mode": "free_hand_spawn_at_generated_root",
+            "execution_mode": "free_hand_spawn_at_generated_root_direct_target",
             "camera_names": ["base_camera", "side_camera"],
             "lift_height_m": env.execution_config.lift_height_m,
             "executor": asdict(env.execution_config),

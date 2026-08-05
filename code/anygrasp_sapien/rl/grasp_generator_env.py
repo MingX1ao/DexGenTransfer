@@ -186,12 +186,11 @@ class GraspGeneratorEnv(gym.Env):
             "observation": self.observation_packer.contract(runtime_observation),
             "action": self.action_transform.contract(),
             "execution": {
-                "mode": "free_hand_spawn_at_generated_root",
+                "mode": "free_hand_spawn_at_generated_root_direct_target",
                 "lift_height_m": float(self.execution_config.lift_height_m),
                 "placement_steps": int(self.execution_config.placement_steps),
                 "close_steps": int(self.execution_config.close_steps),
                 "settle_steps": int(self.execution_config.settle_steps),
-                "contract_steps": int(self.execution_config.contract_steps),
                 "lift_steps": int(self.execution_config.lift_steps),
             },
             "reward": {

@@ -2,691 +2,465 @@
 
 ## 1. Goal
 
-Add a RoboDex/ManiSkill reinforcement-learning environment for post-training the
-grasp generator produced by
-`code/grasp_generator/scripts/train/train_grasp_generator.py`.
+Improve the physical grasp-and-lift success of the pretrained grasp generator
+with bounded robot-space residual control in RoboDex/ManiSkill.
 
-The supervised backbone already generates a MANO grasp from a partial scene point
-cloud. The generated grasp is first retargeted to the configured robot hand, but
-physical grasp-and-lift success is currently insufficient. The RL system will use
-the actual simulator outcome to learn a bounded correction to that retargeted
-robot-hand grasp.
+The supervised generator predicts a normalized 51D MANO grasp from a partial
+scene point cloud. That grasp is retargeted to the configured robot hand. RL
+does not initially modify the MANO prediction or learn low-level arm control;
+it corrects the retargeted robot palm pose and hand joint targets using the
+physical simulator outcome.
 
-The target pipeline is:
+The implemented baseline is:
 
 ```text
-RoboDex RGB-D observations
+RoboDex RGB-D
   -> fused world-frame point cloud
-  -> frozen point segmentation
-  -> pretrained grasp generator
+  -> frozen segmentation and grasp generator
   -> normalized 51D MANO grasp
   -> MANO-to-robot retargeting
-  -> baseline robot palm pose and hand joint targets
-  -> learned bounded robot-space residual
-  -> corrected robot palm pose and hand joint targets
-  -> spawn hand root at corrected generated pose
-  -> dynamic finger close and kinematic-root lift
-  -> grasp/lift reward
+  -> bounded robot palm/joint residual
+  -> free-hand close, settle, and 0.10 m root lift
+  -> terminal grasp/lift reward
 ```
 
-The first implementation should establish a stable residual-RL baseline. Direct
-diffusion-policy fine-tuning is a later stage and should only be attempted after
-the environment, rewards, and baseline evaluation are validated.
+The next observation experiment adds an object-centered contact-error
+representation before physical execution:
 
-## 2. Scope
+```text
+generator and contact head
+  -> desired object contact map
+retargeted robot candidate and object geometry
+  -> robot/object contact map without moving the simulated hand
+desired map - robot map
+  -> contact-error observation fused with robot state
+  -> residual correction
+  -> penetration validation
+  -> physical execution only after the candidate is valid
+```
+
+The first contact experiment remains a one-decision ablation. Iterative
+geometric correction and partial-close physical feedback are later stages.
+
+## 2. Scope and Constraints
 
 ### In Scope
 
-- RoboDex/ManiSkill simulation with the hand-only dexterous-hand assets already
-  supported by the generator runtime, initially `sharpa_wave_right` /
-  `anygrasp_sharpa_hand_free`.
-- DexGraspNet objects through `AnyGraspDexGraspNetPick-v1` as the initial object
-  domain.
-- The existing fused base-camera and side-camera point-cloud contract.
-- The existing segmentation checkpoint and generator checkpoint contracts.
-- A one-decision, macro-action Gymnasium environment: one policy action proposes
-  one corrected grasp and the environment executes the complete attempt.
-- Residual corrections to the retargeted robot palm pose and hand joint targets.
-- Rewards based on simulator state, initial-placement validity, grasp retention,
-  and lift.
-- Reproducible training, evaluation, checkpoints, metrics, and videos.
-- GPU-parallel ManiSkill environments after the single-environment contract is
-  proven correct.
+- `AnyGraspDexGraspNetPick-v1` with the hand-only
+  `anygrasp_sharpa_hand_free` Sharpa asset.
+- Fused base-camera and side-camera point clouds.
+- Frozen segmentation, grasp generator, and contact-map head for the first RL
+  experiments.
+- Residual corrections to robot palm translation, palm rotation, and hand
+  joint targets after MANO-to-robot retargeting.
+- A contact-error observation defined on the same object query points as the
+  contact-head output.
+- Pre-execution geometric penetration checks and rejection of candidates whose
+  penetration cannot be repaired within the residual bounds.
+- One-step residual PPO first, followed by iterative geometric correction and
+  approximate physical closed-loop control only after the ablations justify it.
+- Reproducible object splits, seeds, checkpoints, metrics, and evaluation.
 
-### Out of Scope
+### Out of Scope for the Current Baseline
 
-- Contact-head inference, learned contact maps, or contact-based refinement.
-- Reintroducing `ContactRefiner` into the RL path.
-- Mechanical-arm IK, reachability, collision, or low-level arm control in the RL
-  training environment. These remain part of a separate final-system evaluation.
-- Replacing the existing point segmentation model.
-- Joint training of segmentation and grasp generation.
-- Real-robot deployment or sim-to-real adaptation.
-- Pick-and-place goal optimization; the first task ends after a stable lift.
-- Multi-arm or dual-hand training before the single right-hand pipeline works.
+- The existing optimization-based `ContactRefiner`; the contact head supplies
+  an observation target rather than a fixed post-processing optimizer.
+- Mechanical-arm IK, reachability, approach planning, or low-level arm control.
+- Joint training of segmentation and generation.
+- Real-robot deployment and sim-to-real adaptation.
+- Pick-and-place optimization beyond stable grasp and lift.
+- Backbone or diffusion fine-tuning before residual control improves held-out
+  physical success.
 
-Physical collision and contact in SAPIEN remain part of the simulator. "No
-contact-based method" means that the policy and reward do not consume a learned
-contact map or contact-refinement output.
+The contact-map experiment deliberately starts with one scalar difference map.
+It does not initially add per-link maps, contact normals, impulses, or other
+contact channels. Palm pose and joint state remain available separately because
+a scalar object contact map does not uniquely determine the robot configuration.
 
-## 3. Existing Components and Constraints
+## 3. Fixed Contracts
 
-### 3.1 Grasp Representation
+### 3.1 Generator and Retargeting
 
-`GraspGeneratorModel` predicts a normalized 51D MANO target:
+`GraspGeneratorModel` predicts:
 
 - wrist translation: 3 values;
-- MANO global orientation: 3D axis-angle;
-- MANO hand pose: 45 values, or 15 axis-angle joint rotations.
+- MANO global axis-angle orientation: 3 values;
+- MANO hand pose: 45 values.
 
-The checkpoint also owns the target normalization contract. RL code must load
-and preserve that contract instead of introducing independent scales.
+The generator checkpoint owns the target normalization. The runtime performs
+segmentation, deterministic generation with `sample_latent=False`, target
+denormalization, MANO mesh generation, and MANO-to-robot retargeting. The
+segmentation and complete generator remain frozen during residual-only PPO.
 
-### 3.2 Runtime Inference
+A contact checkpoint must be trained from the exact generator checkpoint and
+weights selection used by RL. Its point source, point normalization, feature
+dimensions, and checkpoint hashes are part of the RL contract.
 
-`code/anygrasp_sapien/generator/runtime.py` currently performs:
+### 3.2 Robot Residual Action
 
-1. scene-point validation and normalization;
-2. frozen segmentation and object-point resampling;
-3. generator input selection and translation normalization;
-4. deterministic prior sampling with `sample_latent=False`;
-5. target denormalization;
-6. MANO mesh generation;
-7. MANO-to-robot retargeting.
-
-The public runtime returns NumPy arrays and is decorated with `torch.no_grad()`.
-`GraspGeneratorModel.sample()` is also decorated with `torch.no_grad()`. This is
-appropriate for debugging inference but cannot be used unchanged for end-to-end
-RL optimization.
-
-### 3.3 Execution
-
-`code/anygrasp_sapien/control/free_hand_execute.py` implements the RL macro action
-using the hand-only Sharpa URDF. The hand is kept outside the camera workspace
-during observation capture, then its root is placed directly at the corrected
-generator pose before the first contact simulation step. Execution has these
-phases:
-
-1. initialize fingers at the preshape target and validate placement;
-2. dynamically close fingers to the generated target;
-3. settle contacts;
-4. contract fingers;
-5. smoothly move the kinematic hand root upward by 0.10 m.
-
-It reports placement displacement, phase completion, initial/final/max object
-height, and grasp status after close and lift. A placement that displaces the
-object by more than the configured threshold is rejected as `initial_collision`.
-
-For this RL task, the executor's lift phase must use `lift_height_m=0.10`. This
-is the commanded palm displacement, not the smaller object-height threshold used
-to classify whether a completed lift retained the object.
-
-The full-arm executor in `dexhand_execute.py` remains available for separate
-robot-system evaluation but is not called by RL training or RL evaluation.
-
-### 3.4 RoboDex RL Code
-
-RoboDex includes PPO and DPPO trainers. Existing PPO assumes a conventional
-multi-step policy over flattened `state` observations and low-level controller
-actions. It cannot be connected directly to the current generator runtime.
-
-Useful components that may be reused selectively are:
-
-- PPO loss, GAE, logging, evaluation, and checkpoint conventions;
-- ManiSkill GPU vector-environment setup;
-- DPPO treatment of the last denoising steps;
-- behavior-cloning/KL anchors used to prevent pretrained-policy collapse.
-
-The new environment and policy contract must remain explicit instead of forcing
-the generator into the existing low-level action assumptions.
-
-### 3.5 Runtime Environment
-
-There is currently no conda environment named `robodex` on the machine. The
-validated project instructions use the `grasp-generator` environment with both
-the repository `code` directory and RoboDex root on `PYTHONPATH`. Initial work
-should continue with that environment unless dependency conflicts require a
-separate environment later.
-
-## 4. RL Problem Definition
-
-### 4.1 Episode Semantics
-
-One episode represents one grasp attempt:
-
-1. Reset the simulator and randomize the object pose.
-2. Capture the configured RGB-D views.
-3. Build the fused world-frame point cloud.
-4. Run segmentation and the pretrained generator once.
-5. Retarget the MANO output to a baseline robot palm pose and hand joint target.
-6. Return the policy observation.
-7. Accept one residual action.
-8. Apply and validate the residual on the retargeted robot-hand grasp.
-9. Place the hand root at the corrected pose, dynamically close the fingers, and
-   command a smooth 0.10 m hand-root lift.
-10. Return a terminal reward and structured diagnostics.
-
-The environment therefore has a horizon of one macro step, although that step
-contains multiple internal SAPIEN simulation steps. This directly assigns the
-physical outcome to the generated grasp and avoids learning a second low-level
-motion policy at the same time.
-
-### 4.2 Observation
-
-The initial observation should be a flat float tensor containing:
-
-- generator point-condition feature, currently 384D;
-- prior mean and log variance, currently 128D each;
-- baseline normalized 51D MANO grasp;
-- retargeted robot palm pose and normalized robot hand joint targets;
-- normalized object bounding-box center and extent;
-- optional compact segmentation diagnostics such as selected-point fraction.
-
-Do not initially expose ground-truth object pose, object identity, simulator
-contacts, or goal position to the actor. They may be logged or used by the critic
-only in a later asymmetric actor-critic experiment.
-
-Observation construction must be batched and deterministic for a fixed reset
-seed and checkpoint. Every field, order, dtype, normalization, and dimension must
-be recorded in the RL checkpoint.
-
-### 4.3 Action
-
-Retargeting runs before the policy action is applied. For a robot hand with `J`
-controlled hand joints, the action is a bounded `(6 + J)`-dimensional residual:
-3D robot palm translation, 3D robot palm rotation, and `J` robot joint-position
-corrections. The Gymnasium action space is
-`Box(-1, 1, shape=(6 + J,), dtype=float32)` and is therefore part of the
-hand-specific environment contract.
-
-Each component group has a configurable physical limit:
-
-- robot palm translation residual, initially no more than 2-3 cm per axis;
-- robot palm rotation residual, initially no more than 10-15 degrees;
-- per-joint robot hand residual, scaled by joint range and initially capped at a
-  conservative hand-specific value.
-
-Translation and robot joint residuals are additive. Palm rotation residuals must
-be composed in SO(3): convert the baseline and residual axis-angle values to
-rotation matrices, compose them, then convert back to axis-angle. Corrected hand
-joints must be clamped to the configured robot's limits. Joint names and ordering
-must come from the retargeting output and be recorded in the environment and
-checkpoint contracts.
-
-The corrected robot palm pose and joint targets are validated for finiteness and
-joint limits. Placement validity is checked from object displacement during the
-first simulator steps. Arm reachability is deliberately absent from this
-hand-only training task. RL must not modify the MANO prediction before
-retargeting in this baseline.
-
-Zero residual must reproduce the current generator-to-retargeting direct path
-within numerical tolerance. This is a required regression test.
-
-### 4.4 Policy
-
-The first actor is a small residual head initialized to produce a zero mean and a
-small standard deviation. It consumes the RL observation and defines a bounded
-Gaussian action distribution, using `tanh` squashing with the corresponding
-log-probability correction.
-
-Training stages:
-
-1. Freeze segmentation and the complete generator; train only residual actor and
-   value head.
-2. If stable improvement is observed, allow the point encoder/prior encoder to
-   update with a much smaller learning rate while keeping the diffusion decoder
-   frozen.
-3. Only after that, evaluate DPPO-style fine-tuning of the final diffusion
-   denoising steps.
-
-The actor must retain an anchor to the retargeted baseline grasp. Candidate
-anchors are residual L2, KL to the initial residual distribution, and a maximum
-per-group action bound. At least residual L2 and hard action bounds are required
-initially.
-
-### 4.5 Reward
-
-The initial reward should be terminal, physically grounded, and decomposed into
-logged terms:
+For a robot hand with `J` controlled joints, the action is a bounded `(6 + J)`
+vector in `Box(-1, 1)`:
 
 ```text
-success_lift_bonus       +10.0  grasp retained after required lift
-grasp_after_close_bonus   +2.0  object held after hand closure
-lift_progress             0..2  clipped continuous height increase
-initial_collision         -2.0  spawning the preshaped hand displaces the object
-early_termination         -1.0  simulator terminates before completion
-residual_penalty          -lambda * grouped residual norm
-retarget_penalty          -mu * clipped retarget fit error
+3 palm translation residuals
+3 palm axis-angle rotation residuals
+J robot joint-position residuals
 ```
 
-The lift phase must command the robot palm upward by 0.10 m. The canonical object
-success threshold remains distinct from that commanded motion: the object is
-still grasped at the end of the full lift phase and its final height has increased
-by at least 0.025 m. Both values must be explicit configuration fields rather
-than literals distributed through the environment.
+- Translation and joints are additive.
+- Palm rotation is composed in SO(3), not added as Euler angles.
+- Joint residuals are scaled by joint ranges and clamped to robot limits.
+- Joint names and ordering come from retargeting and are checkpointed.
+- Zero residual must reproduce the retargeted robot target within numerical
+  tolerance.
 
-The continuous lift term should be computed from simulator object height and
-clipped at the requested 0.10 m lift height. It must not reward merely
-approaching or hovering near the object. Success rate, rather than average shaped
-return, is the primary evaluation metric.
+The initial physical limits remain approximately 2-3 cm translation per axis,
+10-15 degrees rotation, and conservative hand-specific joint corrections.
 
-### 4.6 Termination and Failure Taxonomy
+### 3.3 Free-Hand Execution
 
-Every macro step terminates the episode. `info` must distinguish:
+The canonical executor uses no arm or IK:
+
+1. place the hand root at the corrected generated pose with preshaped fingers;
+2. validate placement displacement;
+3. dynamically close to the corrected target;
+4. settle;
+5. move the kinematic root upward by 0.10 m while holding that target.
+
+There is no fixed post-close contraction. A lift succeeds only when the object
+is still grasped after the complete lift and its final height increased by at
+least 0.025 m. The commanded hand motion and object success threshold are
+separate configuration fields.
+
+`physx_cpu` is the stable simulator backend on the current host. Rendering,
+segmentation, generation, and policy inference remain on rank-local GPUs.
+
+## 4. Observation Designs
+
+### 4.1 Current Baseline Observation
+
+The implemented actor observation is a flat 726D float vector:
+
+```text
+condition feature                         384
+prior mean                               128
+prior log variance                       128
+normalized MANO grasp                     51
+robot root translation                     3
+robot root axis-angle orientation           3
+normalized Sharpa joints                  22
+object bounding-box center                 3
+object bounding-box extent                 3
+segmentation selected-point fraction       1
+                                           ---
+                                           726
+```
+
+Robot/object positions are divided by 0.5 m, root orientation is divided by
+pi, and robot joints are mapped to `[-1, 1]`. PPO applies a checkpointed running
+mean/variance normalization and clips normalized values to `[-10, 10]`.
+
+The actor does not receive object identity, ground-truth object pose, simulator
+contacts, reward, or failure labels.
+
+### 4.2 Contact-Error Observation
+
+The contact head predicts a desired scalar heatmap on object query points:
+
+```text
+C_desired[i] = predicted desired contact score at object point i
+```
+
+Given the retargeted robot palm pose `T` and joint state `q`, forward kinematics
+and hand geometry produce a robot/object map on the same ordered query points:
+
+```text
+C_robot(T, q)[i] = contact score induced by the current robot candidate
+```
+
+This computation is virtual: the simulated hand and object do not move. The
+first contact feature is only their difference:
+
+```text
+C_error(T, q) = C_desired - C_robot(T, q)
+```
+
+`C_desired` and `C_robot` must use the same query points, coordinate contract,
+score range, and distance-to-contact convention. Point order must never be
+treated as a stable semantic ordering by an MLP.
+
+The proposed encoder consumes object-centered point coordinates paired with the
+scalar error:
+
+```text
+PointEncoder([point_xyz - object_center, C_error])
+  -> fixed-size contact-error embedding
+```
+
+It is fused with a hand-state encoder containing at least:
+
+- robot palm pose relative to the object;
+- normalized robot joint positions;
+- object bounding-box extent;
+- any compact state needed to map the embedding to robot-space residuals.
+
+The first implementation should not assume that contact error replaces all hand
+state. The scalar map is deliberately simple and is many-to-one with respect to
+robot posture.
+
+### 4.3 Observation Ablations
+
+Use identical object/seed sequences and PPO settings for:
+
+1. **A: Current baseline** - the existing 726D observation.
+2. **B: Augmented** - current observation plus the contact-error embedding.
+3. **C: Contact-centric** - contact-error embedding plus compact robot/object
+   state, without generator latent features or normalized MANO output.
+
+The primary question is whether contact error improves physical success and
+sample efficiency. Only after B improves A should C be used to test whether the
+contact representation can replace the high-dimensional generator features.
+
+## 5. Pre-Execution Geometric Correction
+
+### 5.1 Virtual State Zero
+
+After generation and retargeting, `(T0, q0)` defines a virtual robot candidate.
+Before moving the simulated hand:
+
+1. compute `C_desired` from the frozen contact head;
+2. compute `C_robot(T0, q0)` from robot hand and object geometry;
+3. compute `C_error(T0, q0)`;
+4. compute geometric penetration diagnostics;
+5. build the policy observation.
+
+The contact observation remains only the scalar map difference. Penetration is
+a separate validity condition rather than an expanded contact representation.
+
+### 5.2 Penetration Handling
+
+Execution must begin from a candidate without obvious hand/object penetration.
+The policy should repair small, bounded errors; candidates whose penetration
+cannot be corrected within the action limits should not enter physical
+execution.
+
+For the first one-step ablation:
+
+```text
+(T0, q0)
+  -> virtual contact-error observation
+  -> one residual action
+  -> corrected candidate (T1, q1)
+  -> recompute penetration and contact error
+  -> execute if valid, otherwise return a structured pre-execution failure
+```
+
+Separate thresholds should distinguish:
+
+- a recoverable candidate that may be corrected by the bounded residual;
+- an obviously invalid generator/retarget result that should be rejected;
+- a corrected candidate that remains invalid and must not be spawned.
+
+Rejected pre-policy generator samples and post-action penetration failures must
+be logged separately so PPO is not trained against failures it could not affect.
+Thresholds and the exact geometry source must be checkpointed.
+
+### 5.3 Iterative Geometric Correction
+
+After the single-action ablations, allow a small fixed maximum number `K` of
+virtual correction steps:
+
+```text
+s_k = contact error and robot state at (T_k, q_k)
+a_k = bounded residual
+(T_{k+1}, q_{k+1}) = apply(a_k)
+recompute contact error and penetration
+stop when valid or when K is exhausted
+```
+
+No simulator state advances during this loop. The final physical grasp-and-lift
+outcome remains the principal reward. Step count and residual magnitude should
+be penalized so the policy does not make unnecessary oscillating corrections.
+
+This stage is a learned geometric refiner supervised by downstream physical
+success; it is distinct from reintroducing the fixed optimization-based
+`ContactRefiner`.
+
+## 6. Later Approximate Closed-Loop Control
+
+Only after contact-error ablations and virtual correction improve the held-out
+success rate should execution expose another policy decision:
+
+```text
+validated virtual candidate
+  -> move to preshape
+  -> partial finger close
+  -> observe current robot/object contact map
+  -> recompute contact error against C_desired
+  -> one bounded palm/joint correction
+  -> complete close, settle, and lift
+```
+
+At this stage the observed robot contact map is computed from the current
+physical hand/object state, but it uses the same scalar map and query-point
+contract as the pre-execution representation. This creates approximate
+closed-loop control without immediately introducing a low-level controller.
+
+The environment horizon, reward attribution, termination taxonomy, checkpoint
+schema, and PPO rollout logic must be versioned when this second decision is
+introduced. Physical object displacement before the second action must be part
+of the observation and diagnostics.
+
+## 7. Reward and Failures
+
+The implemented terminal reward is decomposed as:
+
+```text
+success_lift_bonus       +10.0
+grasp_after_close_bonus   +2.0
+lift_progress             0..2
+initial_collision         -2.0
+early_termination         -1.0
+residual_penalty          -lambda * residual norm
+retarget_penalty          -mu * retarget fit error
+```
+
+Success rate, not shaped return, is the primary metric. The failure taxonomy
+must distinguish at least:
 
 - `success`;
+- pre-policy invalid generator/retarget candidate;
+- corrected candidate still penetrating;
 - `initial_collision`;
-- `terminated_during_placement`;
-- `terminated_during_close`;
+- placement, close, or lift termination;
 - `lost_after_close`;
 - `lost_during_lift`;
 - `insufficient_lift`;
-- `retarget_failure`;
-- `invalid_action`;
-- unexpected execution exceptions.
+- retarget failure, invalid action, and execution exception.
 
-Expected physical failures should not raise Python exceptions. Unexpected
-contract violations should fail fast in development and be counted explicitly
-in long-running training.
+Expected physical failures return structured outcomes. Contract violations fail
+fast in development and are counted explicitly in long-running jobs.
 
-## 5. Proposed Code Layout
+## 8. Current Status (2026-08-05)
 
-Keep project-specific RL code under `code/anygrasp_sapien` instead of editing the
-vendored RoboDex checkout wherever possible.
+### Completed Foundation
 
-```text
-code/anygrasp_sapien/
-  control/
-    free_hand_execute.py           # spawn, dynamic close, and root-lift executor
-  simulation/
-    free_hand_agent.py             # hand-only Sharpa ManiSkill agent
-  generator/
-    runtime.py                    # existing debug runtime
-    torch_runtime.py              # batched torch inference contract
-  rl/
-    __init__.py
-    action_transform.py           # bounded robot-space residual and SO(3) composition
-    observation.py                # stable feature packing contract
-    reward.py                     # reward terms and failure classification
-    grasp_generator_env.py        # Gymnasium macro-action environment
-    vector_executor.py            # batched phased RoboDex execution
-    policy.py                     # residual actor and value network
-    ppo.py                        # algorithm glue or RoboDex PPO adaptation
-    checkpoint.py                 # checkpoint schema and compatibility checks
-  scripts/
-    train/
-      train_grasp_generator_rl.py
-    eval/
-      evaluate_grasp_generator_rl.py
-    debug/
-      debug_grasp_generator_rl_env.py
-```
+- Hand-specific 28D Sharpa residual transformation, zero-residual equivalence,
+  observation packing, reward decomposition, and one-step Gymnasium contract.
+- Hand-only execution with direct generated-root placement, dynamic close,
+  settle, and root lift; arm IK and fixed post-close contraction are absent.
+- Frozen residual actor-critic, tanh-squashed Gaussian policy, PPO, observation
+  normalization, strict checkpoint contracts, deterministic evaluation, and
+  resumable torchrun rollout collection.
+- Fixed 32/8/8 train/validation/test object lists, resumable baseline reporting,
+  debug rendering, and structured physical/process failures.
+- Real single-, two-, and eight-process SAPIEN/PPO smoke coverage, including
+  checkpoint resume. CPU PhysX is the stable backend on this host.
+- Focused CPU tests, compile checks, and dry-run coverage for training,
+  evaluation, and PPO hyperparameter search.
 
-Tests should live under a new focused test directory, for example:
+Historical full-arm artifacts are provenance only and are incompatible with the
+free-hand execution contract.
+
+### Latest Measured Results
+
+The free-hand zero-residual test baseline contains 8 objects and seeds 0, 1, 2:
 
 ```text
-tests/anygrasp_sapien/rl/
-  test_action_transform.py
-  test_observation_contract.py
-  test_reward.py
-  test_checkpoint.py
-  test_zero_residual.py
+attempts                         24
+lift successes                    0
+grasping after close              9  (37.5%)
+initial collision                 6
+insufficient lift                 9
+lost after close                  9
+process failures                  0
 ```
 
-Exact names may follow repository conventions discovered during implementation,
-but ownership boundaries should remain the same.
+The short single-process PPO experiment used 10 updates and 80 episodes for its
+current checkpoint. It produced one sampled rollout success, but every update
+stopped after one PPO epoch because KL exceeded the 0.02 target; clip fraction
+was also high. This validates the training path, not policy improvement.
 
-## 6. Implementation Phases
+A resumable PPO grid-search driver now evaluates short global-batch-64 trials
+and ranks learning rate, clip coefficient, and target-KL configurations. A
+stable configuration and deterministic held-out evaluation are still required.
 
-### Current Status (2026-08-04)
+### Remaining Gaps
 
-Completed:
+- Train and validation zero-residual baselines are incomplete.
+- No deterministic trained-policy result yet demonstrates improvement over zero
+  or random residuals.
+- The matching new contact-head checkpoint is not yet available.
+- Contact-error observation, virtual penetration validation, and observation
+  ablations are not implemented.
+- Generator inference and physical execution are not fully batched/vectorized.
+- Backbone and diffusion fine-tuning have not started.
 
-- Added hand-specific robot-space residual transformation after MANO-to-robot
-  retargeting. The action contains robot palm translation, palm rotation, and
-  robot hand joint residuals; zero action preserves the retargeted target.
-- Added versioned flat observation packing for generator features, prior
-  statistics, normalized MANO output, retargeted robot target, object bounds,
-  and segmentation diagnostics.
-- Added terminal reward decomposition and failure classification with a 0.10 m
-  commanded lift and a separate 0.025 m object-height success threshold.
-- Added a one-step Gymnasium macro-action environment that reuses
-  `execute_free_hand_grasp` to spawn the hand root at the generated pose, then
-  dynamically close, settle, contract, and lift without an arm or IK.
-- Added a separate RL debug entry point at
-  `code/anygrasp_sapien/scripts/debug/debug_grasp_generator_rl_env.py`. It runs
-  one object/seed with a zero or manually supplied robot-space residual and does
-  not update policy or generator parameters.
-- Extended `GeneratorRuntimeOutput` with condition features, prior mean/log
-  variance, and the normalized 51D MANO prediction required by the RL
-  observation.
-- Added CPU tests for action transformation, zero-residual equivalence, SO(3)
-  composition, joint scaling and limits, observation packing, reward terms,
-  failure classification, and the terminal environment contract. All 27 tests
-  pass with `/data/home/wjh/miniforge3/envs/grasp-generator/bin/python`.
-- Completed one real SAPIEN smoke test with the earlier DexGraspNet default: the
-  environment produced a 726D observation, a 28D Sharpa action, executed the
-  0.10 m lift phase, and returned structured reward/failure diagnostics.
-- Completed an end-to-end smoke test with the independent RL debug script using
-  the default `SharpaPickSpecificSingleYCB-v1` environment.
-- Completed Gymnasium checker coverage for the one-step macro environment.
-- Invalid action shape, bounds, and finiteness now produce a terminal
-  `invalid_action` outcome without entering the executor. Unexpected executor
-  exceptions produce a structured `execution_exception` outcome.
-- Expanded early-termination classification to preserve placement, close, and
-  lift phase failures.
-- Added optional per-camera MP4 export to the independent RL debug script using
-  the executor's existing recorded frames.
-- Expanded the focused CPU suite to 27 passing tests.
-- Added explicit DexGraspNet train/validation/test object lists under
-  `configs/grasp_generator_rl/` and a resumable zero-residual baseline evaluator
-  at `code/anygrasp_sapien/scripts/eval/evaluate_zero_residual_baseline.py`.
-  The evaluator records checkpoint/object-list hashes, git commit, environment
-  settings, per-object/per-seed summaries, and process/physical failure counts.
-- Added a frozen-backbone residual actor-critic with zero-mean initialization,
-  tanh-squashed Gaussian actions, residual anchoring, one-step/generalized PPO
-  updates, running observation normalization, and deterministic action means.
-- Added versioned RL checkpoint save/load with source checkpoint hashes, action
-  and observation contracts, reward/environment settings, optimizer state, and
-  RNG state. Incompatible contract fields are rejected on load.
-- Added `scripts/train/train_grasp_generator_rl.py` and
-  `scripts/eval/evaluate_grasp_generator_rl.py`; both use the existing fused
-  RGB-D point-cloud path and the no-contact frozen runtime. Training reuses the
-  free-hand macro executor and writes JSONL metrics plus resumable checkpoints.
-- Added torchrun-based multi-GPU rollout collection. Each rank binds the
-  generator and SAPIEN renderer to its local GPU and owns an independent PhysX
-  instance; global episode indices are sharded without overlap, rank 0 performs
-  PPO updates, and policy plus normalizer state are broadcast before the next
-  rollout.
+## 9. Development Phases
 
-Latest verification (2026-08-04):
+### Phase 0: Stabilize the Existing PPO Baseline
 
-- Command: `PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python -m unittest discover -s tests/anygrasp_sapien/rl -v`.
-- Result: 27 tests passed, including free-hand root-pose helpers, policy
-  sampling/log-probability, one-step
-  GAE, PPO parameter updates and zero-learning-rate stability, checkpoint round
-  trips, held-out runtime compatibility, KL early stopping,
-  incompatible-contract rejection, distributed episode partitioning, uneven-rank
-  rollout merging, and local-GPU backend assignment.
-- `compileall` and `git diff --check` also pass.
-- Training and evaluation entry points parse successfully; a training dry run
-  prints the complete configuration without loading SAPIEN or checkpoints.
-- GPU PhysX initialization in SAPIEN 3 produces `SIGBUS` on this host even in a
-  single process. CPU PhysX with a rank-local SAPIEN CUDA renderer is stable, so
-  `physx_cpu` is the training default while segmentation, generation, rendering,
-  and policy inference remain on each rank's A100.
-- Completed a real two-GPU PPO smoke: both ranks collected one episode, rank 0
-  merged and updated the two-episode batch, and `latest.pt` recorded update 1,
-  step 2, and distributed world size 2. Artifacts:
-  `outputs/anygrasp_sapien/rl/smoke_2gpu/`.
-- Completed a real eight-GPU PPO smoke: all eight ranks collected one episode,
-  rank 0 updated the eight-episode batch and wrote metrics plus `latest.pt`.
-  The rollout took 16.80 s at 0.476 episodes/s. The global batch was 8 episodes,
-  with `episodes_per_rank=[1,1,1,1,1,1,1,1]`.
-- Resumed that eight-GPU checkpoint for update 2. Policy, optimizer, and
-  normalizer state loaded on rank 0, policy and normalizer were broadcast to all
-  ranks, and the next eight-episode update completed in 15.44 s at 0.518
-  episodes/s. The resulting checkpoint records update 2, step 16, and world
-  size 8. Artifacts: `outputs/anygrasp_sapien/rl/smoke_8gpu/latest.pt` and
-  `outputs/anygrasp_sapien/rl/smoke_8gpu/metrics.jsonl`.
-- The earlier full-arm eight-GPU smoke updates had 0/8 lift successes and all attempts were
-  classified as `lost_after_close`. These runs validate distributed execution,
-  checkpointing, and resume behavior only; they are too short to assess policy
-  learning.
-- The earlier full-arm real-SAPIEN zero-residual smoke test selected a validation DexGraspNet object
-  by stable object code, produced a 726D observation and 28D action, completed
-  the 0.10 m lift sequence, and returned `lost_after_close` with structured
-  retarget and timing diagnostics.
-- Completed the earlier full-arm test split zero-residual baseline on 8 objects with seed 0:
-  8/8 processes completed, success rate 0/8, grasp-after-close rate 3/8,
-  failures `insufficient_lift=3` and `lost_after_close=5`, and mean runtime
-  12.67 s/attempt. Report:
-  `outputs/anygrasp_sapien/rl_baseline/test_seed0/baseline_report.json`.
+1. Complete free-hand zero-residual train/validation/test baselines.
+2. Run global-batch-64 PPO stability searches.
+3. Require controlled KL, clip fraction, update epochs, and action magnitudes.
+4. Evaluate deterministic policy means against zero and random residuals.
 
-Free-hand migration completed on 2026-08-04:
+Do not attribute improvement to RL from sampled training rollouts alone.
 
-- Registered the 22-DoF Sharpa hand-only URDF as
-  `anygrasp_sharpa_hand_free` with direct joint-position control.
-- Removed arm IK, pregrasp motion, approach motion, pose convergence, and arm
-  trajectories from every RL training/evaluation entry point and checkpoint
-  contract.
-- Added generator-pose root placement, dynamic finger closure, placement
-  displacement rejection, and smooth kinematic-root lift.
-- Verified a real ManiSkill environment create/reset/step and a complete
-  placement/close/settle/contract/lift macro action. The focused CPU suite now
-  contains 27 passing tests.
-- Existing full-arm RL checkpoints and baseline reports are historical and are
-  intentionally incompatible with the new robot UID and execution contract.
+### Phase 1: Contact-Error Observation Ablation
 
-Partially completed:
+1. Train a contact head matched to the current generator checkpoint and runtime
+   point contract.
+2. Expose aligned object query points and `C_desired` from runtime inference.
+3. Compute virtual `C_robot(T, q)` and `C_error` without moving the simulator.
+4. Add the point encoder and hand-state fusion with versioned observation fields.
+5. Add pre-execution penetration diagnostics and rejection.
+6. Run observation variants A, B, and C with fixed PPO settings and seeds.
 
-- Phase 0 has fixed 32/8/8 object lists. The prior full-arm test split seed-0
-  report is historical; all free-hand train/validation/test baselines remain to
-  be collected before a multi-seed RL comparison.
-- Phase 1 runtime exposure is sufficient for the single-environment baseline,
-  but a batched torch-native runtime and explicit gradient-mode refactor are not
-  implemented.
-- Phase 2 supports zero and manually specified actions with structured `info`,
-  deterministic reset seeds, rendering passthrough, Gymnasium checker coverage,
-  optional episode video export, invalid-action outcomes, and unexpected
-  execution-exception conversion. Real-SAPIEN regression coverage for each
-  failure category remains to be completed.
-- Phase 4 now has the residual policy, PPO update, checkpoint contract, and
-  train/eval entry points with CPU coverage plus real two/eight-GPU rollout and
-  eight-GPU resume validation. Held-out evaluation now ignores training-only
-  object-split and source-commit provenance while retaining strict runtime
-  compatibility checks. PPO now uses a conservative `1e-4` default learning
-  rate, recomputes full-batch KL after every update epoch, and stops remaining
-  epochs above the default `0.02` target. A longer training run and comparison
-  against random residuals remain to be measured.
+Proceed only if the contact variants improve deterministic validation success or
+show a clear sample-efficiency gain without increasing invalid placements.
 
-Next development steps:
+### Phase 2: Iterative Virtual Correction
 
-1. Establish new free-hand zero-residual baselines on train/validation/test.
-2. Run an eight-GPU stability check with global batch 64 for 3-5 updates and
-   confirm PPO KL, clip fraction, update epochs, and action magnitudes remain
-   controlled.
-3. If stable, run the documented eight-GPU configuration for 100 updates.
-4. Evaluate saved policies on the fixed validation/test object lists and seeds,
-   comparing deterministic policy means against zero and random residuals.
-5. Inspect success rate, grasp-after-close rate, failure distribution, action
-   group magnitudes, PPO KL, and throughput before tuning reward or PPO settings.
-6. Complete all configured free-hand baseline seeds so the RL comparison is
-   multi-seed rather than seed-0 only.
+1. Generalize the one-step environment to at most `K` geometry-only actions.
+2. Recompute contact error and penetration after every residual.
+3. Stop when the candidate is valid or the correction budget is exhausted.
+4. Execute exactly one canonical physical attempt from the committed candidate.
+5. Compare one-step and iterative policies at equal simulator-attempt budgets.
 
-Not started:
+### Phase 3: Approximate Physical Closed Loop
 
-- Batched/vectorized execution and throughput profiling from Phase 3.
-- Backbone or diffusion fine-tuning from Phases 5 and 6.
+1. Split execution at partial close.
+2. Recompute the observed robot/object contact map from physical state.
+3. Allow one additional bounded correction before final close and lift.
+4. Attribute pre- and post-contact actions separately in logs and checkpoints.
 
-### Phase 0: Freeze the Baseline
+### Phase 4: Batched Execution and Throughput
 
-Before adding RL behavior:
+- Batch segmentation and generator/contact inference.
+- Implement a masked ManiSkill phase state machine so failures are isolated by
+  environment index.
+- Batch virtual contact and penetration computation where possible.
+- Profile inference, retargeting, virtual correction, and physical simulation
+  separately.
+- Report throughput and memory use for 1, 8, 32, and the largest feasible batch.
 
-- Select a fixed baseline generator checkpoint and segmentation checkpoint.
-- Select the initial hand, controller configuration, camera configuration, and
-  DexGraspNet object subset.
-- Fix the commanded lift height at 0.10 m for both baseline and RL evaluation.
-- Run direct generator execution with no contact checkpoint.
-- Record per-object/per-seed success, height change, grasp-after-close, initial
-  placement collisions, retarget error, and runtime.
-- Store the exact execution parameters with the report.
+### Phase 5: Optional Backbone or Diffusion Fine-Tuning
 
-Deliverable: a reproducible baseline command and machine-readable report against
-which all RL checkpoints are compared.
+Only after residual control improves held-out success:
 
-Acceptance criteria:
+1. unfreeze point/prior encoders with a smaller learning rate and source-policy
+   anchors;
+2. compare frozen and partially tuned policies across multiple training seeds;
+3. consider DPPO on the final denoising steps only if residual correction leaves
+   a measured performance gap.
 
-- repeated evaluation with the same seeds gives identical object placement and
-  generator output;
-- failure categories cover all attempted episodes;
-- contact checkpoint and contact refiner are absent from the command and report.
+Supervised checkpoints remain immutable. Fine-tuned state is stored only in RL
+checkpoints.
 
-The existing test split seed-0 report belongs to the prior full-arm executor and
-is retained only as provenance. A new free-hand zero-residual report is required
-before PPO comparisons.
+## 10. Evaluation Protocol
 
-### Phase 1: Refactor Generator Inference
-
-- Separate point preprocessing, segmentation, generator inference, target
-  decoding, MANO conversion, and retargeting into explicit interfaces.
-- Add a batched torch result carrying condition feature, prior statistics, and
-  normalized 51D prediction.
-- Keep the existing `GeneratorRuntime.run()` behavior compatible for debug
-  scripts.
-- Make inference mode explicit rather than relying on nested global
-  `torch.no_grad()` decorators.
-- Freeze segmentation unconditionally in the RL path.
-- Add checkpoint-contract validation for feature dimensions and normalization.
-
-Deliverable: a torch-native generator inference interface usable by both the RL
-environment and existing debug runtime.
-
-Acceptance criteria:
-
-- current execution summaries remain equivalent for fixed inputs;
-- batched and single-sample predictions agree within tolerance;
-- zero residual preserves the exact retargeted robot target from direct inference.
-
-### Phase 2: Implement the Single-Environment Contract
-
-- Implement the hand-specific robot action transformation and validation
-  independently of simulation.
-- Implement observation packing with a versioned field schema.
-- Implement reward calculation as a pure function over execution results.
-- Implement the macro-action Gymnasium environment around one RoboDex env.
-- Reuse the existing executor initially.
-- Add structured `info`, deterministic seeds, render support, and episode videos.
-- Provide a debug script that accepts a zero or manually specified residual.
-
-Deliverable: a standards-compliant environment that can run random, zero, and
-scripted policies for one object.
-
-Acceptance criteria:
-
-- Gymnasium environment checks pass where compatible with the macro step;
-- observation and action spaces match returned arrays exactly;
-- zero-action success and failure match the frozen direct-execution baseline;
-- invalid actions and execution failures produce defined outcomes.
-
-### Phase 3: Build the Batched Executor
-
-- Replace the single-environment NumPy execution loop with a torch-based phase
-  state machine over ManiSkill GPU environments.
-- Track active environment masks so failures do not stop healthy environments.
-- Batch finger targets, root trajectories, placement displacement, object
-  heights, and termination state.
-- Avoid rendering policy-irrelevant cameras during training.
-- Profile segmentation, diffusion, retargeting, and simulation separately.
-- Determine whether retargeting can be batched; if not, parallelize or cache only
-  components whose inputs are invariant without changing behavior.
-
-Deliverable: vectorized reset and macro-step execution with the same result
-schema as the single environment.
-
-Acceptance criteria:
-
-- batched and single-environment outcomes agree for identical initial states and
-  actions within simulator tolerance;
-- partial failures are isolated by environment index;
-- measured throughput is reported for 1, 8, 32, and the largest feasible number
-  of environments;
-- GPU memory use remains bounded across repeated resets.
-
-### Phase 4: Train the Residual PPO Baseline
-
-- Adapt PPO to the one-step macro-action environment.
-- Use a squashed Gaussian actor, value critic, advantage normalization, entropy
-  control, gradient clipping, and configurable PPO clipping.
-- Initialize the actor near zero robot-space residual.
-- Train the residual and value heads with the generator frozen.
-- Log reward terms, action magnitudes by group, entropy, KL, clip fraction,
-  success rate, failure taxonomy, and throughput.
-- Save optimizer, scheduler, normalizer contract, environment contract, source
-  generator identity, and RNG states.
-- Support resume and evaluation-only modes.
-
-For a one-step terminal environment, returns do not require long-horizon GAE.
-Keep the implementation general enough for a later small number of macro steps,
-but do not add artificial temporal complexity to the initial trainer.
-
-Deliverable: a trainable residual policy and reloadable checkpoint.
-
-Acceptance criteria:
-
-- a short smoke run completes, updates actor parameters, and reloads exactly;
-- zero learning rate leaves actor parameters unchanged;
-- evaluation uses deterministic actor means;
-- training can beat a random residual policy without degrading to saturated
-  action bounds.
-
-### Phase 5: Partial Backbone Fine-Tuning
-
-After residual-only learning improves success:
-
-- unfreeze the point encoder and/or prior encoder separately;
-- use parameter groups with a lower backbone learning rate;
-- retain residual and KL anchors to the original checkpoint;
-- monitor feature drift, action drift, and held-out-object performance;
-- compare frozen, encoder-tuned, and encoder-plus-prior variants.
-
-Do not overwrite the supervised checkpoint. RL checkpoints must reference the
-source checkpoint and store fine-tuned state separately.
-
-Acceptance criteria:
-
-- improvement is reproducible over multiple training seeds;
-- held-out success does not collapse relative to residual-only training;
-- checkpoint export can reconstruct a standalone inference policy.
-
-### Phase 6: Optional Diffusion/DPPO Fine-Tuning
-
-Only proceed if the residual approach establishes that simulator rewards provide
-a useful learning signal and decoder adaptation is still needed.
-
-- Refactor diffusion sampling so selected final denoising steps retain gradients.
-- Use the RoboDex DPPO implementation as a reference, not as an unchecked drop-in.
-- Fine-tune only the last `K` denoising steps initially.
-- Anchor to the supervised denoising policy with KL or behavior-cloning loss.
-- Compare memory and throughput against residual-only PPO.
-- Keep a deterministic export path compatible with generator execution tools.
-
-Acceptance criteria:
-
-- gradient flow through the configured denoising steps is verified;
-- memory usage fits the target GPU configuration;
-- DPPO materially exceeds the residual baseline on held-out success, not only
-  shaped return.
-
-### Phase 7: Evaluation and Documentation
-
-- Evaluate direct generator, zero-residual environment, random residual, trained
-  residual policy, and any partially fine-tuned variants.
-- Use disjoint training and held-out object lists.
-- Run multiple object-pose seeds per object and multiple policy-training seeds.
-- Report bootstrap confidence intervals for success rate.
-- Save representative success and failure videos without enabling video during
-  normal training.
-- Document setup, commands, checkpoint fields, expected output layout, and known
-  limitations in `code/anygrasp_sapien/README.md`.
-
-Deliverable: a reproducible comparison report and documented commands.
-
-## 7. Evaluation Protocol
-
-The primary metric is grasp-and-lift success rate. Secondary metrics are:
-
-- success after close;
-- final and maximum object-height delta;
-- initial-placement validity rate and displacement;
-- retarget failure and fit error;
-- robot palm translation, palm rotation, and hand-joint residual magnitudes;
-- per-object success rate;
-- mean simulator time and wall-clock time per attempt;
-- attempts per second during training;
-- regression relative to the direct-generator baseline.
-
-The initial split should be explicit files rather than implicit ID ranges:
+Use the fixed files:
 
 ```text
 configs/grasp_generator_rl/train_objects.txt
@@ -694,187 +468,78 @@ configs/grasp_generator_rl/val_objects.txt
 configs/grasp_generator_rl/test_objects.txt
 ```
 
-No object from validation or test may be sampled by the training environment.
-All reports must include object-list hashes, checkpoint hashes or stable paths,
-seeds, git commit, and environment configuration.
+No validation or test object may be sampled during training. Reports include
+object-list hashes, generator/segmentation/contact checkpoint hashes, seeds, git
+commit, observation version, geometry/penetration configuration, and executor
+contract.
 
-The main success claim should require improvement on held-out objects across at
-least three policy seeds. Training return alone is not sufficient.
+Primary metric:
 
-## 8. Checkpoint Contract
+- grasp retained after the canonical lift with object height increase at least
+  0.025 m.
 
-Each RL checkpoint should contain at least:
+Secondary metrics:
 
-- schema version;
-- source generator checkpoint path and content hash;
-- source segmentation checkpoint path and content hash;
-- generator weights selection (`ema` or `model`);
-- actor, critic, and any fine-tuned generator state dictionaries;
-- optimizer and scheduler states;
-- observation field specification;
-- action group limits and transform version;
-- generator target normalization and robot joint scaling configuration;
-- retargeted robot joint names, ordering, and limits;
-- reward configuration;
-- hand adapter, robot UID, controller, and executor configuration;
-- object split identity;
-- training step, update count, and RNG states;
-- source git commit.
+- grasp-after-close rate;
+- final and maximum object-height delta;
+- pre-execution rejection and post-correction penetration rates;
+- physical initial-placement collision rate and displacement;
+- contact-error statistics before and after residual correction;
+- residual magnitude by palm translation, rotation, and joints;
+- failure distribution, retarget error, throughput, KL, clip fraction, entropy,
+  and completed PPO epochs.
 
-Loading must reject incompatible feature dimensions, hand types, joint ordering,
-normalization, or action-transform versions unless an explicit migration is
-implemented.
+Every learned policy is compared with zero residual and random residual on the
+same object/seed sequence. The main claim requires held-out improvement across
+at least three policy training seeds; training return is insufficient.
 
-## 9. Testing Strategy
+## 11. Checkpoint Contract
 
-### CPU Unit Tests
+Each checkpoint records:
 
-- translation residual scaling and clipping;
-- SO(3) residual composition and round-trip conversion;
-- hand-specific robot joint action sizing, scaling, ordering, and limit clamping;
-- observation packing order, dtype, and dimension;
-- reward terms for every failure category;
-- checkpoint round-trip and incompatible-contract rejection;
-- deterministic policy mean and squashed-Gaussian log probability.
+- schema and observation version;
+- source generator, segmentation, and optional contact checkpoint identities;
+- actor, critic, optimizer, normalizer, and any fine-tuned states;
+- action limits, joint names/order/limits, and residual transform version;
+- point-query, contact-map, contact-difference, and point-encoder contracts;
+- penetration geometry source, thresholds, and correction horizon;
+- reward, hand, robot UID, controller, and executor settings;
+- object split, step/update count, distributed world size, RNG states, and git
+  commit.
 
-### Model Tests
+Loading rejects incompatible model identities, feature dimensions, point
+contracts, hand types, joint ordering, action transforms, or execution phases.
 
-- single versus batched generator inference;
-- no gradient through segmentation;
-- expected gradient paths for each freeze mode;
-- zero-residual equality with direct output;
-- finite MANO vertices and retargeted joint values.
+## 12. Testing and Stop Conditions
 
-### GPU Integration Tests
+CPU/model tests cover action transforms, contact-map alignment and subtraction,
+point permutation behavior, observation packing, penetration classification,
+reward/failure taxonomy, policy distributions, PPO updates, and checkpoint
+compatibility.
 
-- reset and zero-action step for one environment;
-- random bounded action without crashes or NaNs;
-- repeated reset with fixed seed;
-- vectorized reset and partial failure handling;
-- short PPO training and checkpoint resume;
-- evaluation video generation from a saved checkpoint.
+GPU integration tests cover deterministic reset, virtual state-zero computation,
+one corrected physical execution, repeated resets, multi-process rollout/resume,
+and representative video export.
 
-GPU tests should be marked separately so CPU-only validation remains fast.
+Stop conditions:
 
-## 10. Performance Plan
+- Do not train if zero residual differs from direct retargeted execution.
+- Do not execute candidates that exceed the configured penetration tolerance.
+- Do not start long PPO runs while KL/clip metrics remain uncontrolled.
+- Do not add iterative or physical closed-loop actions unless the simpler
+  contact-error ablation improves the baseline.
+- Do not unfreeze the backbone unless residual-only control beats both zero and
+  random residuals on validation objects.
+- Do not claim final improvement without repeated held-out success gains.
 
-The likely bottlenecks are point segmentation, diffusion sampling, iterative
-MANO-to-robot retargeting, and hundreds of internal simulation steps.
+## 13. Immediate Next Steps
 
-Optimization order:
-
-1. disable training-time video and unused cameras;
-2. batch segmentation and generator inference;
-3. batch the simulation phase controller;
-4. profile and reduce redundant CPU/NumPy transfers;
-5. batch or parallelize retargeting;
-6. evaluate fewer diffusion steps only after checking baseline quality;
-7. use mixed precision for neural inference where numerically safe.
-
-Do not reduce execution phases or change controller gains solely for throughput
-without re-running the direct baseline. Training and final evaluation executor
-contracts must either match or be reported as different tasks.
-
-## 11. Risks and Mitigations
-
-### Sparse or Noisy Reward
-
-The initial generator may have too little success for PPO to learn.
-
-Mitigation: retain continuous lift progress and physically meaningful failure
-signals, initialize around zero residual, use broad object/pose sampling only
-after learning starts, and consider curriculum limits without changing the final
-evaluation distribution.
-
-### Reward Exploitation
-
-The policy may learn to move or launch the object without retaining a grasp.
-
-Mitigation: require grasp retention after lift for success, cap lift shaping, log
-maximum versus final height, and inspect videos from high-return failures.
-
-### Robot-System Transfer Gap
-
-The free-hand policy can produce a physically stable hand grasp that is outside
-the arm workspace or lacks a collision-free approach path.
-
-Mitigation: retain hard residual bounds and evaluate all reported policies with a
-separate full-arm reachability and execution pipeline. Do not report free-hand
-success as full robot-system success.
-
-### Retargeting Bottleneck or Discontinuity
-
-Iterative retargeting is expensive, but it runs before the residual policy and
-does not need to be differentiated for the robot-space PPO baseline. It remains
-a discontinuous bridge if later stages fine-tune the MANO generator itself.
-
-Mitigation: cache each episode's baseline robot target, optimize retargeting
-batching, log fit errors, and avoid claiming end-to-end differentiability.
-
-### Catastrophic Forgetting
-
-Backbone fine-tuning may improve training objects while destroying the learned
-grasp prior.
-
-Mitigation: staged unfreezing, small backbone learning rate, source-policy
-anchors, held-out evaluation, and immutable supervised checkpoints.
-
-### Train/Evaluation Mismatch
-
-Shortened phase lengths or different cameras can inflate training metrics.
-
-Mitigation: version the complete environment contract and always evaluate with
-the canonical full executor in addition to any accelerated training executor.
-
-### GPU Memory and Renderer Stability
-
-Segmentation, diffusion, policy optimization, and parallel SAPIEN rendering
-share GPU memory.
-
-Mitigation: measure each component, expose device/env-count controls, avoid
-training-time video, and add repeated-reset soak tests.
-
-## 12. Milestones and Stop Conditions
-
-### M1: Reproducible Direct Baseline
-
-Stop if direct execution cannot be reproduced for fixed seeds or failure causes
-cannot be classified reliably.
-
-### M2: Correct Single RL Environment
-
-Stop if zero residual does not match direct execution. Do not tune rewards to
-hide a geometry, normalization, retargeting, or controller mismatch.
-
-### M3: Vectorized Throughput
-
-Stop before long training if macro-step throughput makes the target experiment
-impractical. Profile and fix the execution pipeline first.
-
-### M4: Residual Policy Improvement
-
-Require improvement over both direct generation and random residuals on the
-validation split before unfreezing the backbone.
-
-### M5: Backbone or DPPO Improvement
-
-Require held-out success improvement that exceeds the residual-only baseline and
-is consistent across policy seeds. Otherwise retain the simpler residual model.
-
-## 13. Initial Implementation Order
-
-The concrete first development sequence is:
-
-1. add a direct-generator baseline evaluator without contact refinement;
-2. add pure action-transform, observation, and reward modules with CPU tests;
-3. expose batched torch generator outputs while preserving debug runtime behavior;
-4. implement and smoke-test the single-environment macro-action contract;
-5. verify zero-residual equivalence;
-6. implement the vectorized phase executor and benchmark throughput;
-7. implement residual PPO training, checkpointing, and evaluation;
-8. train the frozen-backbone baseline;
-9. evaluate partial backbone unfreezing;
-10. decide from measured results whether DPPO is justified.
-
-No contact checkpoint or contact-refinement dependency should be added at any
-stage of this implementation.
+1. Finish training the contact head matched to the current generator checkpoint.
+2. Stabilize the current PPO baseline with global batch 64 and select parameters
+   from deterministic short trials.
+3. Complete train and validation zero-residual baselines.
+4. Implement virtual `C_robot`, scalar `C_error`, and penetration diagnostics.
+5. Run the A/B/C observation ablations with one pre-execution residual.
+6. Decide from held-out results whether iterative geometric correction is
+   justified.
+7. Add partial-close physical feedback only after the virtual loop is validated.

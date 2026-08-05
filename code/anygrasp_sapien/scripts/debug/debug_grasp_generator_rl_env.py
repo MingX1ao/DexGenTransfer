@@ -70,7 +70,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--placement-steps", type=int, default=2)
     parser.add_argument("--close-steps", type=int, default=40)
-    parser.add_argument("--lift-steps", type=int, default=100)
+    parser.add_argument("--lift-steps", type=int, default=50)
     return parser.parse_args()
 
 
@@ -88,7 +88,6 @@ def main() -> None:
         execution_config.placement_steps
         + execution_config.close_steps
         + execution_config.settle_steps
-        + execution_config.contract_steps
         + execution_config.lift_steps
         + 10
     )

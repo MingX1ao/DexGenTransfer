@@ -74,6 +74,13 @@ class GraspGeneratorEnvTest(unittest.TestCase):
         )
         np.testing.assert_array_equal(next_observation, observation)
         self.assertEqual(calls[0]["config"].lift_height_m, 0.10)
+        self.assertFalse(hasattr(calls[0]["config"], "contract_steps"))
+        execution_contract = env.contract()["execution"]
+        self.assertEqual(
+            execution_contract["mode"],
+            "free_hand_spawn_at_generated_root_direct_target",
+        )
+        self.assertNotIn("contract_steps", execution_contract)
         self.assertTrue(terminated)
         self.assertFalse(truncated)
         self.assertTrue(info["success"])

@@ -169,7 +169,7 @@ SAPIEN.
 The first trainable policy is a small robot-space residual actor-critic. The
 GeneratorRuntime, segmentation model, MANO prediction, and retargeting remain
 frozen; each environment step executes the complete free-hand macro action
-(placement check, close, settle, contract, lift). A short
+(placement check, close, settle, lift while holding the corrected target). A short
 run can be started with:
 
 ```bash
@@ -206,6 +206,26 @@ epoch, the trainer recomputes KL over the complete rollout batch and skips the
 remaining epochs when the threshold is exceeded. Set `--target-kl 0` only to
 disable this guard. Metrics include `charts/update_epochs` and
 `charts/kl_early_stop`.
+
+Run the short, resumable PPO stability search before a long training job. By
+default it evaluates 12 combinations of learning rate, clipping coefficient,
+and target KL. Every trial uses an independent directory, five updates, a global
+batch of 64, and all eight GPUs. `search_report.json` ranks completed trials by
+physical outcomes while strongly penalizing excessive KL and clipping:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/train/search_grasp_generator_rl_ppo.py \
+  --object-list configs/grasp_generator_rl/train_objects.txt \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
+  --output-dir outputs/anygrasp_sapien/rl/ppo_search_seed0 \
+  --skip-existing --continue-on-error
+```
+
+Use `--dry-run` to inspect the full grid without launching SAPIEN. The grid can
+be changed with `--learning-rates`, `--clip-coefs`, `--target-kls`,
+`--entropy-coefs`, `--residual-anchor-coefs`, and `--max-grad-norms`.
 
 For eight-GPU rollout collection, launch one process per GPU with `torchrun`:
 

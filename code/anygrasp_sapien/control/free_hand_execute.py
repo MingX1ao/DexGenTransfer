@@ -18,8 +18,6 @@ class FreeHandExecutionConfig:
     placement_steps: int = 2
     close_steps: int = 40
     settle_steps: int = 20
-    contract_fraction: float = 0.1
-    contract_steps: int = 20
     lift_steps: int = 50
     lift_success_threshold_m: float = 0.025
     max_placement_object_displacement_m: float = 0.01
@@ -63,7 +61,7 @@ def execute_free_hand_grasp(
     camera_names: list[str],
     config: FreeHandExecutionConfig | None = None,
 ) -> FreeHandExecutionResult:
-    """Spawn the hand root at the generated pose, close fingers, then lift."""
+    """Spawn the hand root, close to the corrected target, then lift."""
     del object_center_world
     config = FreeHandExecutionConfig() if config is None else config
     _validate_config(config)
@@ -77,9 +75,6 @@ def execute_free_hand_grasp(
     open_hand = np.zeros_like(target_hand)
     preshape_hand = open_hand + np.float32(config.preshape_fraction) * (
         target_hand - open_hand
-    )
-    contracted_hand = _contract_hand_joints(
-        target_hand, agent.controller, config.contract_fraction
     )
     target_root = _pose_matrix(
         refined_hand_trans_world, refined_hand_global_orient_world
@@ -151,26 +146,11 @@ def execute_free_hand_grasp(
             status = "terminated_early"
             failure_reason = "environment_terminated_or_truncated_during_settle"
     if not terminated:
-        terminated = _run_hand_phase(
-            env,
-            name="contract_hand",
-            start_hand=target_hand,
-            target_hand=contracted_hand,
-            steps=config.contract_steps,
-            camera_names=camera_names,
-            frames_by_camera=frames_by_camera,
-            object_heights=object_heights,
-            phase_records=phase_records,
-        )
-        if terminated:
-            status = "terminated_early"
-            failure_reason = "environment_terminated_or_truncated_during_contract"
-    if not terminated:
         terminated = _run_root_lift_phase(
             env,
             start_root=target_root,
             target_root=lift_root,
-            hand_qpos=contracted_hand,
+            hand_qpos=target_hand,
             steps=config.lift_steps,
             camera_names=camera_names,
             frames_by_camera=frames_by_camera,
@@ -320,12 +300,6 @@ def _map_and_clamp_hand_joints(joints, source_names, target_names, controller):
     ).astype(np.float32)
 
 
-def _contract_hand_joints(target, controller, fraction):
-    high = np.asarray(controller.single_action_space.high, dtype=np.float32)
-    low = np.asarray(controller.single_action_space.low, dtype=np.float32)
-    return np.clip(target + np.float32(fraction) * (high - target), low, high)
-
-
 def _record_frames(observation, camera_names, frames_by_camera):
     for camera_name in camera_names:
         frame = extract_base_camera_rgbd(observation, camera_name)
@@ -375,15 +349,12 @@ def _validate_config(config: FreeHandExecutionConfig) -> None:
         raise ValueError("lift heights must be positive")
     if not 0.0 <= config.preshape_fraction <= 1.0:
         raise ValueError("preshape_fraction must be between 0 and 1")
-    if not 0.0 <= config.contract_fraction <= 1.0:
-        raise ValueError("contract_fraction must be between 0 and 1")
     if config.max_placement_object_displacement_m <= 0.0:
         raise ValueError("placement displacement limit must be positive")
     for name in (
         "placement_steps",
         "close_steps",
         "settle_steps",
-        "contract_steps",
         "lift_steps",
     ):
         if int(getattr(config, name)) <= 0:

@@ -117,7 +117,6 @@ def main() -> None:
 def _build_contract(args: argparse.Namespace, objects: tuple[str, ...]) -> dict:
     executor_config = FreeHandExecutionConfig(
         lift_height_m=0.10,
-        lift_steps=100,
     )
     return {
         "schema_version": 1,
@@ -128,7 +127,7 @@ def _build_contract(args: argparse.Namespace, objects: tuple[str, ...]) -> dict:
         "hand_type": args.hand_type,
         "robot_uid": get_hand_adapter(args.hand_type).robodex_free_hand_uid,
         "control_mode": "pd_joint_pos",
-        "execution_mode": "free_hand_spawn_at_generated_root",
+        "execution_mode": "free_hand_spawn_at_generated_root_direct_target",
         "camera_names": ["base_camera", "side_camera"],
         "lift_height_m": 0.10,
         "lift_success_threshold_m": 0.025,

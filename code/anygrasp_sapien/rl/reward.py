@@ -86,7 +86,7 @@ def classify_failure(
         if "terminated_or_truncated" in reason:
             return "terminated_during_placement"
         return "initial_collision"
-    if any(phase in reason for phase in ("close", "settle", "contract")):
+    if any(phase in reason for phase in ("close", "settle")):
         return "terminated_during_close"
     if "lift" in reason:
         return "lost_during_lift"
