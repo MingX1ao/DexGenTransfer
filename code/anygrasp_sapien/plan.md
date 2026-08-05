@@ -55,8 +55,8 @@ geometric correction and partial-close physical feedback are later stages.
   joint targets after MANO-to-robot retargeting.
 - A contact-error observation defined on the same object query points as the
   contact-head output.
-- Pre-execution geometric penetration checks and rejection of candidates whose
-  penetration cannot be repaired within the residual bounds.
+- Pre-execution geometric penetration diagnostics. Penetration is logged but is
+  not currently used to reject the single residual physical attempt.
 - One-step residual PPO first, followed by iterative geometric correction and
   approximate physical closed-loop control only after the ablations justify it.
 - Reproducible object splits, seeds, checkpoints, metrics, and evaluation.
@@ -239,12 +239,11 @@ a separate validity condition rather than an expanded contact representation.
 
 ### 5.2 Penetration Handling
 
-Execution must begin from a candidate without obvious hand/object penetration.
-The policy should repair small, bounded errors; candidates whose penetration
-cannot be corrected within the action limits should not enter physical
-execution.
+Execution proceeds for every finite, contract-valid residual candidate. The
+virtual penetration estimate is retained as a diagnostic and evaluation metric;
+it does not gate the physical attempt in this baseline.
 
-For the first one-step ablation:
+For the first one-step experiment:
 
 ```text
 (T0, q0)
@@ -252,18 +251,12 @@ For the first one-step ablation:
   -> one residual action
   -> corrected candidate (T1, q1)
   -> recompute penetration and contact error
-  -> execute if valid, otherwise return a structured pre-execution failure
+  -> execute the canonical physical attempt
 ```
 
-Separate thresholds should distinguish:
-
-- a recoverable candidate that may be corrected by the bounded residual;
-- an obviously invalid generator/retarget result that should be rejected;
-- a corrected candidate that remains invalid and must not be spawned.
-
-Rejected pre-policy generator samples and post-action penetration failures must
-be logged separately so PPO is not trained against failures it could not affect.
-Thresholds and the exact geometry source must be checkpointed.
+Initial and corrected penetration depth/count diagnostics and the exact geometry
+source are checkpointed. They do not define execution thresholds; every finite,
+contract-valid candidate remains an attributable physical attempt.
 
 ### 5.3 Iterative Geometric Correction
 
@@ -358,6 +351,13 @@ fast in development and are counted explicitly in long-running jobs.
   checkpoint resume. CPU PhysX is the stable backend on this host.
 - Focused CPU tests, compile checks, and dry-run coverage for training,
   evaluation, and PPO hyperparameter search.
+- Contact-centric RL observation packing now uses object-centered query points
+  paired with scalar desired-minus-robot contact error, plus relative palm pose,
+  normalized robot joints, and object extent. A shared point encoder with max
+  pooling is fused with the compact hand state.
+- The control path evaluates virtual state zero, applies one bounded residual
+  without penetration-based rejection, then performs the canonical open-loop
+  physical close, settle, and lift.
 
 Historical full-arm artifacts are provenance only and are incompatible with the
 free-hand execution contract.
@@ -391,8 +391,9 @@ stable configuration and deterministic held-out evaluation are still required.
 - No deterministic trained-policy result yet demonstrates improvement over zero
   or random residuals.
 - The matching new contact-head checkpoint is not yet available.
-- Contact-error observation, virtual penetration validation, and observation
-  ablations are not implemented.
+- Contact-error observation and virtual penetration diagnostics are implemented,
+  but have not yet been validated with the matching contact-head checkpoint in
+  SAPIEN or run as A/B/C ablations.
 - Generator inference and physical execution are not fully batched/vectorized.
 - Backbone and diffusion fine-tuning have not started.
 
@@ -414,7 +415,7 @@ Do not attribute improvement to RL from sampled training rollouts alone.
 2. Expose aligned object query points and `C_desired` from runtime inference.
 3. Compute virtual `C_robot(T, q)` and `C_error` without moving the simulator.
 4. Add the point encoder and hand-state fusion with versioned observation fields.
-5. Add pre-execution penetration diagnostics and rejection.
+5. Add pre-execution penetration diagnostics without gating execution.
 6. Run observation variants A, B, and C with fixed PPO settings and seeds.
 
 Proceed only if the contact variants improve deterministic validation success or
@@ -482,7 +483,7 @@ Secondary metrics:
 
 - grasp-after-close rate;
 - final and maximum object-height delta;
-- pre-execution rejection and post-correction penetration rates;
+- initial and post-correction penetration diagnostics;
 - physical initial-placement collision rate and displacement;
 - contact-error statistics before and after residual correction;
 - residual magnitude by palm translation, rotation, and joints;
@@ -502,7 +503,7 @@ Each checkpoint records:
 - actor, critic, optimizer, normalizer, and any fine-tuned states;
 - action limits, joint names/order/limits, and residual transform version;
 - point-query, contact-map, contact-difference, and point-encoder contracts;
-- penetration geometry source, thresholds, and correction horizon;
+- penetration geometry source and diagnostic definition;
 - reward, hand, robot UID, controller, and executor settings;
 - object split, step/update count, distributed world size, RNG states, and git
   commit.
@@ -524,7 +525,8 @@ and representative video export.
 Stop conditions:
 
 - Do not train if zero residual differs from direct retargeted execution.
-- Do not execute candidates that exceed the configured penetration tolerance.
+- Do not use approximate penetration diagnostics as an execution gate until
+  their false-positive rate has been validated against physical outcomes.
 - Do not start long PPO runs while KL/clip metrics remain uncontrolled.
 - Do not add iterative or physical closed-loop actions unless the simpler
   contact-error ablation improves the baseline.
@@ -538,8 +540,11 @@ Stop conditions:
 2. Stabilize the current PPO baseline with global batch 64 and select parameters
    from deterministic short trials.
 3. Complete train and validation zero-residual baselines.
-4. Implement virtual `C_robot`, scalar `C_error`, and penetration diagnostics.
-5. Run the A/B/C observation ablations with one pre-execution residual.
+4. Validate virtual `C_robot`, scalar `C_error`, and penetration diagnostics
+   against the matching contact-head checkpoint in SAPIEN.
+5. Run the A/B/C observation ablations with one pre-execution residual (the
+   contact-centric C implementation is now the RL default; A/B comparison
+   entry points remain to be added if the full ablation is retained).
 6. Decide from held-out results whether iterative geometric correction is
    justified.
 7. Add partial-close physical feedback only after the virtual loop is validated.

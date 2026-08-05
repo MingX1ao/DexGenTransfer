@@ -4,6 +4,11 @@ from anygrasp_sapien.rl.action_transform import (
     RobotResidualTransform,
 )
 from anygrasp_sapien.rl.observation import GraspRlObservation, ObservationPacker
+from anygrasp_sapien.rl.virtual_geometry import (
+    VirtualContactEvaluator,
+    VirtualGeometryConfig,
+    VirtualGeometryResult,
+)
 from anygrasp_sapien.rl.reward import GraspReward, RewardConfig, compute_reward
 from anygrasp_sapien.rl.policy import (
     PolicyOutput,
@@ -43,6 +48,9 @@ __all__ = [
     "GraspReward",
     "GraspRlObservation",
     "ObservationPacker",
+    "VirtualContactEvaluator",
+    "VirtualGeometryConfig",
+    "VirtualGeometryResult",
     "RewardConfig",
     "RobotHandTarget",
     "RobotResidualLimits",

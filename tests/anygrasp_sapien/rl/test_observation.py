@@ -7,40 +7,31 @@ from anygrasp_sapien.rl.observation import GraspRlObservation, ObservationPacker
 
 
 class ObservationPackerTest(unittest.TestCase):
-    def test_packs_fields_in_contract_order(self):
+    def test_packs_centered_contact_points_and_compact_state(self):
         transform = RobotResidualTransform(
-            joint_names=("joint",),
-            joint_limits=np.array([[0.0, 2.0]], dtype=np.float32),
+            joint_names=("joint",), joint_limits=np.array([[0.0, 2.0]], dtype=np.float32)
         )
         observation = GraspRlObservation(
-            condition_feature=np.array([1.0, 2.0]),
-            prior_mu=np.array([3.0]),
-            prior_logvar=np.array([4.0]),
-            normalized_mano_grasp=np.array([5.0, 6.0]),
+            object_query_points=np.array([[0.25, 0.0, 0.0], [0.75, 0.0, 0.0]]),
+            contact_error=np.array([0.2, -0.3]),
             robot_target=RobotHandTarget(
-                root_translation=np.array([0.5, 0.0, -0.5]),
+                root_translation=np.array([0.75, 0.0, 0.0]),
                 root_orientation=np.array([np.pi, 0.0, 0.0]),
                 joints=np.array([1.0]),
                 joint_names=("joint",),
             ),
             object_bbox_center=np.array([0.25, 0.0, 0.0]),
             object_bbox_extent=np.array([0.1, 0.2, 0.3]),
-            selected_point_fraction=0.5,
         )
-        packed = ObservationPacker(transform).pack(observation)
+        packer = ObservationPacker(transform, query_point_count=2)
+        packed = packer.pack(observation)
         self.assertEqual(packed.dtype, np.float32)
+        self.assertEqual(packed.size, 18)
         np.testing.assert_allclose(
             packed,
-            [
-                1.0, 2.0, 3.0, 4.0, 5.0, 6.0,
-                1.0, 0.0, -1.0,
-                1.0, 0.0, 0.0,
-                0.0,
-                0.5, 0.0, 0.0,
-                0.2, 0.4, 0.6,
-                0.5,
-            ],
+            [0, 0, 0, 0.2, 1, 0, 0, -0.3, 1, 0, 0, 1, 0, 0, 0, 0.2, 0.4, 0.6],
         )
+        self.assertEqual(packer.contract()["schema_version"], 2)
 
 
 if __name__ == "__main__":

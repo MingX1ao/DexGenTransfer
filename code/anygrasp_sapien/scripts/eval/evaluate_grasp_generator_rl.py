@@ -36,6 +36,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--generator-checkpoint", type=Path, required=True)
     parser.add_argument("--segmentation-checkpoint", type=Path, required=True)
+    parser.add_argument("--contact-checkpoint", type=Path, required=True)
     parser.add_argument("--object-list", type=Path, default=None)
     parser.add_argument("--episodes", type=int, default=32)
     parser.add_argument("--seed", type=int, default=0)
@@ -73,7 +74,7 @@ def main() -> None:
     runtime = GeneratorRuntime(
         config=GeneratorRuntimeConfig(
             generator_checkpoint=args.generator_checkpoint,
-            contact_checkpoint=None,
+            contact_checkpoint=args.contact_checkpoint,
             segmentation_checkpoint=args.segmentation_checkpoint,
             generator_weights=args.generator_weights,
             segmentation_point_count=args.segmentation_point_count,
@@ -106,9 +107,21 @@ def main() -> None:
             initial_log_std=float(policy_config.get("initial_log_std", -2.5)),
             min_log_std=float(policy_config.get("min_log_std", -5.0)),
             max_log_std=float(policy_config.get("max_log_std", 1.0)),
+            contact_point_count=int(policy_config.get("contact_point_count", 0)),
+            contact_point_feature_size=int(
+                policy_config.get("contact_point_feature_size", 4)
+            ),
+            contact_state_size=int(policy_config.get("contact_state_size", 0)),
+            contact_embedding_size=int(
+                policy_config.get("contact_embedding_size", 128)
+            ),
         ),
     ).to(policy_device)
-    normalizer = ObservationNormalizer(first_observation.size).to(policy_device)
+    normalizer = ObservationNormalizer(
+        first_observation.size,
+        point_count=first_env.observation_packer.query_point_count,
+        point_feature_size=first_env.observation_packer.point_feature_size,
+    ).to(policy_device)
     trainer = PPOTrainer(policy, normalizer=normalizer)
     load_checkpoint(
         args.checkpoint,

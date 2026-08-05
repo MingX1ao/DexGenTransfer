@@ -5,9 +5,34 @@ import torch
 
 from anygrasp_sapien.rl.policy import ResidualActorCritic, ResidualPolicyConfig
 from anygrasp_sapien.rl.ppo import PPOConfig, PPOTrainer, compute_gae, make_rollout_batch
+from anygrasp_sapien.rl.ppo import ObservationNormalizer
 
 
 class PolicyTest(unittest.TestCase):
+    def test_contact_encoder_is_invariant_to_point_permutation(self):
+        config = ResidualPolicyConfig(
+            hidden_sizes=(16,),
+            contact_point_count=3,
+            contact_state_size=2,
+            contact_embedding_size=8,
+        )
+        policy = ResidualActorCritic(14, 2, config=config)
+        points = torch.randn(1, 3, 4)
+        state = torch.randn(1, 2)
+        first = torch.cat((points.reshape(1, -1), state), dim=1)
+        second = torch.cat((points[:, [2, 0, 1]].reshape(1, -1), state), dim=1)
+        torch.testing.assert_close(policy(first), policy(second))
+
+    def test_contact_normalization_shares_statistics_across_points(self):
+        normalizer = ObservationNormalizer(14, point_count=3, point_feature_size=4)
+        observations = torch.randn(5, 14)
+        normalizer.update(observations)
+        means = normalizer.mean[:12].reshape(3, 4)
+        variances = normalizer.var[:12].reshape(3, 4)
+        torch.testing.assert_close(means[0], means[1])
+        torch.testing.assert_close(means[1], means[2])
+        torch.testing.assert_close(variances[0], variances[2])
+
     def test_zero_initialized_mean_and_bounded_sampling(self):
         policy = ResidualActorCritic(
             4, 3, config=ResidualPolicyConfig(hidden_sizes=(16, 16))

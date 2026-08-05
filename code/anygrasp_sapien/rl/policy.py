@@ -18,6 +18,10 @@ class ResidualPolicyConfig:
     initial_log_std: float = -2.5
     min_log_std: float = -5.0
     max_log_std: float = 1.0
+    contact_point_count: int = 0
+    contact_point_feature_size: int = 4
+    contact_state_size: int = 0
+    contact_embedding_size: int = 128
 
 
 class PolicyOutput(NamedTuple):
@@ -77,15 +81,16 @@ class ResidualActorCritic(nn.Module):
         self.observation_dim = int(observation_dim)
         self.action_dim = int(action_dim)
         self.config = ResidualPolicyConfig() if config is None else config
+        self.encoder = _ObservationEncoder(self.observation_dim, self.config)
         self.actor = _make_mlp(
-            self.observation_dim,
+            self.encoder.output_dim,
             self.action_dim,
             self.config.hidden_sizes,
             output_std=0.01,
             zero_output=True,
         )
         self.critic = _make_mlp(
-            self.observation_dim,
+            self.encoder.output_dim,
             1,
             self.config.hidden_sizes,
             output_std=1.0,
@@ -98,11 +103,12 @@ class ResidualActorCritic(nn.Module):
         self, observation: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         observation = _check_observation(observation, self.observation_dim)
-        mean = self.actor(observation)
+        encoded = self.encoder(observation)
+        mean = self.actor(encoded)
         log_std = self.log_std.clamp(
             self.config.min_log_std, self.config.max_log_std
         ).expand_as(mean)
-        value = self.critic(observation).squeeze(-1)
+        value = self.critic(encoded).squeeze(-1)
         return mean, log_std, value
 
     def distribution(self, observation: torch.Tensor) -> SquashedNormal:
@@ -148,6 +154,56 @@ def _check_observation(observation: torch.Tensor, observation_dim: int) -> torch
             f"{tuple(observation.shape)}"
         )
     return observation.float()
+
+
+class _ObservationEncoder(nn.Module):
+    """PointNet-style contact-error encoder fused with compact hand state."""
+
+    def __init__(self, observation_dim: int, config: ResidualPolicyConfig) -> None:
+        super().__init__()
+        self.point_count = int(config.contact_point_count)
+        self.point_feature_size = int(config.contact_point_feature_size)
+        self.state_size = int(config.contact_state_size)
+        if self.point_count == 0:
+            self.point_encoder = None
+            self.state_encoder = None
+            self.output_dim = observation_dim
+            return
+        expected = self.point_count * self.point_feature_size + self.state_size
+        if expected != observation_dim:
+            raise ValueError(
+                "contact observation layout does not match observation_dim: "
+                f"expected {expected}, got {observation_dim}"
+            )
+        embedding = int(config.contact_embedding_size)
+        if embedding <= 0 or self.state_size <= 0:
+            raise ValueError("contact embedding and state sizes must be positive")
+        self.point_encoder = nn.Sequential(
+            nn.Linear(self.point_feature_size, 64),
+            nn.ReLU(),
+            nn.Linear(64, embedding),
+            nn.ReLU(),
+        )
+        self.state_encoder = nn.Sequential(
+            nn.Linear(self.state_size, 64),
+            nn.ReLU(),
+        )
+        for module in (self.point_encoder, self.state_encoder):
+            for layer in module:
+                if isinstance(layer, nn.Linear):
+                    _init_linear(layer, math.sqrt(2.0))
+        self.output_dim = embedding + 64
+
+    def forward(self, observation: torch.Tensor) -> torch.Tensor:
+        if self.point_encoder is None:
+            return observation
+        split = self.point_count * self.point_feature_size
+        points = observation[:, :split].reshape(
+            observation.shape[0], self.point_count, self.point_feature_size
+        )
+        state = observation[:, split:]
+        point_embedding = self.point_encoder(points).amax(dim=1)
+        return torch.cat((point_embedding, self.state_encoder(state)), dim=1)
 
 
 def _make_mlp(

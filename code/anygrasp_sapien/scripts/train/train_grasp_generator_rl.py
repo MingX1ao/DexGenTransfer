@@ -62,6 +62,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--object-list", type=Path, default=None)
     parser.add_argument("--generator-checkpoint", type=Path, required=True)
     parser.add_argument("--segmentation-checkpoint", type=Path, required=True)
+    parser.add_argument("--contact-checkpoint", type=Path, required=True)
     parser.add_argument("--generator-weights", choices=("ema", "model"), default="ema")
     parser.add_argument("--dexgraspnet-mesh-root", type=Path, default=Path("data/githubRepo/DexGraspNet/meshdata"))
     parser.add_argument("--mano-root", type=Path, default=Path("data/HandsAndObejects/mano"))
@@ -137,7 +138,7 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
     runtime = GeneratorRuntime(
         config=GeneratorRuntimeConfig(
             generator_checkpoint=args.generator_checkpoint,
-            contact_checkpoint=None,
+            contact_checkpoint=args.contact_checkpoint,
             segmentation_checkpoint=args.segmentation_checkpoint,
             generator_weights=args.generator_weights,
             segmentation_point_count=args.segmentation_point_count,
@@ -165,9 +166,18 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
     policy = ResidualActorCritic(
         first_observation.size,
         contract["action_dim"],
-        config=ResidualPolicyConfig(hidden_sizes=tuple(args.hidden_size)),
+        config=ResidualPolicyConfig(
+            hidden_sizes=tuple(args.hidden_size),
+            contact_point_count=first_env.observation_packer.query_point_count,
+            contact_point_feature_size=first_env.observation_packer.point_feature_size,
+            contact_state_size=first_env.observation_packer.state_size,
+        ),
     ).to(policy_device)
-    normalizer = ObservationNormalizer(first_observation.size).to(policy_device)
+    normalizer = ObservationNormalizer(
+        first_observation.size,
+        point_count=first_env.observation_packer.query_point_count,
+        point_feature_size=first_env.observation_packer.point_feature_size,
+    ).to(policy_device)
     trainer = PPOTrainer(
         policy,
         config=PPOConfig(
@@ -325,7 +335,7 @@ def merge_rollouts(parts: list[dict]) -> dict:
     )}
     merged["episodes_per_rank"] = []
     for part in parts:
-        merged["episodes_per_rank"].append(len(part["rewards"]))
+        merged["episodes_per_rank"].append(len(part["successes"]))
         for key in merged:
             if key != "episodes_per_rank":
                 merged[key].extend(part[key])
@@ -343,7 +353,7 @@ def rollout_metrics(
     actions = np.asarray(rollout["actions"])
     return {
         "update": update,
-        "episodes": len(rollout["rewards"]),
+        "episodes": len(rollout["successes"]),
         "world_size": world_size,
         "episodes_per_rank": rollout["episodes_per_rank"],
         "mean_reward": float(np.mean(rollout["rewards"])),
@@ -423,6 +433,7 @@ def make_episode_env(args: argparse.Namespace, runtime: GeneratorRuntime, object
         scene_points_fn=scene_points_fn,
         generator_runtime=runtime,
         execution_config=execution_config,
+        query_point_count=args.segmentation_point_count,
     )
 
 
@@ -449,6 +460,8 @@ def build_rl_contract(
                 "type": "running_mean_variance",
                 "observation_dim": int(env.observation_space.shape[0]),
                 "clip": 10.0,
+                "point_count": env.observation_packer.query_point_count,
+                "point_feature_size": env.observation_packer.point_feature_size,
             },
             "position_scale_m": env.observation_packer.position_scale_m,
             "generator": runtime.metadata["generator_normalization"],
@@ -458,10 +471,17 @@ def build_rl_contract(
         environment={
             "env_id": args.env_id,
             "control_mode": "pd_joint_pos",
-            "execution_mode": "free_hand_spawn_at_generated_root_direct_target",
+            "execution_mode": "one_step_virtual_contact_correction_then_free_hand_execution",
             "camera_names": ["base_camera", "side_camera"],
             "lift_height_m": env.execution_config.lift_height_m,
             "executor": asdict(env.execution_config),
+            "virtual_geometry": env.virtual_evaluator.contract(),
+            "observation": env.contract()["observation"],
+            "policy_encoder": {
+                "type": "shared_point_mlp_max_pool_plus_hand_state",
+                "point_feature_size": env.observation_packer.point_feature_size,
+                "contact_embedding_size": 128,
+            },
             "sim_backend": _canonical_backend(getattr(args, "sim_backend", None)),
             "render_backend": _canonical_backend(
                 getattr(args, "render_backend", None)
@@ -469,6 +489,7 @@ def build_rl_contract(
         },
         source_generator_checkpoint=args.generator_checkpoint,
         source_segmentation_checkpoint=args.segmentation_checkpoint,
+        source_contact_checkpoint=args.contact_checkpoint,
         generator_weights=args.generator_weights,
         object_split={
             "identity": (

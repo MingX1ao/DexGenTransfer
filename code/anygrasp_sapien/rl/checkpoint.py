@@ -54,6 +54,7 @@ def build_contract(
     environment: Mapping[str, Any],
     source_generator_checkpoint: str | Path,
     source_segmentation_checkpoint: str | Path,
+    source_contact_checkpoint: str | Path | None = None,
     generator_weights: str = "ema",
     object_split: Mapping[str, Any] | None = None,
     source_git_commit: str | None = None,
@@ -77,7 +78,11 @@ def build_contract(
         "generator_weights": str(generator_weights),
         "generator_checkpoint": file_identity(source_generator_checkpoint),
         "segmentation_checkpoint": file_identity(source_segmentation_checkpoint),
-        "contact_checkpoint": None,
+        "contact_checkpoint": (
+            None
+            if source_contact_checkpoint is None
+            else file_identity(source_contact_checkpoint)
+        ),
         "object_split": _json_value(object_split or {}),
         "source_git_commit": source_git_commit or git_commit(),
     }

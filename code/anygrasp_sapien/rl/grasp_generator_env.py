@@ -20,6 +20,7 @@ from anygrasp_sapien.rl.action_transform import (
 )
 from anygrasp_sapien.rl.observation import GraspRlObservation, ObservationPacker
 from anygrasp_sapien.rl.reward import RewardConfig, compute_reward
+from anygrasp_sapien.rl.virtual_geometry import VirtualContactEvaluator
 
 
 class GraspGeneratorEnv(gym.Env):
@@ -33,18 +34,18 @@ class GraspGeneratorEnv(gym.Env):
         scene_points_fn: Callable[[gym.Env, Any], np.ndarray],
         generator_runtime: Any,
         action_transform: RobotResidualTransform,
+        virtual_evaluator: VirtualContactEvaluator,
         executor: Callable[..., Any],
         camera_names: tuple[str, ...] = (),
         execution_config: FreeHandExecutionConfig | None = None,
         reward_config: RewardConfig | None = None,
-        condition_feature_size: int = 384,
-        prior_size: int = 128,
-        mano_grasp_size: int = 51,
+        query_point_count: int = 2048,
     ) -> None:
         self.simulation_env = simulation_env
         self.scene_points_fn = scene_points_fn
         self.generator_runtime = generator_runtime
         self.action_transform = action_transform
+        self.virtual_evaluator = virtual_evaluator
         self.executor = executor
         self.camera_names = list(camera_names)
         self.execution_config = execution_config or FreeHandExecutionConfig(
@@ -53,23 +54,20 @@ class GraspGeneratorEnv(gym.Env):
         self.reward_config = reward_config or RewardConfig()
         if self.execution_config.lift_height_m != self.reward_config.lift_height_m:
             raise ValueError("execution and reward lift heights must match")
-        self.observation_packer = ObservationPacker(action_transform)
+        self.observation_packer = ObservationPacker(
+            action_transform, query_point_count=query_point_count
+        )
         self.action_space = gym.spaces.Box(
             -1.0, 1.0, shape=(action_transform.action_size,), dtype=np.float32
         )
-        observation_size = (
-            int(condition_feature_size)
-            + 2 * int(prior_size)
-            + int(mano_grasp_size)
-            + len(action_transform.joint_names)
-            + 13
-        )
+        observation_size = self.observation_packer.observation_size
         self.observation_space = gym.spaces.Box(
             -np.inf, np.inf, shape=(observation_size,), dtype=np.float32
         )
         self._generated = None
         self._baseline_target = None
         self._observation = None
+        self._baseline_geometry = None
         self._episode_done = True
 
     @classmethod
@@ -93,6 +91,9 @@ class GraspGeneratorEnv(gym.Env):
             scene_points_fn=scene_points_fn,
             generator_runtime=generator_runtime,
             action_transform=action_transform,
+            virtual_evaluator=VirtualContactEvaluator(
+                generator_runtime.robot_model
+            ),
             executor=execute_free_hand_grasp,
             **kwargs,
         )
@@ -112,7 +113,19 @@ class GraspGeneratorEnv(gym.Env):
             joints=self._generated.robot_joints,
             joint_names=tuple(self._generated.robot_joint_names),
         )
-        packed = self.observation_packer.pack(_runtime_observation(self._generated))
+        _require_contact_output(self._generated, self.observation_packer.query_point_count)
+        self._baseline_geometry = self.virtual_evaluator.evaluate(
+            self._baseline_target,
+            object_points=self._generated.contact_points,
+            desired_contact=self._generated.contact_scores,
+        )
+        packed = self.observation_packer.pack(
+            _runtime_observation(
+                self._generated,
+                self._baseline_target,
+                self._baseline_geometry.contact_error,
+            )
+        )
         if packed.shape != self.observation_space.shape:
             raise ValueError(
                 f"packed observation has shape {packed.shape}, expected "
@@ -120,7 +133,9 @@ class GraspGeneratorEnv(gym.Env):
             )
         self._observation = packed
         self._episode_done = False
-        return packed.copy(), simulator_info
+        reset_info = dict(simulator_info)
+        reset_info["baseline_virtual_geometry"] = self._baseline_geometry.diagnostics()
+        return packed.copy(), reset_info
 
     def step(self, action: np.ndarray):
         if self._episode_done:
@@ -131,9 +146,15 @@ class GraspGeneratorEnv(gym.Env):
         exception = None
         if invalid_reason is not None:
             execution = _failed_execution("invalid_action")
+            corrected_geometry = None
         else:
             try:
                 corrected = self.action_transform.apply(self._baseline_target, action)
+                corrected_geometry = self.virtual_evaluator.evaluate(
+                    corrected,
+                    object_points=self._generated.contact_points,
+                    desired_contact=self._generated.contact_scores,
+                )
                 execution = self.executor(
                     self.simulation_env,
                     refined_hand_trans_world=corrected.root_translation,
@@ -147,6 +168,7 @@ class GraspGeneratorEnv(gym.Env):
             except Exception as error:
                 exception = error
                 execution = _failed_execution("execution_exception")
+                corrected_geometry = None
         reward = compute_reward(
             execution,
             action=(
@@ -162,6 +184,12 @@ class GraspGeneratorEnv(gym.Env):
             "failure": reward.failure,
             "reward_terms": reward.terms,
             "execution": execution,
+            "virtual_geometry": {
+                "baseline": self._baseline_geometry.diagnostics(),
+                "corrected": (
+                    None if corrected_geometry is None else corrected_geometry.diagnostics()
+                ),
+            },
         }
         if invalid_reason is not None:
             info["invalid_action_reason"] = invalid_reason
@@ -179,20 +207,25 @@ class GraspGeneratorEnv(gym.Env):
     def contract(self) -> dict[str, Any]:
         if self._generated is None:
             raise ResetNeeded("reset must be called before reading the contract")
-        runtime_observation = _runtime_observation(self._generated)
+        runtime_observation = _runtime_observation(
+            self._generated,
+            self._baseline_target,
+            self._baseline_geometry.contact_error,
+        )
         return {
             "observation_dim": int(self.observation_space.shape[0]),
             "action_dim": int(self.action_space.shape[0]),
             "observation": self.observation_packer.contract(runtime_observation),
             "action": self.action_transform.contract(),
             "execution": {
-                "mode": "free_hand_spawn_at_generated_root_direct_target",
+                "mode": "one_step_virtual_contact_correction_then_free_hand_execution",
                 "lift_height_m": float(self.execution_config.lift_height_m),
                 "placement_steps": int(self.execution_config.placement_steps),
                 "close_steps": int(self.execution_config.close_steps),
                 "settle_steps": int(self.execution_config.settle_steps),
                 "lift_steps": int(self.execution_config.lift_steps),
             },
+            "virtual_geometry": self.virtual_evaluator.contract(),
             "reward": {
                 "lift_height_m": float(self.reward_config.lift_height_m),
                 "lift_success_threshold_m": float(
@@ -205,25 +238,37 @@ class GraspGeneratorEnv(gym.Env):
         self.simulation_env.close()
 
 
-def _runtime_observation(generated: Any) -> GraspRlObservation:
+def _runtime_observation(
+    generated: Any,
+    target: RobotHandTarget,
+    contact_error: np.ndarray,
+) -> GraspRlObservation:
     extent = np.ptp(np.asarray(generated.object_points), axis=0)
-    selected = int(generated.metadata["segmentation_selected_point_count"])
-    total = int(generated.metadata["segmentation_input_point_count"])
     return GraspRlObservation(
-        condition_feature=generated.condition_feature,
-        prior_mu=generated.prior_mu,
-        prior_logvar=generated.prior_logvar,
-        normalized_mano_grasp=generated.normalized_mano_grasp,
-        robot_target=RobotHandTarget(
-            root_translation=generated.robot_trans,
-            root_orientation=generated.robot_global_orient,
-            joints=generated.robot_joints,
-            joint_names=tuple(generated.robot_joint_names),
-        ),
+        object_query_points=generated.contact_points,
+        contact_error=contact_error,
+        robot_target=target,
         object_bbox_center=generated.object_center,
         object_bbox_extent=extent,
-        selected_point_fraction=selected / total,
     )
+
+
+def _require_contact_output(generated: Any, query_point_count: int) -> None:
+    if generated.contact_points is None or generated.contact_scores is None:
+        raise RuntimeError(
+            "contact-centric RL requires a matching contact checkpoint and aligned output"
+        )
+    points = np.asarray(generated.contact_points)
+    scores = np.asarray(generated.contact_scores).reshape(-1)
+    if points.shape != (query_point_count, 3) or scores.shape != (query_point_count,):
+        raise ValueError(
+            "contact output does not match the observation query contract: "
+            f"points={points.shape}, scores={scores.shape}, expected N={query_point_count}"
+        )
+    if not np.isfinite(points).all() or not np.isfinite(scores).all():
+        raise ValueError("contact output contains non-finite values")
+    if np.any(scores < 0.0) or np.any(scores > 1.0):
+        raise ValueError("desired contact scores must lie in [0, 1]")
 
 
 def _retarget_error(fit_error: dict[str, float]) -> float:

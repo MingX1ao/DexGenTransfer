@@ -105,9 +105,12 @@ python code/anygrasp_sapien/scripts/debug/execute_generator_grasp.py \
 ```
 
 The RL environment has a separate entry point. With no `--action`, it executes
-the zero robot-space residual. The hand-only Sharpa root is spawned at the
-generated pose, its fingers close dynamically, and the root then performs the
-required 0.10 m lift:
+the zero robot-space residual. A matching frozen contact-head checkpoint is
+required: the environment computes the object-centered desired-minus-robot
+contact map and validates the virtual candidate before moving the simulated
+hand. Valid candidates use the hand-only Sharpa executor: the root is spawned
+at the corrected pose, fingers close dynamically, and the root then performs
+the required 0.10 m lift:
 
 ```bash
 /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
@@ -115,6 +118,7 @@ required 0.10 m lift:
   --env-id AnyGraspDexGraspNetPick-v1 \
   --obj-id 2 --seed 0 \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260717_102629/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
   --output outputs/anygrasp_sapien/rl_zero_residual_obj2_seed0.json
 ```
@@ -167,16 +171,26 @@ SAPIEN.
 ## Frozen Residual PPO
 
 The first trainable policy is a small robot-space residual actor-critic. The
-GeneratorRuntime, segmentation model, MANO prediction, and retargeting remain
-frozen; each environment step executes the complete free-hand macro action
-(placement check, close, settle, lift while holding the corrected target). A short
-run can be started with:
+GeneratorRuntime, segmentation model, contact head, MANO prediction, and
+retargeting remain frozen. Its observation is contact-centric: for each object
+query point it contains centered XYZ and `C_desired - C_robot`, fused with
+relative palm pose, normalized robot joints, and object extent. With the default
+2048 query points and 22 Sharpa joints this is an 8223D flat Gymnasium vector;
+the policy encodes the point set with shared per-point MLP layers and max
+pooling before fusing the compact hand state.
+
+Each environment step follows `T0/q0 -> virtual contact/penetration check ->
+bounded residual -> T1/q1 -> diagnostic recomputation -> physical execution`.
+Penetration is recorded as a diagnostic, but does not block the action. The
+corrected hand is then placed and executes one open-loop close, settle, and
+lift sequence. A short run can be started with:
 
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   code/anygrasp_sapien/scripts/train/train_grasp_generator_rl.py \
   --object-list configs/grasp_generator_rl/train_objects.txt \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260805_121258/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
   --total-updates 10 --episodes-per-update 8 \
   --output-dir outputs/anygrasp_sapien/rl/train_seed0
@@ -196,6 +210,7 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --checkpoint outputs/anygrasp_sapien/rl/train_seed0_8gpu/latest.pt \
   --object-list configs/grasp_generator_rl/val_objects.txt \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260805_121258/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
   --episodes 32 \
   --output outputs/anygrasp_sapien/rl/train_seed0_8gpu/val.json
@@ -218,6 +233,7 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   code/anygrasp_sapien/scripts/train/search_grasp_generator_rl_ppo.py \
   --object-list configs/grasp_generator_rl/train_objects.txt \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260805_121258/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
   --output-dir outputs/anygrasp_sapien/rl/ppo_search_seed0 \
   --skip-existing --continue-on-error
@@ -238,6 +254,7 @@ VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json \
   --distributed \
   --object-list configs/grasp_generator_rl/train_objects.txt \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260805_121258/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
   --sim-backend physx_cpu \
   --learning-rate 1e-4 --target-kl 0.02 \

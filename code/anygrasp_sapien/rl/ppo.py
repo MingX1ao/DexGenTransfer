@@ -89,17 +89,29 @@ class PPOUpdateMetrics:
 class ObservationNormalizer(nn.Module):
     """Running affine normalization stored directly in RL checkpoints."""
 
-    schema_version = 1
+    schema_version = 2
 
-    def __init__(self, observation_dim: int, *, clip: float = 10.0) -> None:
+    def __init__(
+        self,
+        observation_dim: int,
+        *,
+        clip: float = 10.0,
+        point_count: int = 0,
+        point_feature_size: int = 4,
+    ) -> None:
         super().__init__()
         if observation_dim <= 0:
             raise ValueError("observation_dim must be positive")
         self.observation_dim = int(observation_dim)
         self.clip = float(clip)
+        self.point_count = int(point_count)
+        self.point_feature_size = int(point_feature_size)
+        point_dim = self.point_count * self.point_feature_size
+        if self.point_count < 0 or self.point_feature_size <= 0 or point_dim > observation_dim:
+            raise ValueError("invalid point observation layout")
         self.register_buffer("mean", torch.zeros(self.observation_dim))
         self.register_buffer("var", torch.ones(self.observation_dim))
-        self.register_buffer("count", torch.zeros(()))
+        self.register_buffer("count", torch.zeros(self.observation_dim))
 
     @torch.no_grad()
     def update(self, observations: torch.Tensor | np.ndarray) -> None:
@@ -107,10 +119,22 @@ class ObservationNormalizer(nn.Module):
         values = values.reshape(-1, self.observation_dim)
         if not len(values):
             return
-        batch_count = torch.tensor(float(len(values)), device=self.mean.device)
         batch_mean = values.mean(dim=0)
         batch_var = values.var(dim=0, unbiased=False)
-        if self.count.item() == 0.0:
+        batch_count = torch.full_like(self.count, float(len(values)))
+        if self.point_count:
+            point_dim = self.point_count * self.point_feature_size
+            point_values = values[:, :point_dim].reshape(
+                -1, self.point_count, self.point_feature_size
+            )
+            shared_mean = point_values.reshape(-1, self.point_feature_size).mean(dim=0)
+            shared_var = point_values.reshape(-1, self.point_feature_size).var(
+                dim=0, unbiased=False
+            )
+            batch_mean[:point_dim] = shared_mean.repeat(self.point_count)
+            batch_var[:point_dim] = shared_var.repeat(self.point_count)
+            batch_count[:point_dim] = float(len(values) * self.point_count)
+        if torch.all(self.count == 0):
             self.mean.copy_(batch_mean)
             self.var.copy_(batch_var.clamp_min(1e-6))
             self.count.copy_(batch_count)
@@ -136,6 +160,8 @@ class ObservationNormalizer(nn.Module):
             "type": "running_mean_variance",
             "observation_dim": self.observation_dim,
             "clip": self.clip,
+            "point_count": self.point_count,
+            "point_feature_size": self.point_feature_size,
         }
 
 

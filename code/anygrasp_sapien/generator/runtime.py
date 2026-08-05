@@ -196,6 +196,11 @@ class GeneratorRuntime:
             "frame": "robodex_world_z_up",
         }
 
+    @property
+    def robot_model(self):
+        """Differentiable robot geometry shared by retargeting and virtual RL checks."""
+        return self.retargeter._robot_model
+
     @torch.no_grad()
     def run(self, scene_points_world: np.ndarray) -> GeneratorRuntimeOutput:
         scene_raw = _validate_points(scene_points_world, "scene_points_world")
@@ -443,6 +448,11 @@ def _select_runtime_points(
 
 
 def _validate_contact_points_contract(*, generator_source: str, contact_source: str) -> None:
+    if contact_source == "scene":
+        raise ValueError(
+            "contact-centric RL requires object query points; scene contact points "
+            "mix background geometry into the contact-error contract"
+        )
     if contact_source == "segmentation_cache" and generator_source not in {
         "object",
         "segmentation",
@@ -452,7 +462,7 @@ def _validate_contact_points_contract(*, generator_source: str, contact_source: 
             "a segmentation_cache contact head requires an object-point generator "
             f"backbone, got partial_points_source={generator_source}"
         )
-    if contact_source not in {"scene", "object", "segmentation", "segmentation_cache"}:
+    if contact_source not in {"object", "segmentation", "segmentation_cache"}:
         raise ValueError(f"unsupported contact query points source: {contact_source}")
 
 

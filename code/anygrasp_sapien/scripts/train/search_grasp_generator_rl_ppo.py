@@ -41,6 +41,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--object-list", type=Path, required=True)
     parser.add_argument("--generator-checkpoint", type=Path, required=True)
     parser.add_argument("--segmentation-checkpoint", type=Path, required=True)
+    parser.add_argument("--contact-checkpoint", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--robodex-root", default="data/githubRepo/RoboDex")
     parser.add_argument(
@@ -208,6 +209,8 @@ def build_trial_command(
         str(args.generator_checkpoint),
         "--segmentation-checkpoint",
         str(args.segmentation_checkpoint),
+        "--contact-checkpoint",
+        str(args.contact_checkpoint),
         "--robodex-root",
         args.robodex_root,
         "--dexgraspnet-mesh-root",
@@ -396,6 +399,7 @@ def _trial_contract(args: argparse.Namespace, trial: SearchTrial) -> dict[str, A
         "object_list": str(args.object_list.resolve()),
         "generator_checkpoint": str(args.generator_checkpoint.resolve()),
         "segmentation_checkpoint": str(args.segmentation_checkpoint.resolve()),
+        "contact_checkpoint": str(args.contact_checkpoint.resolve()),
         "robodex_root": str(Path(args.robodex_root).resolve()),
         "dexgraspnet_mesh_root": str(args.dexgraspnet_mesh_root.resolve()),
         "sim_backend": args.sim_backend,

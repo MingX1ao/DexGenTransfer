@@ -43,6 +43,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--generator-checkpoint", type=Path, required=True)
     parser.add_argument("--segmentation-checkpoint", type=Path, required=True)
+    parser.add_argument("--contact-checkpoint", type=Path, required=True)
     parser.add_argument("--generator-weights", choices=("ema", "model"), default="ema")
     parser.add_argument("--mano-root", type=Path, default=Path("data/HandsAndObejects/mano"))
     parser.add_argument(
@@ -106,7 +107,7 @@ def main() -> None:
     runtime = GeneratorRuntime(
         config=GeneratorRuntimeConfig(
             generator_checkpoint=args.generator_checkpoint,
-            contact_checkpoint=None,
+            contact_checkpoint=args.contact_checkpoint,
             segmentation_checkpoint=args.segmentation_checkpoint,
             generator_weights=args.generator_weights,
             segmentation_point_count=args.segmentation_point_count,
@@ -138,6 +139,7 @@ def main() -> None:
         scene_points_fn=scene_points_fn,
         generator_runtime=runtime,
         execution_config=execution_config,
+        query_point_count=args.segmentation_point_count,
         camera_names=tuple(args.video_camera),
     )
     try:
