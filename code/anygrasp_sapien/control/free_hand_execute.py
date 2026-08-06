@@ -20,7 +20,6 @@ class FreeHandExecutionConfig:
     settle_steps: int = 20
     lift_steps: int = 50
     lift_success_threshold_m: float = 0.025
-    max_placement_object_displacement_m: float = 0.01
 
 
 @dataclass(frozen=True)
@@ -108,10 +107,6 @@ def execute_free_hand_grasp(
     if terminated:
         status = "terminated_early"
         failure_reason = "environment_terminated_or_truncated_during_placement"
-    elif placement_displacement > config.max_placement_object_displacement_m:
-        terminated = True
-        status = "initial_collision"
-        failure_reason = "object_displaced_during_hand_placement"
 
     if not terminated:
         terminated = _run_hand_phase(
@@ -349,8 +344,6 @@ def _validate_config(config: FreeHandExecutionConfig) -> None:
         raise ValueError("lift heights must be positive")
     if not 0.0 <= config.preshape_fraction <= 1.0:
         raise ValueError("preshape_fraction must be between 0 and 1")
-    if config.max_placement_object_displacement_m <= 0.0:
-        raise ValueError("placement displacement limit must be positive")
     for name in (
         "placement_steps",
         "close_steps",

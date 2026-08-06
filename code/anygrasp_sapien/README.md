@@ -104,24 +104,32 @@ python code/anygrasp_sapien/scripts/debug/execute_generator_grasp.py \
   --execute
 ```
 
-The RL environment has a separate entry point. With no `--action`, it executes
-the zero robot-space residual. A matching frozen contact-head checkpoint is
+The RL debug exporter loads a trained residual PPO checkpoint and executes its
+deterministic actor output. A matching frozen contact-head checkpoint is
 required: the environment computes the object-centered desired-minus-robot
-contact map and validates the virtual candidate before moving the simulated
-hand. Valid candidates use the hand-only Sharpa executor: the root is spawned
-at the corrected pose, fingers close dynamically, and the root then performs
-the required 0.10 m lift:
+contact map, applies the learned bounded residual, and evaluates the corrected
+candidate before moving the simulated hand. Execution uses the free-hand
+Sharpa model, without an arm or IK: the root is spawned at the corrected pose,
+the fingers close dynamically, and the root then performs the required 0.10 m
+lift:
 
 ```bash
 /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   code/anygrasp_sapien/scripts/debug/debug_grasp_generator_rl_env.py \
   --env-id AnyGraspDexGraspNetPick-v1 \
   --obj-id 2 --seed 0 \
+  --checkpoint outputs/anygrasp_sapien/rl/train_seed0/latest.pt \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
-  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260717_102629/best.pt \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260805_121258/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
-  --output outputs/anygrasp_sapien/rl_zero_residual_obj2_seed0.json
+  --output-dir outputs/anygrasp_sapien/rl/debug_obj2_seed0
 ```
+
+The output directory contains the planning RGB-D view, fused and per-camera
+point clouds, segmented/contact-score point clouds, MANO prior, baseline
+retargeted hand, RL-corrected hand, `summary.json`, and planning/execution MP4
+files. `--action` remains available only as an explicit residual override for
+debugging.
 
 Batch execution:
 
