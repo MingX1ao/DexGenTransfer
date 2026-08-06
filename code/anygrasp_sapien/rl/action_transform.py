@@ -16,13 +16,15 @@ class RobotHandTarget:
 
 @dataclass(frozen=True)
 class RobotResidualLimits:
+    """Physical unit scales for unbounded residual action coordinates."""
+
     palm_translation_m: float = 0.03
     palm_rotation_rad: float = float(np.deg2rad(15.0))
     joint_range_fraction: float = 0.1
 
 
 class RobotResidualTransform:
-    schema_version = 1
+    schema_version = 2
 
     def __init__(
         self,
@@ -46,9 +48,10 @@ class RobotResidualTransform:
     def contract(self) -> dict[str, object]:
         return {
             "schema_version": self.schema_version,
-            "palm_translation_m": float(self.limits.palm_translation_m),
-            "palm_rotation_rad": float(self.limits.palm_rotation_rad),
-            "joint_range_fraction": float(self.limits.joint_range_fraction),
+            "action_distribution": "unbounded_diagonal_gaussian",
+            "palm_translation_scale_m": float(self.limits.palm_translation_m),
+            "palm_rotation_scale_rad": float(self.limits.palm_rotation_rad),
+            "joint_range_scale_fraction": float(self.limits.joint_range_fraction),
             "palm_offset_from_hand_root_m": self.palm_offset_from_hand_root_m,
             "joint_names": list(self.joint_names),
             "joint_limits": self.joint_limits.tolist(),
@@ -58,7 +61,6 @@ class RobotResidualTransform:
         if tuple(baseline.joint_names) != self.joint_names:
             raise ValueError("baseline joint ordering does not match the action contract")
         action = np.asarray(action, dtype=np.float32).reshape(self.action_size)
-        action = np.clip(action, -1.0, 1.0)
 
         world_t_root = _pose_matrix(
             baseline.root_translation,

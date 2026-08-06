@@ -69,7 +69,14 @@ def broadcast_int(value: int, context: DistributedContext) -> int:
     return int(tensor.item())
 
 
+def broadcast_object(value: Any, context: DistributedContext) -> Any:
+    if not context.enabled:
+        return value
+    values = [value]
+    dist.broadcast_object_list(values, src=0)
+    return values[0]
+
+
 def close_distributed(context: DistributedContext) -> None:
     if context.enabled and dist.is_initialized():
         dist.destroy_process_group()
-

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+from datetime import datetime
 import json
 from pathlib import Path
 import sys
 import time
+from typing import Any
 
 import numpy as np
 import torch
@@ -35,6 +37,7 @@ from anygrasp_sapien.rl.distributed import (
     DistributedContext,
     broadcast_int,
     broadcast_module,
+    broadcast_object,
     close_distributed,
     gather_objects,
     initialize_distributed,
@@ -56,10 +59,22 @@ def parse_args() -> argparse.Namespace:
         description="Train a frozen-backbone residual PPO grasp policy."
     )
     parser.add_argument("--robodex-root", default="data/githubRepo/RoboDex")
-    parser.add_argument("--env-id", default="AnyGraspDexGraspNetPick-v1")
+    parser.add_argument(
+        "--dataset",
+        choices=("dexgraspnet", "ycb"),
+        default="dexgraspnet",
+    )
+    parser.add_argument("--env-id", default=None)
     parser.add_argument("--hand-type", default="sharpa_wave_right")
     parser.add_argument("--obj-id", type=int, default=0)
     parser.add_argument("--object-list", type=Path, default=None)
+    parser.add_argument(
+        "--ycb-obj-ids",
+        type=int,
+        nargs="+",
+        default=None,
+        help="YCB numeric object IDs. Defaults to random sampling over all available YCB objects.",
+    )
     parser.add_argument("--generator-checkpoint", type=Path, required=True)
     parser.add_argument("--segmentation-checkpoint", type=Path, required=True)
     parser.add_argument("--contact-checkpoint", type=Path, required=True)
@@ -89,25 +104,34 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dist-backend", choices=("nccl", "gloo"), default="nccl")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--total-updates", type=int, default=1000)
-    parser.add_argument("--episodes-per-update", type=int, default=32)
-    parser.add_argument("--learning-rate", type=float, default=1e-4)
+    parser.add_argument("--episodes-per-update", type=int, default=64)
+    parser.add_argument("--learning-rate", type=float, default=5e-5)
     parser.add_argument("--update-epochs", type=int, default=4)
     parser.add_argument("--minibatch-size", type=int, default=64)
     parser.add_argument("--clip-coef", type=float, default=0.2)
-    parser.add_argument("--target-kl", type=float, default=0.02)
-    parser.add_argument("--max-grad-norm", type=float, default=0.5)
-    parser.add_argument("--entropy-coef", type=float, default=0.01)
-    parser.add_argument("--residual-anchor-coef", type=float, default=0.01)
+    parser.add_argument("--target-kl", type=float, default=0.05)
+    parser.add_argument("--max-grad-norm", type=float, default=0.75)
+    parser.add_argument("--entropy-coef", type=float, default=0.001)
+    parser.add_argument("--residual-anchor-coef", type=float, default=0.001)
     parser.add_argument("--hidden-size", type=int, nargs="+", default=(256, 256))
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--output-root",
+        type=Path,
+        default=Path("outputs/anygrasp_sapien/train_grasp_generator_rl"),
+    )
+    parser.add_argument(
+        "--run-id",
+        default=None,
+        help="Run directory name. Defaults to current time in yyyymmdd_hhmmss format.",
+    )
     parser.add_argument("--resume", type=Path, default=None)
-    parser.add_argument("--save-every", type=int, default=1)
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    _resolve_dataset_args(args)
     if args.dry_run:
         print(json.dumps(vars(args), default=str, indent=2))
         return
@@ -134,6 +158,29 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
     _configure_rank_devices(args, context)
     seed_everything(args.seed)
     add_robodex_to_path(args.robodex_root)
+    run_id = args.run_id
+    if run_id is None and context.is_main:
+        run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_id = str(broadcast_object(run_id, context))
+    run_dir = args.output_root / run_id
+    metrics_path = run_dir / "metrics.jsonl"
+    latest_checkpoint_path = run_dir / "latest.pt"
+    best_checkpoint_path = run_dir / "best.pt"
+    if context.is_main:
+        run_dir.mkdir(parents=True, exist_ok=args.resume is not None)
+        args_path = run_dir / "args.json"
+        if not args_path.exists():
+            _write_json(
+                args_path,
+                {
+                    **vars(args),
+                    "run_id": run_id,
+                    "run_dir": run_dir,
+                    "distributed": context.enabled,
+                    "rank": context.rank,
+                    "world_size": context.world_size,
+                },
+            )
     hand_adapter = get_hand_adapter(args.hand_type)
     runtime = GeneratorRuntime(
         config=GeneratorRuntimeConfig(
@@ -151,13 +198,11 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
         ),
         hand_adapter=hand_adapter,
     )
-    object_codes = (
-        load_object_list(args.object_list) if args.object_list is not None else (None,)
-    )
-    first_env = make_episode_env(args, runtime, object_codes[0])
+    objects = _training_objects(args)
+    first_env = make_episode_env(args, runtime, objects[0])
     try:
         first_observation, _ = first_env.reset(seed=args.seed + context.rank)
-        contract = build_rl_contract(args, first_env, runtime, hand_adapter, object_codes)
+        contract = build_rl_contract(args, first_env, runtime, hand_adapter, objects)
     finally:
         first_env.close()
 
@@ -208,16 +253,15 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
     broadcast_module(normalizer, context)
     seed_everything(args.seed + context.rank)
 
-    if context.is_main:
-        args.output_dir.mkdir(parents=True, exist_ok=True)
-        metrics_path = args.output_dir / "metrics.jsonl"
+    history = _read_metrics(metrics_path) if context.is_main else []
+    best_success_rate, best_update = _best_success(history)
     for update in range(start_update, args.total_updates):
         started_at = time.perf_counter()
         local_rollout = collect_rollout(
             args,
             context,
             update,
-            object_codes,
+            objects,
             runtime,
             trainer,
         )
@@ -243,12 +287,31 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
                 world_size=context.world_size,
                 elapsed_s=time.perf_counter() - started_at,
             )
+            history.append(row)
             with metrics_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(row) + "\n")
+                handle.write(json.dumps(row, sort_keys=True) + "\n")
             print(json.dumps(row), flush=True)
-            if (update + 1) % args.save_every == 0 or update + 1 == args.total_updates:
+            checkpoint_metadata = {
+                "ppo": trainer.config.as_dict(),
+                "policy": asdict(policy.config),
+                "distributed_world_size": context.world_size,
+                "success_rate": float(row["success_rate"]),
+            }
+            save_checkpoint(
+                latest_checkpoint_path,
+                policy=policy,
+                contract=contract,
+                optimizer=trainer.optimizer,
+                normalizer=normalizer,
+                step=(update + 1) * args.episodes_per_update,
+                update=update + 1,
+                metadata={**checkpoint_metadata, "checkpoint_kind": "latest"},
+            )
+            if float(row["success_rate"]) > best_success_rate:
+                best_success_rate = float(row["success_rate"])
+                best_update = update + 1
                 save_checkpoint(
-                    args.output_dir / "latest.pt",
+                    best_checkpoint_path,
                     policy=policy,
                     contract=contract,
                     optimizer=trainer.optimizer,
@@ -256,20 +319,38 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
                     step=(update + 1) * args.episodes_per_update,
                     update=update + 1,
                     metadata={
-                        "ppo": trainer.config.as_dict(),
-                        "policy": asdict(policy.config),
-                        "distributed_world_size": context.world_size,
+                        **checkpoint_metadata,
+                        "checkpoint_kind": "best",
+                        "selection_metric": "success_rate",
                     },
                 )
         broadcast_module(policy, context)
         broadcast_module(normalizer, context)
+    if context.is_main:
+        summary = {
+            "run_id": run_id,
+            "run_dir": run_dir.as_posix(),
+            "latest_checkpoint_path": latest_checkpoint_path.as_posix(),
+            "best_checkpoint_path": best_checkpoint_path.as_posix(),
+            "best_metric_name": "success_rate",
+            "best_metric_value": (
+                None if best_success_rate == float("-inf") else best_success_rate
+            ),
+            "best_update": best_update,
+            "start_update": start_update,
+            "completed_updates": int(history[-1]["update"]) if history else start_update,
+            "history": history,
+            "final": history[-1] if history else {},
+        }
+        _write_json(run_dir / "summary.json", summary)
+        print(f"Wrote run: {run_dir}")
 
 
 def collect_rollout(
     args: argparse.Namespace,
     context: DistributedContext,
     update: int,
-    object_codes: tuple[str | None, ...],
+    objects: tuple[str | int | None, ...],
     runtime: GeneratorRuntime,
     trainer: PPOTrainer,
 ) -> dict:
@@ -289,8 +370,8 @@ def collect_rollout(
     }
     for episode in shard_episode_indices(args.episodes_per_update, context):
         global_episode = update * args.episodes_per_update + episode
-        object_code = object_codes[global_episode % len(object_codes)]
-        env = make_episode_env(args, runtime, object_code)
+        object_id = objects[global_episode % len(objects)]
+        env = make_episode_env(args, runtime, object_id)
         try:
             observation, _ = env.reset(seed=args.seed + global_episode)
             output = trainer.act(observation)
@@ -391,7 +472,11 @@ def _counts(values: list[str | None]) -> dict[str, int]:
     }
 
 
-def make_episode_env(args: argparse.Namespace, runtime: GeneratorRuntime, object_code: str | None):
+def make_episode_env(
+    args: argparse.Namespace,
+    runtime: GeneratorRuntime,
+    object_id: str | int | None,
+):
     hand_adapter = get_hand_adapter(args.hand_type)
     execution_config = FreeHandExecutionConfig(lift_height_m=0.10)
     max_episode_steps = (
@@ -401,12 +486,17 @@ def make_episode_env(args: argparse.Namespace, runtime: GeneratorRuntime, object
         + execution_config.lift_steps
         + 10
     )
+    dataset = getattr(args, "dataset", "dexgraspnet")
+    ycb_obj_id = int(object_id) if dataset == "ycb" else int(args.obj_id)
+    dexgraspnet_object_code = (
+        None if dataset == "ycb" or object_id is None else str(object_id)
+    )
     simulation_env = make_grasping_env(
         args.env_id,
-        args.obj_id,
+        ycb_obj_id,
         robot_uids=hand_adapter.robodex_free_hand_uid,
         dexgraspnet_mesh_root=args.dexgraspnet_mesh_root,
-        dexgraspnet_object_code=object_code,
+        dexgraspnet_object_code=dexgraspnet_object_code,
         enabled_scene_cameras=("base_camera", "side_camera"),
         enable_agent_cameras=False,
         control_mode="pd_joint_pos",
@@ -442,7 +532,7 @@ def build_rl_contract(
     env: GraspGeneratorEnv,
     runtime: GeneratorRuntime,
     hand_adapter,
-    object_codes: tuple[str | None, ...],
+    objects: tuple[str | int | None, ...],
 ) -> dict:
     return build_contract(
         observation_dim=env.observation_space.shape[0],
@@ -469,6 +559,7 @@ def build_rl_contract(
         },
         reward=asdict(env.reward_config),
         environment={
+            "dataset": getattr(args, "dataset", "dexgraspnet"),
             "env_id": args.env_id,
             "control_mode": "pd_joint_pos",
             "execution_mode": "one_step_virtual_contact_correction_then_free_hand_execution",
@@ -492,11 +583,39 @@ def build_rl_contract(
         source_contact_checkpoint=args.contact_checkpoint,
         generator_weights=args.generator_weights,
         object_split={
+            "dataset": getattr(args, "dataset", "dexgraspnet"),
             "identity": (
                 None if args.object_list is None else file_identity(args.object_list)
             ),
-            "objects": list(object_codes),
+            "objects": list(objects),
         },
+    )
+
+
+def _resolve_dataset_args(args: argparse.Namespace) -> None:
+    if args.env_id is None:
+        args.env_id = (
+            "AnyGraspYCBPick-v1"
+            if args.dataset == "ycb"
+            else "AnyGraspDexGraspNetPick-v1"
+        )
+    if args.dataset == "ycb":
+        if args.object_list is not None:
+            raise ValueError("--object-list is only supported with --dataset dexgraspnet")
+        if args.ycb_obj_ids is not None:
+            if any(obj_id < 0 for obj_id in args.ycb_obj_ids):
+                raise ValueError("--ycb-obj-ids must contain non-negative IDs")
+            if len(set(args.ycb_obj_ids)) != len(args.ycb_obj_ids):
+                raise ValueError("--ycb-obj-ids contains duplicates")
+    elif args.ycb_obj_ids is not None:
+        raise ValueError("--ycb-obj-ids requires --dataset ycb")
+
+
+def _training_objects(args: argparse.Namespace) -> tuple[str | int | None, ...]:
+    if args.dataset == "ycb":
+        return tuple(args.ycb_obj_ids) if args.ycb_obj_ids is not None else (-1,)
+    return (
+        load_object_list(args.object_list) if args.object_list is not None else (None,)
     )
 
 
@@ -529,6 +648,34 @@ def _local_backend(backend: str | None, local_rank: int) -> str | None:
 
 def _canonical_backend(backend: str | None) -> str | None:
     return None if backend is None else backend.split(":", maxsplit=1)[0]
+
+
+def _read_metrics(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _best_success(rows: list[dict[str, Any]]) -> tuple[float, int]:
+    best_success_rate = float("-inf")
+    best_update = 0
+    for row in rows:
+        success_rate = float(row.get("success_rate", float("-inf")))
+        if success_rate > best_success_rate:
+            best_success_rate = success_rate
+            best_update = int(row.get("update", 0))
+    return best_success_rate, best_update
+
+
+def _write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, default=str, indent=2, sort_keys=True)
+        handle.write("\n")
 
 
 if __name__ == "__main__":

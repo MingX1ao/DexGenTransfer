@@ -63,6 +63,8 @@ def make_grasping_env(
 
     if robot_uids == FREE_SHARPA_ROBOT_UID:
         register_free_sharpa_agent()
+        if str(env_id) != "AnyGraspDexGraspNetPick-v1":
+            _enable_free_hand_ycb_support(grasping, FREE_SHARPA_ROBOT_UID)
 
     env_kwargs = {}
     if str(env_id) == "AnyGraspDexGraspNetPick-v1":
@@ -85,6 +87,10 @@ def make_grasping_env(
             env_kwargs["robot_init_qpos_noise"] = float(robot_init_qpos_noise)
         if reconfiguration_freq is not None:
             env_kwargs["reconfiguration_freq"] = int(reconfiguration_freq)
+    elif str(env_id) == "AnyGraspYCBPick-v1":
+        from anygrasp_sapien.simulation.ycb_env import register_ycb_env
+
+        register_ycb_env()
 
     if dexhand_arm_init_qpos is not None:
         _override_dexhand_arm_init_qpos(robot_uids, dexhand_arm_init_qpos)
@@ -210,6 +216,67 @@ def make_grasping_env(
     if render_backend is not None:
         make_kwargs["render_backend"] = str(render_backend)
     return gym.make(env_id, **make_kwargs)
+
+
+def _enable_free_hand_ycb_support(grasping, free_hand_uid: str) -> None:
+    import sapien
+
+    env_class = grasping.DexPickSingleYCBEnv
+    if getattr(env_class, "_anygrasp_free_hand_supported", False):
+        return
+    env_class.SUPPORTED_ROBOTS = [
+        *env_class.SUPPORTED_ROBOTS,
+        free_hand_uid,
+    ]
+    original_initialize_episode = env_class._initialize_episode
+
+    def _initialize_episode(self, env_idx, options):
+        original_uid = self.robot_uids
+        self.robot_uids = "panda_sharpa_hand_right"
+        try:
+            original_initialize_episode(self, env_idx, options)
+        finally:
+            self.robot_uids = original_uid
+        import torch
+
+        batch_size = len(env_idx)
+        init_qpos = torch.zeros(
+            (batch_size, len(self.agent.hand_joint_names)),
+            device=self.device,
+        )
+        self.agent.reset(init_qpos)
+        self.agent.robot.set_root_pose(sapien.Pose([-1.5, 0, 0.5]))
+
+    def _evaluate(self):
+        import torch
+
+        obj_to_goal_pos = self.goal_site.pose.p - self.obj.pose.p
+        is_obj_placed = (
+            torch.linalg.norm(obj_to_goal_pos, axis=1) <= self.goal_thresh
+        )
+        tip_positions = torch.stack(
+            [link.pose.p for link in self.agent.tip_links], dim=1
+        )
+        tip_distances = torch.linalg.norm(
+            tip_positions - self.obj.pose.p[:, None, :], dim=-1
+        )
+        is_grasped = torch.logical_and(
+            (tip_distances < 0.07).sum(dim=1) >= 2,
+            tip_distances.mean(dim=1) < 0.09,
+        )
+        return {
+            "is_grasped": is_grasped,
+            "obj_to_goal_pos": obj_to_goal_pos,
+            "is_obj_placed": is_obj_placed,
+            "is_robot_static": self.agent.is_static(0.2),
+            "success": torch.logical_and(
+                is_obj_placed, self.agent.is_static(0.2)
+            ),
+        }
+
+    env_class._initialize_episode = _initialize_episode
+    env_class.evaluate = _evaluate
+    env_class._anygrasp_free_hand_supported = True
 
 
 def anygrasp_vertical_arm_qpos() -> tuple[float, ...]:

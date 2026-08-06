@@ -37,6 +37,10 @@ class FreeHandExecutionResult:
     is_grasping_after_lift: bool
     execution_status: str
     failure_reason: str | None
+    max_finger_contact_count: int = 0
+    max_palm_contact_count: int = 0
+    max_finger_contact_impulse: float = 0.0
+    max_palm_contact_impulse: float = 0.0
 
 
 def free_hand_joint_limits(env, joint_names: list[str]) -> np.ndarray:
@@ -86,6 +90,7 @@ def execute_free_hand_grasp(
     initial_height = _object_height(env)
     initial_position = _object_position(env)
     object_heights = [initial_height]
+    contact_history: list[dict[str, float | int]] = []
 
     _set_hand_state(env, target_root, preshape_hand)
     terminated = _run_hand_phase(
@@ -124,6 +129,7 @@ def execute_free_hand_grasp(
             status = "terminated_early"
             failure_reason = "environment_terminated_or_truncated_during_close"
     is_grasping_after_close = not terminated and _is_grasping(env)
+    contact_history.append(_contact_stats(env))
 
     if not terminated:
         terminated = _run_hand_phase(
@@ -157,6 +163,7 @@ def execute_free_hand_grasp(
             failure_reason = "environment_terminated_or_truncated_during_lift"
 
     final_root = _current_root_world(agent)
+    contact_history.append(_contact_stats(env))
     return FreeHandExecutionResult(
         frames_by_camera=frames_by_camera,
         phase_records=phase_records,
@@ -169,6 +176,10 @@ def execute_free_hand_grasp(
         placement_object_displacement_m=placement_displacement,
         is_grasping_after_close=is_grasping_after_close,
         is_grasping_after_lift=not terminated and _is_grasping(env),
+        max_finger_contact_count=max((int(x["finger_count"]) for x in contact_history), default=0),
+        max_palm_contact_count=max((int(x["palm_count"]) for x in contact_history), default=0),
+        max_finger_contact_impulse=max((float(x["finger_impulse"]) for x in contact_history), default=0.0),
+        max_palm_contact_impulse=max((float(x["palm_impulse"]) for x in contact_history), default=0.0),
         execution_status=status,
         failure_reason=failure_reason,
     )
@@ -311,6 +322,38 @@ def _is_grasping(env) -> bool:
     )
     distances = np.linalg.norm(tip_positions - object_position[None, :], axis=1)
     return bool(np.count_nonzero(distances < 0.07) >= 2 and distances.mean() < 0.09)
+
+
+def _contact_stats(env) -> dict[str, float | int]:
+    """Best-effort SAPIEN contact summary; unavailable contacts yield zeros."""
+    result: dict[str, float | int] = {
+        "finger_count": 0, "palm_count": 0,
+        "finger_impulse": 0.0, "palm_impulse": 0.0,
+    }
+    try:
+        contacts = env.unwrapped.scene.get_contacts()
+        obj = env.unwrapped.obj
+    except Exception:
+        return result
+    fingers: set[str] = set()
+    for contact in contacts:
+        actors = (getattr(contact, "actor0", None), getattr(contact, "actor1", None))
+        if obj not in actors:
+            continue
+        hand = actors[1] if actors[0] is obj else actors[0]
+        label = str(getattr(hand, "name", "")).lower()
+        impulse = sum(
+            float(np.linalg.norm(np.asarray(getattr(point, "impulse", (0, 0, 0)), dtype=np.float32)))
+            for point in getattr(contact, "points", ())
+        )
+        if any(token in label for token in ("finger", "thumb", "index", "middle", "ring", "pinky")):
+            fingers.add(label)
+            result["finger_impulse"] = float(result["finger_impulse"]) + impulse
+        elif any(token in label for token in ("palm", "wrist", "hand")):
+            result["palm_count"] = int(result["palm_count"]) + 1
+            result["palm_impulse"] = float(result["palm_impulse"]) + impulse
+    result["finger_count"] = len(fingers)
+    return result
 
 
 def _object_position(env) -> np.ndarray:

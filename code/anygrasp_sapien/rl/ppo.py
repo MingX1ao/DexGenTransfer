@@ -13,19 +13,19 @@ from anygrasp_sapien.rl.policy import PolicyOutput, ResidualActorCritic
 
 @dataclass(frozen=True)
 class PPOConfig:
-    learning_rate: float = 1e-4
+    learning_rate: float = 5e-5
     gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_coef: float = 0.2
     clip_value_loss: bool = True
-    entropy_coef: float = 0.01
+    entropy_coef: float = 0.001
     value_coef: float = 0.5
-    residual_anchor_coef: float = 0.01
+    residual_anchor_coef: float = 0.001
     update_epochs: int = 4
     minibatch_size: int = 64
-    max_grad_norm: float = 0.5
+    max_grad_norm: float = 0.75
     normalize_advantages: bool = True
-    target_kl: float | None = 0.02
+    target_kl: float | None = 0.05
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)

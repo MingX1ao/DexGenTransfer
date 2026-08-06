@@ -7,7 +7,6 @@ from typing import NamedTuple
 import torch
 from torch import nn
 from torch.distributions import Normal
-from torch.nn import functional as F
 
 
 @dataclass(frozen=True)
@@ -31,8 +30,8 @@ class PolicyOutput(NamedTuple):
     value: torch.Tensor
 
 
-class SquashedNormal:
-    """A diagonal Gaussian transformed to the bounded action interval."""
+class DiagonalNormal:
+    """An unconstrained diagonal Gaussian policy distribution."""
 
     def __init__(self, mean: torch.Tensor, log_std: torch.Tensor) -> None:
         self.mean = mean
@@ -41,32 +40,21 @@ class SquashedNormal:
 
     @property
     def deterministic_action(self) -> torch.Tensor:
-        return torch.tanh(self.mean)
+        return self.mean
 
     def sample(self, *, deterministic: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
-        pre_tanh = self.mean if deterministic else self.normal.rsample()
-        action = torch.tanh(pre_tanh)
-        return action, self._log_prob_from_pre_tanh(pre_tanh)
+        action = self.mean if deterministic else self.normal.rsample()
+        return action, self.log_prob(action)
 
     def log_prob(self, action: torch.Tensor) -> torch.Tensor:
-        action = action.clamp(-1.0 + 1e-6, 1.0 - 1e-6)
-        pre_tanh = torch.atanh(action)
-        return self._log_prob_from_pre_tanh(pre_tanh)
+        return self.normal.log_prob(action).sum(dim=-1)
 
     def entropy(self) -> torch.Tensor:
-        # Exact entropy of a tanh-transformed Gaussian has no closed form. The
-        # base entropy is the stable and standard PPO exploration surrogate.
         return self.normal.entropy().sum(dim=-1)
-
-    def _log_prob_from_pre_tanh(self, pre_tanh: torch.Tensor) -> torch.Tensor:
-        log_det = 2.0 * (
-            math.log(2.0) - pre_tanh - F.softplus(-2.0 * pre_tanh)
-        )
-        return (self.normal.log_prob(pre_tanh) - log_det).sum(dim=-1)
 
 
 class ResidualActorCritic(nn.Module):
-    """Small actor-critic for one bounded robot-space residual action."""
+    """Small actor-critic for one unbounded robot-space residual action."""
 
     def __init__(
         self,
@@ -111,9 +99,9 @@ class ResidualActorCritic(nn.Module):
         value = self.critic(encoded).squeeze(-1)
         return mean, log_std, value
 
-    def distribution(self, observation: torch.Tensor) -> SquashedNormal:
+    def distribution(self, observation: torch.Tensor) -> DiagonalNormal:
         mean, log_std, _ = self(observation)
-        return SquashedNormal(mean, log_std)
+        return DiagonalNormal(mean, log_std)
 
     def value(self, observation: torch.Tensor) -> torch.Tensor:
         return self(observation)[2]
@@ -237,4 +225,4 @@ def _init_linear(layer: nn.Linear, std: float) -> None:
 
 
 ResidualPolicy = ResidualActorCritic
-SquashedGaussian = SquashedNormal
+DiagonalGaussian = DiagonalNormal

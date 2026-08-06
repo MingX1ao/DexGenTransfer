@@ -107,7 +107,7 @@ python code/anygrasp_sapien/scripts/debug/execute_generator_grasp.py \
 The RL debug exporter loads a trained residual PPO checkpoint and executes its
 deterministic actor output. A matching frozen contact-head checkpoint is
 required: the environment computes the object-centered desired-minus-robot
-contact map, applies the learned bounded residual, and evaluates the corrected
+contact map, applies the learned unbounded residual, and evaluates the corrected
 candidate before moving the simulated hand. Execution uses the free-hand
 Sharpa model, without an arm or IK: the root is spawned at the corrected pose,
 the fingers close dynamically, and the root then performs the required 0.10 m
@@ -116,9 +116,9 @@ lift:
 ```bash
 /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   code/anygrasp_sapien/scripts/debug/debug_grasp_generator_rl_env.py \
-  --env-id AnyGraspDexGraspNetPick-v1 \
+  --env-id SharpaPickSpecificSingleYCB-v1 \
   --obj-id 2 --seed 0 \
-  --checkpoint outputs/anygrasp_sapien/rl/train_seed0/latest.pt \
+  --checkpoint outputs/anygrasp_sapien/train_grasp_generator_rl/<run_id>/best.pt \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
   --contact-checkpoint outputs/grasp_generator/train_contact_head/20260805_121258/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
@@ -188,10 +188,11 @@ the policy encodes the point set with shared per-point MLP layers and max
 pooling before fusing the compact hand state.
 
 Each environment step follows `T0/q0 -> virtual contact/penetration check ->
-bounded residual -> T1/q1 -> diagnostic recomputation -> physical execution`.
+unbounded residual -> T1/q1 -> diagnostic recomputation -> physical execution`.
 Penetration is recorded as a diagnostic, but does not block the action. The
 corrected hand is then placed and executes one open-loop close, settle, and
-lift sequence. A short run can be started with:
+lift sequence. DexGraspNet remains the default training dataset. A short run can
+be started with:
 
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
@@ -200,12 +201,38 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
   --contact-checkpoint outputs/grasp_generator/train_contact_head/20260805_121258/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
-  --total-updates 10 --episodes-per-update 8 \
-  --output-dir outputs/anygrasp_sapien/rl/train_seed0
+  --total-updates 20 --episodes-per-update 8 \
+  --output-root outputs/anygrasp_sapien/train_grasp_generator_rl
 ```
 
+To train on all available RoboDex YCB objects, switch the dataset and omit an
+object list:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  code/anygrasp_sapien/scripts/train/train_grasp_generator_rl.py \
+  --dataset ycb \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260805_121258/best.pt \
+  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
+  --total-updates 20 --episodes-per-update 8 \
+  --output-root outputs/anygrasp_sapien/train_grasp_generator_rl_ycb
+```
+
+YCB training uses `obj_id=-1` by default, which randomly samples all available
+YCB objects after RoboDex exclusions. Pass, for example,
+`--ycb-obj-ids 2 3 4 5` to cycle through a fixed subset. `--object-list` is for
+DexGraspNet object codes and cannot be combined with `--dataset ycb`.
+
+Each invocation creates `<output-root>/YYYYMMDD_HHMMSS/` by default. Pass
+`--run-id NAME` to choose the final directory name explicitly. A run directory
+contains `args.json`, `metrics.jsonl`, `latest.pt`, `best.pt`, and
+`summary.json`. `latest.pt` is written after every PPO update; `best.pt` is
+replaced only when the update's grasp success rate strictly improves.
+
 Checkpoints store the source hashes and full action/observation/environment
-contract. Evaluate deterministic actor means with
+contract, including the selected dataset and object set. For DexGraspNet runs,
+evaluate deterministic actor means with
 `scripts/eval/evaluate_grasp_generator_rl.py`; loading a checkpoint with a
 different hand, joint order, normalization, or feature dimension is rejected.
 The evaluation object list may differ from the training split, so held-out
@@ -215,13 +242,13 @@ to the stable `physx_cpu` backend on this host:
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   code/anygrasp_sapien/scripts/eval/evaluate_grasp_generator_rl.py \
-  --checkpoint outputs/anygrasp_sapien/rl/train_seed0_8gpu/latest.pt \
+  --checkpoint outputs/anygrasp_sapien/train_grasp_generator_rl/20260806_120000/latest.pt \
   --object-list configs/grasp_generator_rl/val_objects.txt \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
   --contact-checkpoint outputs/grasp_generator/train_contact_head/20260805_121258/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
   --episodes 32 \
-  --output outputs/anygrasp_sapien/rl/train_seed0_8gpu/val.json
+  --output outputs/anygrasp_sapien/train_grasp_generator_rl/20260806_120000/val.json
 ```
 
 PPO defaults to `--learning-rate 1e-4 --target-kl 0.02`. After each update
@@ -264,10 +291,8 @@ VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
   --contact-checkpoint outputs/grasp_generator/train_contact_head/20260805_121258/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
-  --sim-backend physx_cpu \
-  --learning-rate 1e-4 --target-kl 0.02 \
   --total-updates 100 --episodes-per-update 64 \
-  --output-dir outputs/anygrasp_sapien/rl/train_seed0_8gpu
+  --output-root outputs/anygrasp_sapien/train_grasp_generator_rl
 ```
 
 `episodes-per-update` remains the global PPO batch size, so 64 means eight

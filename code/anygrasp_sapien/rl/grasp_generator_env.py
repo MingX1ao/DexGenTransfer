@@ -58,7 +58,7 @@ class GraspGeneratorEnv(gym.Env):
             action_transform, query_point_count=query_point_count
         )
         self.action_space = gym.spaces.Box(
-            -1.0, 1.0, shape=(action_transform.action_size,), dtype=np.float32
+            -np.inf, np.inf, shape=(action_transform.action_size,), dtype=np.float32
         )
         observation_size = self.observation_packer.observation_size
         self.observation_space = gym.spaces.Box(
@@ -280,8 +280,6 @@ def _invalid_action_reason(action: np.ndarray, space: gym.spaces.Box) -> str | N
         return f"expected shape {space.shape}, got {action.shape}"
     if not np.isfinite(action).all():
         return "action contains non-finite values"
-    if np.any(action < space.low) or np.any(action > space.high):
-        return "action is outside [-1, 1]"
     return None
 
 

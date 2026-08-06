@@ -12,11 +12,11 @@ from anygrasp_sapien.rl.virtual_geometry import (
 from anygrasp_sapien.rl.reward import GraspReward, RewardConfig, compute_reward
 from anygrasp_sapien.rl.policy import (
     PolicyOutput,
+    DiagonalGaussian,
+    DiagonalNormal,
     ResidualActorCritic,
     ResidualPolicy,
     ResidualPolicyConfig,
-    SquashedGaussian,
-    SquashedNormal,
 )
 from anygrasp_sapien.rl.ppo import (
     ObservationNormalizer,
@@ -61,6 +61,8 @@ __all__ = [
     "DistributedContext",
     "ObservationNormalizer",
     "PolicyOutput",
+    "DiagonalNormal",
+    "DiagonalGaussian",
     "PPOConfig",
     "PPOTrainer",
     "PPOUpdateMetrics",
@@ -68,8 +70,6 @@ __all__ = [
     "ResidualPolicy",
     "ResidualPolicyConfig",
     "RolloutBatch",
-    "SquashedNormal",
-    "SquashedGaussian",
     "build_contract",
     "capture_rng_state",
     "compute_gae",

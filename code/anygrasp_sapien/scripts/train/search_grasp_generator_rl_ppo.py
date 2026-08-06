@@ -91,6 +91,7 @@ def main() -> None:
     results: list[dict[str, Any]] = []
     for index, trial in enumerate(trials, start=1):
         trial_dir = args.output_dir / trial.name
+        run_dir = trial_dir / "run"
         trial_contract = _trial_contract(args, trial)
         contract_path = trial_dir / "search_trial.json"
         if contract_path.is_file():
@@ -98,7 +99,7 @@ def main() -> None:
             if existing_contract != trial_contract:
                 raise ValueError(f"search trial contract changed: {contract_path}")
         existing = summarize_metrics(
-            trial_dir / "metrics.jsonl",
+            run_dir / "metrics.jsonl",
             target_kl=trial.target_kl,
             expected_updates=args.total_updates,
             configured_update_epochs=args.update_epochs,
@@ -108,10 +109,10 @@ def main() -> None:
             args.skip_existing
             and existing.get("valid_update_sequence", False)
             and 0 < existing.get("completed_updates", 0) < args.total_updates
-            and (trial_dir / "latest.pt").is_file()
+            and (run_dir / "latest.pt").is_file()
         )
         if can_resume:
-            command.extend(("--resume", str(trial_dir / "latest.pt")))
+            command.extend(("--resume", str(run_dir / "latest.pt")))
         print(f"[trial {index}/{len(trials)}] {trial.name}", flush=True)
         print("[run] " + " ".join(command), flush=True)
         if args.dry_run:
@@ -147,7 +148,7 @@ def main() -> None:
                 check=False,
             )
         summary = summarize_metrics(
-            trial_dir / "metrics.jsonl",
+            run_dir / "metrics.jsonl",
             target_kl=trial.target_kl,
             expected_updates=args.total_updates,
             configured_update_epochs=args.update_epochs,
@@ -241,8 +242,10 @@ def build_trial_command(
         str(trial.residual_anchor_coef),
         "--max-grad-norm",
         str(trial.max_grad_norm),
-        "--output-dir",
+        "--output-root",
         str(trial_dir),
+        "--run-id",
+        "run",
     ])
     return command
 

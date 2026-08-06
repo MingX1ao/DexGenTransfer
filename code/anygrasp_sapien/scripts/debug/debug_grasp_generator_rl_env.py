@@ -492,6 +492,13 @@ def _execution_summary(execution) -> dict[str, object]:
 def _contract_args(args: argparse.Namespace) -> argparse.Namespace:
     # build_rl_contract accepts the shared training CLI namespace.
     values = vars(args).copy()
+    is_ycb = "ycb" in str(args.env_id).lower()
+    values["dataset"] = "ycb" if is_ycb else "dexgraspnet"
+    # Training uses the canonical custom YCB registration. Standard RoboDex
+    # YCB aliases are still valid execution environments, but must map to the
+    # same contract so a YCB-trained checkpoint can be loaded.
+    if is_ycb:
+        values["env_id"] = "AnyGraspYCBPick-v1"
     values["object_list"] = None
     return argparse.Namespace(**values)
 
