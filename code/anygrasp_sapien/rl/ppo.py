@@ -13,7 +13,7 @@ from anygrasp_sapien.rl.policy import PolicyOutput, ResidualActorCritic
 
 @dataclass(frozen=True)
 class PPOConfig:
-    learning_rate: float = 5e-5
+    learning_rate: float = 3e-4
     gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_coef: float = 0.2
@@ -83,85 +83,6 @@ class PPOUpdateMetrics:
             "charts/learning_rate": self.learning_rate,
             "charts/update_epochs": self.update_epochs,
             "charts/kl_early_stop": self.stopped_early,
-        }
-
-
-class ObservationNormalizer(nn.Module):
-    """Running affine normalization stored directly in RL checkpoints."""
-
-    schema_version = 2
-
-    def __init__(
-        self,
-        observation_dim: int,
-        *,
-        clip: float = 10.0,
-        point_count: int = 0,
-        point_feature_size: int = 4,
-    ) -> None:
-        super().__init__()
-        if observation_dim <= 0:
-            raise ValueError("observation_dim must be positive")
-        self.observation_dim = int(observation_dim)
-        self.clip = float(clip)
-        self.point_count = int(point_count)
-        self.point_feature_size = int(point_feature_size)
-        point_dim = self.point_count * self.point_feature_size
-        if self.point_count < 0 or self.point_feature_size <= 0 or point_dim > observation_dim:
-            raise ValueError("invalid point observation layout")
-        self.register_buffer("mean", torch.zeros(self.observation_dim))
-        self.register_buffer("var", torch.ones(self.observation_dim))
-        self.register_buffer("count", torch.zeros(self.observation_dim))
-
-    @torch.no_grad()
-    def update(self, observations: torch.Tensor | np.ndarray) -> None:
-        values = torch.as_tensor(observations, dtype=torch.float32, device=self.mean.device)
-        values = values.reshape(-1, self.observation_dim)
-        if not len(values):
-            return
-        batch_mean = values.mean(dim=0)
-        batch_var = values.var(dim=0, unbiased=False)
-        batch_count = torch.full_like(self.count, float(len(values)))
-        if self.point_count:
-            point_dim = self.point_count * self.point_feature_size
-            point_values = values[:, :point_dim].reshape(
-                -1, self.point_count, self.point_feature_size
-            )
-            shared_mean = point_values.reshape(-1, self.point_feature_size).mean(dim=0)
-            shared_var = point_values.reshape(-1, self.point_feature_size).var(
-                dim=0, unbiased=False
-            )
-            batch_mean[:point_dim] = shared_mean.repeat(self.point_count)
-            batch_var[:point_dim] = shared_var.repeat(self.point_count)
-            batch_count[:point_dim] = float(len(values) * self.point_count)
-        if torch.all(self.count == 0):
-            self.mean.copy_(batch_mean)
-            self.var.copy_(batch_var.clamp_min(1e-6))
-            self.count.copy_(batch_count)
-            return
-        delta = batch_mean - self.mean
-        total = self.count + batch_count
-        mean = self.mean + delta * batch_count / total
-        m_a = self.var * self.count
-        m_b = batch_var * batch_count
-        correction = delta.square() * self.count * batch_count / total
-        self.var.copy_((m_a + m_b + correction) / total.clamp_min(1.0))
-        self.mean.copy_(mean)
-        self.count.copy_(total)
-
-    def forward(self, observations: torch.Tensor) -> torch.Tensor:
-        values = observations.float()
-        normalized = (values - self.mean) / self.var.clamp_min(1e-6).sqrt()
-        return normalized.clamp(-self.clip, self.clip)
-
-    def contract(self) -> dict[str, Any]:
-        return {
-            "schema_version": self.schema_version,
-            "type": "running_mean_variance",
-            "observation_dim": self.observation_dim,
-            "clip": self.clip,
-            "point_count": self.point_count,
-            "point_feature_size": self.point_feature_size,
         }
 
 
@@ -257,12 +178,10 @@ class PPOTrainer:
         policy: ResidualActorCritic,
         *,
         config: PPOConfig | None = None,
-        normalizer: ObservationNormalizer | None = None,
         optimizer: torch.optim.Optimizer | None = None,
     ) -> None:
         self.policy = policy
         self.config = PPOConfig() if config is None else config
-        self.normalizer = normalizer
         self.optimizer = optimizer or torch.optim.Adam(
             policy.parameters(), lr=self.config.learning_rate, eps=1e-5
         )
@@ -271,10 +190,6 @@ class PPOTrainer:
     @property
     def device(self) -> torch.device:
         return next(self.policy.parameters()).device
-
-    def observe(self, observations: torch.Tensor | np.ndarray) -> None:
-        if self.normalizer is not None:
-            self.normalizer.update(observations)
 
     @torch.no_grad()
     def act(
@@ -286,19 +201,13 @@ class PPOTrainer:
         values = torch.as_tensor(
             observations, dtype=torch.float32, device=self.device
         )
-        if self.normalizer is not None:
-            values = self.normalizer(values)
         return self.policy.act(values, deterministic=deterministic)
 
     def update(
         self,
         batch: RolloutBatch,
-        *,
-        normalize_observations: bool = True,
     ) -> PPOUpdateMetrics:
         observations = batch.observations.float().to(self.device)
-        if self.normalizer is not None and normalize_observations:
-            observations = self.normalizer(observations)
         actions = batch.actions.float().to(self.device)
         old_log_probs = batch.log_probs.float().reshape(-1).to(self.device)
         old_values = batch.values.float().reshape(-1).to(self.device)

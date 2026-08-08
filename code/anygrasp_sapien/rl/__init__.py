@@ -12,14 +12,12 @@ from anygrasp_sapien.rl.virtual_geometry import (
 from anygrasp_sapien.rl.reward import GraspReward, RewardConfig, compute_reward
 from anygrasp_sapien.rl.policy import (
     PolicyOutput,
-    DiagonalGaussian,
-    DiagonalNormal,
+    SquashedNormal,
     ResidualActorCritic,
     ResidualPolicy,
     ResidualPolicyConfig,
 )
 from anygrasp_sapien.rl.ppo import (
-    ObservationNormalizer,
     PPOConfig,
     PPOTrainer,
     PPOUpdateMetrics,
@@ -59,10 +57,8 @@ __all__ = [
     "CHECKPOINT_SCHEMA_VERSION",
     "CheckpointContractError",
     "DistributedContext",
-    "ObservationNormalizer",
     "PolicyOutput",
-    "DiagonalNormal",
-    "DiagonalGaussian",
+    "SquashedNormal",
     "PPOConfig",
     "PPOTrainer",
     "PPOUpdateMetrics",

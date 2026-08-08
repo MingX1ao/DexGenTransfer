@@ -21,6 +21,11 @@ from anygrasp_sapien.rl.action_transform import (
 from anygrasp_sapien.rl.observation import GraspRlObservation, ObservationPacker
 from anygrasp_sapien.rl.reward import RewardConfig, compute_reward
 from anygrasp_sapien.rl.virtual_geometry import VirtualContactEvaluator
+from anygrasp_sapien.rl.ycb_collision_geometry import (
+    current_object_pose_world,
+    current_ycb_model_id,
+    load_ycb_collision_geometry,
+)
 
 
 class GraspGeneratorEnv(gym.Env):
@@ -39,7 +44,7 @@ class GraspGeneratorEnv(gym.Env):
         camera_names: tuple[str, ...] = (),
         execution_config: FreeHandExecutionConfig | None = None,
         reward_config: RewardConfig | None = None,
-        query_point_count: int = 2048,
+        use_ycb_collision_geometry: bool = False,
     ) -> None:
         self.simulation_env = simulation_env
         self.scene_points_fn = scene_points_fn
@@ -52,13 +57,10 @@ class GraspGeneratorEnv(gym.Env):
             lift_height_m=0.10
         )
         self.reward_config = reward_config or RewardConfig()
-        if self.execution_config.lift_height_m != self.reward_config.lift_height_m:
-            raise ValueError("execution and reward lift heights must match")
-        self.observation_packer = ObservationPacker(
-            action_transform, query_point_count=query_point_count
-        )
+        self.use_ycb_collision_geometry = bool(use_ycb_collision_geometry)
+        self.observation_packer = ObservationPacker()
         self.action_space = gym.spaces.Box(
-            -np.inf, np.inf, shape=(action_transform.action_size,), dtype=np.float32
+            -1.0, 1.0, shape=(action_transform.action_size,), dtype=np.float32
         )
         observation_size = self.observation_packer.observation_size
         self.observation_space = gym.spaces.Box(
@@ -68,6 +70,8 @@ class GraspGeneratorEnv(gym.Env):
         self._baseline_target = None
         self._observation = None
         self._baseline_geometry = None
+        self._object_collision_geometry = None
+        self._object_pose_world = None
         self._episode_done = True
 
     @classmethod
@@ -113,17 +117,24 @@ class GraspGeneratorEnv(gym.Env):
             joints=self._generated.robot_joints,
             joint_names=tuple(self._generated.robot_joint_names),
         )
-        _require_contact_output(self._generated, self.observation_packer.query_point_count)
+        if self.use_ycb_collision_geometry:
+            self._object_collision_geometry = load_ycb_collision_geometry(
+                current_ycb_model_id(self.simulation_env)
+            )
+            self._object_pose_world = current_object_pose_world(self.simulation_env)
         self._baseline_geometry = self.virtual_evaluator.evaluate(
             self._baseline_target,
-            object_points=self._generated.contact_points,
-            desired_contact=self._generated.contact_scores,
+            object_points=self._generated.object_points,
+            contact_points=self._generated.contact_points,
+            contact_scores=self._generated.contact_scores,
+            collision_geometry=self._object_collision_geometry,
+            object_pose_world=self._object_pose_world,
         )
         packed = self.observation_packer.pack(
             _runtime_observation(
                 self._generated,
-                self._baseline_target,
-                self._baseline_geometry.contact_error,
+                self.action_transform,
+                self._baseline_geometry,
             )
         )
         if packed.shape != self.observation_space.shape:
@@ -143,32 +154,29 @@ class GraspGeneratorEnv(gym.Env):
 
         action = np.asarray(action, dtype=np.float32)
         invalid_reason = _invalid_action_reason(action, self.action_space)
-        exception = None
         if invalid_reason is not None:
             execution = _failed_execution("invalid_action")
             corrected_geometry = None
         else:
-            try:
-                corrected = self.action_transform.apply(self._baseline_target, action)
-                corrected_geometry = self.virtual_evaluator.evaluate(
-                    corrected,
-                    object_points=self._generated.contact_points,
-                    desired_contact=self._generated.contact_scores,
-                )
-                execution = self.executor(
-                    self.simulation_env,
-                    refined_hand_trans_world=corrected.root_translation,
-                    refined_hand_global_orient_world=corrected.root_orientation,
-                    refined_hand_joints=corrected.joints,
-                    refined_hand_joint_names=list(corrected.joint_names),
-                    object_center_world=self._generated.object_center,
-                    camera_names=self.camera_names,
-                    config=self.execution_config,
-                )
-            except Exception as error:
-                exception = error
-                execution = _failed_execution("execution_exception")
-                corrected_geometry = None
+            corrected = self.action_transform.apply(self._baseline_target, action)
+            corrected_geometry = self.virtual_evaluator.evaluate(
+                corrected,
+                object_points=self._generated.object_points,
+                contact_points=self._generated.contact_points,
+                contact_scores=self._generated.contact_scores,
+                collision_geometry=self._object_collision_geometry,
+                object_pose_world=self._object_pose_world,
+            )
+            execution = self.executor(
+                self.simulation_env,
+                refined_hand_trans_world=corrected.root_translation,
+                refined_hand_global_orient_world=corrected.root_orientation,
+                refined_hand_joints=corrected.joints,
+                refined_hand_joint_names=list(corrected.joint_names),
+                object_center_world=self._generated.object_center,
+                camera_names=self.camera_names,
+                config=self.execution_config,
+            )
         reward = compute_reward(
             execution,
             action=(
@@ -176,7 +184,7 @@ class GraspGeneratorEnv(gym.Env):
                 if invalid_reason is None
                 else np.zeros(self.action_space.shape, dtype=np.float32)
             ),
-            retarget_error=_retarget_error(self._generated.retarget_fit_error),
+            geometry=corrected_geometry,
             config=self.reward_config,
         )
         info = {
@@ -193,11 +201,6 @@ class GraspGeneratorEnv(gym.Env):
         }
         if invalid_reason is not None:
             info["invalid_action_reason"] = invalid_reason
-        if exception is not None:
-            info["execution_exception"] = {
-                "type": type(exception).__name__,
-                "message": str(exception),
-            }
         self._episode_done = True
         return self._observation.copy(), reward.total, True, False, info
 
@@ -209,8 +212,8 @@ class GraspGeneratorEnv(gym.Env):
             raise ResetNeeded("reset must be called before reading the contract")
         runtime_observation = _runtime_observation(
             self._generated,
-            self._baseline_target,
-            self._baseline_geometry.contact_error,
+            self.action_transform,
+            self._baseline_geometry,
         )
         return {
             "observation_dim": int(self.observation_space.shape[0]),
@@ -226,10 +229,31 @@ class GraspGeneratorEnv(gym.Env):
                 "lift_steps": int(self.execution_config.lift_steps),
             },
             "virtual_geometry": self.virtual_evaluator.contract(),
+            "object_geometry_source": (
+                "ycb_collision_asset_gpu_surface_samples"
+                if self.use_ycb_collision_geometry
+                else "generator_object_points"
+            ),
+            "object_geometry_surface_samples": (
+                self._object_collision_geometry.surface_sample_count
+                if self._object_collision_geometry is not None
+                else None
+            ),
             "reward": {
-                "lift_height_m": float(self.reward_config.lift_height_m),
                 "lift_success_threshold_m": float(
                     self.reward_config.lift_success_threshold_m
+                ),
+                "success_reward": float(self.reward_config.success_reward),
+                "surface_contact_weight": float(
+                    self.reward_config.surface_contact_weight
+                ),
+                "closure_weight": float(self.reward_config.closure_weight),
+                "penetration_weight": float(self.reward_config.penetration_weight),
+                "penetration_dead_zone_m": float(
+                    self.reward_config.penetration_dead_zone_m
+                ),
+                "penetration_scale_m": float(
+                    self.reward_config.penetration_scale_m
                 ),
             },
         }
@@ -240,39 +264,31 @@ class GraspGeneratorEnv(gym.Env):
 
 def _runtime_observation(
     generated: Any,
-    target: RobotHandTarget,
-    contact_error: np.ndarray,
+    action_transform: RobotResidualTransform,
+    geometry,
 ) -> GraspRlObservation:
-    extent = np.ptp(np.asarray(generated.object_points), axis=0)
     return GraspRlObservation(
-        object_query_points=generated.contact_points,
-        contact_error=contact_error,
-        robot_target=target,
-        object_bbox_center=generated.object_center,
-        object_bbox_extent=extent,
+        condition_feature=generated.condition_feature,
+        prior_mu=generated.prior_mu,
+        candidate_points=geometry.candidate_points,
+        candidate_normals=geometry.candidate_normals,
+        candidate_scores=geometry.candidate_scores,
+        finger_positions=geometry.finger_positions,
+        finger_normals=geometry.finger_normals,
+        finger_closure=action_transform.finger_closure(generated.robot_joints),
+        finger_lateral=action_transform.finger_lateral(generated.robot_joints),
+        force_state=np.asarray(
+            [
+                geometry.contact_feasibility,
+                geometry.antipodal_score,
+                geometry.force_closure_quality,
+                geometry.contact_coverage,
+                geometry.wrench_imbalance,
+                geometry.qfc_margin,
+            ],
+            dtype=np.float32,
+        ),
     )
-
-
-def _require_contact_output(generated: Any, query_point_count: int) -> None:
-    if generated.contact_points is None or generated.contact_scores is None:
-        raise RuntimeError(
-            "contact-centric RL requires a matching contact checkpoint and aligned output"
-        )
-    points = np.asarray(generated.contact_points)
-    scores = np.asarray(generated.contact_scores).reshape(-1)
-    if points.shape != (query_point_count, 3) or scores.shape != (query_point_count,):
-        raise ValueError(
-            "contact output does not match the observation query contract: "
-            f"points={points.shape}, scores={scores.shape}, expected N={query_point_count}"
-        )
-    if not np.isfinite(points).all() or not np.isfinite(scores).all():
-        raise ValueError("contact output contains non-finite values")
-    if np.any(scores < 0.0) or np.any(scores > 1.0):
-        raise ValueError("desired contact scores must lie in [0, 1]")
-
-
-def _retarget_error(fit_error: dict[str, float]) -> float:
-    return float(fit_error.get("weighted_landmark_rmse_m", 0.0))
 
 
 def _invalid_action_reason(action: np.ndarray, space: gym.spaces.Box) -> str | None:
@@ -290,6 +306,20 @@ class _FailedExecution:
     final_object_height: float = 0.0
     max_object_height: float = 0.0
     placement_object_displacement_m: float = 0.0
+    prelift_object_displacement_m: float = 0.0
+    lift_object_drop_m: float = 0.0
+    max_object_slip_m: float = 0.0
+    max_finger_contact_count: int = 0
+    max_palm_contact_count: int = 0
+    max_finger_contact_impulse: float = 0.0
+    mean_finger_contact_impulse: float = 0.0
+    max_palm_contact_impulse: float = 0.0
+    mean_active_finger_contact_impulse: float = 0.0
+    sustained_contact_fraction: float = 0.0
+    mean_contact_enclosure: float = 0.0
+    max_contact_penetration_depth_m: float = 0.0
+    object_equivalent_radius_m: float = 1.0
+    object_followed_hand: bool = False
     is_grasping_after_close: bool = False
     is_grasping_after_lift: bool = False
     execution_status: str = ""

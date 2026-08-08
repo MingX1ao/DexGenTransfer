@@ -31,7 +31,7 @@ from anygrasp_sapien.rl.checkpoint import (
     runtime_compatibility_contract,
 )
 from anygrasp_sapien.rl.grasp_generator_env import GraspGeneratorEnv
-from anygrasp_sapien.rl.ppo import ObservationNormalizer, PPOTrainer
+from anygrasp_sapien.rl.ppo import PPOTrainer
 from anygrasp_sapien.rl.policy import ResidualActorCritic, ResidualPolicyConfig
 from anygrasp_sapien.rl.reward import RewardConfig
 from anygrasp_sapien.scripts.train.train_grasp_generator_rl import (
@@ -198,8 +198,9 @@ def main() -> None:
         scene_points_fn=scene_points_fn,
         generator_runtime=runtime,
         execution_config=execution_config,
-        reward_config=RewardConfig(lift_height_m=args.lift_height_m),
-        query_point_count=args.segmentation_point_count,
+        reward_config=RewardConfig(
+            lift_success_threshold_m=execution_config.lift_success_threshold_m
+        ),
         camera_names=tuple(args.video_cameras),
     )
     try:
@@ -254,35 +255,20 @@ def _load_policy(args, env, observation, contract):
         observation.size,
         env.action_space.shape[0],
         config=ResidualPolicyConfig(
-            hidden_sizes=tuple(policy_config.get("hidden_sizes", (256, 256))),
-            initial_log_std=float(policy_config.get("initial_log_std", -2.5)),
-            min_log_std=float(policy_config.get("min_log_std", -5.0)),
-            max_log_std=float(policy_config.get("max_log_std", 1.0)),
-            contact_point_count=int(policy_config.get("contact_point_count", 0)),
-            contact_point_feature_size=int(
-                policy_config.get("contact_point_feature_size", 4)
-            ),
-            contact_state_size=int(policy_config.get("contact_state_size", 0)),
-            contact_embedding_size=int(
-                policy_config.get("contact_embedding_size", 128)
-            ),
+            hidden_sizes=tuple(policy_config["hidden_sizes"]),
+            initial_log_std=float(policy_config["initial_log_std"]),
+            min_log_std=float(policy_config["min_log_std"]),
+            max_log_std=float(policy_config["max_log_std"]),
         ),
     ).to(policy_device)
-    normalizer = ObservationNormalizer(
-        observation.size,
-        point_count=env.observation_packer.query_point_count,
-        point_feature_size=env.observation_packer.point_feature_size,
-    ).to(policy_device)
-    trainer = PPOTrainer(policy, normalizer=normalizer)
+    trainer = PPOTrainer(policy)
     payload = load_checkpoint(
         args.checkpoint,
         policy=policy,
         expected_contract=runtime_compatibility_contract(contract),
-        normalizer=normalizer,
         map_location=policy_device,
     )
     policy.eval()
-    normalizer.eval()
     return trainer, payload
 
 
@@ -482,6 +468,30 @@ def _execution_summary(execution) -> dict[str, object]:
         "placement_object_displacement_m": float(
             execution.placement_object_displacement_m
         ),
+        "prelift_object_displacement_m": float(
+            execution.prelift_object_displacement_m
+        ),
+        "lift_object_drop_m": float(execution.lift_object_drop_m),
+        "max_object_slip_m": float(execution.max_object_slip_m),
+        "max_finger_contact_count": int(execution.max_finger_contact_count),
+        "max_palm_contact_count": int(execution.max_palm_contact_count),
+        "max_finger_contact_impulse": float(
+            execution.max_finger_contact_impulse
+        ),
+        "mean_finger_contact_impulse": float(
+            execution.mean_finger_contact_impulse
+        ),
+        "max_palm_contact_impulse": float(execution.max_palm_contact_impulse),
+        "mean_active_finger_contact_impulse": float(
+            execution.mean_active_finger_contact_impulse
+        ),
+        "sustained_contact_fraction": float(execution.sustained_contact_fraction),
+        "mean_contact_enclosure": float(execution.mean_contact_enclosure),
+        "max_contact_penetration_depth_m": float(
+            execution.max_contact_penetration_depth_m
+        ),
+        "object_equivalent_radius_m": float(execution.object_equivalent_radius_m),
+        "object_followed_hand": bool(execution.object_followed_hand),
         "is_grasping_after_close": bool(execution.is_grasping_after_close),
         "is_grasping_after_lift": bool(execution.is_grasping_after_lift),
         "execution_status": execution.execution_status,

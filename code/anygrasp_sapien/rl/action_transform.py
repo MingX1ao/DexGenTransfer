@@ -6,6 +6,20 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 
+FINGER_NAMES = ("thumb", "index", "middle", "ring", "pinky")
+ACTION_NAMES = (
+    "wrist_translation_x",
+    "wrist_translation_y",
+    "wrist_translation_z",
+    "wrist_rotation_x",
+    "wrist_rotation_y",
+    "wrist_rotation_z",
+) + tuple(f"{name}_flexion" for name in FINGER_NAMES) + tuple(
+    f"{name}_lateral" for name in FINGER_NAMES
+)
+LATERAL_SPREAD_SIGNS = np.asarray((1.0, 1.0, 1.0, -1.0, -1.0), dtype=np.float32)
+
+
 @dataclass(frozen=True)
 class RobotHandTarget:
     root_translation: np.ndarray
@@ -16,15 +30,17 @@ class RobotHandTarget:
 
 @dataclass(frozen=True)
 class RobotResidualLimits:
-    """Physical unit scales for unbounded residual action coordinates."""
-
-    palm_translation_m: float = 0.03
-    palm_rotation_rad: float = float(np.deg2rad(15.0))
-    joint_range_fraction: float = 0.1
+    wrist_translation_m: float = 0.02
+    wrist_rotation_rad: float = float(np.deg2rad(10.0))
+    flexion_range_fraction: float = 0.25
+    lateral_range_fraction: float = 0.35
+    palm_offset_from_hand_root_m: float = 0.029
 
 
 class RobotResidualTransform:
-    schema_version = 2
+    """Wrist-local pose correction and per-finger joint synergies."""
+
+    schema_version = 5
 
     def __init__(
         self,
@@ -32,77 +48,136 @@ class RobotResidualTransform:
         joint_names: list[str] | tuple[str, ...],
         joint_limits: np.ndarray,
         limits: RobotResidualLimits | None = None,
-        palm_offset_from_hand_root_m: float = 0.029,
     ) -> None:
         self.joint_names = tuple(joint_names)
         self.joint_limits = np.asarray(joint_limits, dtype=np.float32).reshape(-1, 2)
-        if self.joint_limits.shape[0] != len(self.joint_names):
-            raise ValueError("joint limits must match joint names")
         self.limits = RobotResidualLimits() if limits is None else limits
-        self.palm_offset_from_hand_root_m = float(palm_offset_from_hand_root_m)
+        self.flexion_joint_indices = tuple(
+            np.asarray(
+                [
+                    index
+                    for index, joint_name in enumerate(self.joint_names)
+                    if f"_{finger}_" in joint_name
+                    and (
+                        "FE" in joint_name
+                        or joint_name.endswith(("_PIP", "_DIP", "_IP"))
+                    )
+                ],
+                dtype=np.int64,
+            )
+            for finger in FINGER_NAMES
+        )
+        self.lateral_joint_indices = tuple(
+            np.asarray(
+                [
+                    index
+                    for index, joint_name in enumerate(self.joint_names)
+                    if f"_{finger}_" in joint_name and "AA" in joint_name
+                ],
+                dtype=np.int64,
+            )
+            for finger in FINGER_NAMES
+        )
 
     @property
     def action_size(self) -> int:
-        return 6 + len(self.joint_names)
+        return len(ACTION_NAMES)
 
     def contract(self) -> dict[str, object]:
         return {
             "schema_version": self.schema_version,
-            "action_distribution": "unbounded_diagonal_gaussian",
-            "palm_translation_scale_m": float(self.limits.palm_translation_m),
-            "palm_rotation_scale_rad": float(self.limits.palm_rotation_rad),
-            "joint_range_scale_fraction": float(self.limits.joint_range_fraction),
-            "palm_offset_from_hand_root_m": self.palm_offset_from_hand_root_m,
+            "action_distribution": "tanh_squashed_diagonal_gaussian",
+            "action_range": [-1.0, 1.0],
+            "representation": "wrist_pose_and_per_finger_synergies",
+            "action_names": list(ACTION_NAMES),
+            "wrist_translation_scale_m": float(self.limits.wrist_translation_m),
+            "wrist_rotation_scale_rad": float(self.limits.wrist_rotation_rad),
+            "flexion_range_scale_fraction": float(
+                self.limits.flexion_range_fraction
+            ),
+            "lateral_range_scale_fraction": float(
+                self.limits.lateral_range_fraction
+            ),
+            "lateral_spread_signs": LATERAL_SPREAD_SIGNS.tolist(),
+            "palm_offset_from_hand_root_m": float(
+                self.limits.palm_offset_from_hand_root_m
+            ),
             "joint_names": list(self.joint_names),
             "joint_limits": self.joint_limits.tolist(),
         }
 
     def apply(self, baseline: RobotHandTarget, action: np.ndarray) -> RobotHandTarget:
-        if tuple(baseline.joint_names) != self.joint_names:
-            raise ValueError("baseline joint ordering does not match the action contract")
         action = np.asarray(action, dtype=np.float32).reshape(self.action_size)
-
         world_t_root = _pose_matrix(
             baseline.root_translation,
             baseline.root_orientation,
         )
         root_t_palm = np.eye(4, dtype=np.float32)
-        root_t_palm[2, 3] = np.float32(self.palm_offset_from_hand_root_m)
+        root_t_palm[2, 3] = np.float32(self.limits.palm_offset_from_hand_root_m)
         world_t_palm = world_t_root @ root_t_palm
-
-        translation_delta = action[:3] * np.float32(self.limits.palm_translation_m)
-        rotation_delta = action[3:6] * np.float32(self.limits.palm_rotation_rad)
-        world_t_corrected_palm = world_t_palm.copy()
-        world_t_corrected_palm[:3, 3] += translation_delta
-        world_t_corrected_palm[:3, :3] = (
-            Rotation.from_rotvec(rotation_delta).as_matrix()
-            @ world_t_palm[:3, :3]
+        palm_t_corrected = np.eye(4, dtype=np.float32)
+        palm_t_corrected[:3, 3] = (
+            action[:3] * np.float32(self.limits.wrist_translation_m)
         )
-        world_t_corrected_root = world_t_corrected_palm @ _invert_rigid(root_t_palm)
+        palm_t_corrected[:3, :3] = Rotation.from_rotvec(
+            action[3:6] * np.float32(self.limits.wrist_rotation_rad)
+        ).as_matrix()
+        world_t_corrected_root = (
+            world_t_palm @ palm_t_corrected @ _invert_rigid(root_t_palm)
+        )
 
         lower = self.joint_limits[:, 0]
         upper = self.joint_limits[:, 1]
-        joint_scale = (upper - lower) * np.float32(self.limits.joint_range_fraction)
-        corrected_joints = np.clip(
-            np.asarray(baseline.joints, dtype=np.float32).reshape(-1)
-            + action[6:] * joint_scale,
-            lower,
-            upper,
-        )
+        joints = np.asarray(baseline.joints, dtype=np.float32).copy()
+        joint_range = upper - lower
+        for finger_action, indices in zip(action[6:11], self.flexion_joint_indices):
+            joints[indices] += (
+                finger_action
+                * np.float32(self.limits.flexion_range_fraction)
+                * joint_range[indices]
+            )
+        for finger_action, spread_sign, indices in zip(
+            action[11:], LATERAL_SPREAD_SIGNS, self.lateral_joint_indices
+        ):
+            joints[indices] += (
+                finger_action
+                * spread_sign
+                * np.float32(self.limits.lateral_range_fraction)
+                * joint_range[indices]
+            )
         return RobotHandTarget(
             root_translation=world_t_corrected_root[:3, 3].astype(np.float32),
             root_orientation=Rotation.from_matrix(
                 world_t_corrected_root[:3, :3]
             ).as_rotvec().astype(np.float32),
-            joints=corrected_joints.astype(np.float32),
+            joints=np.clip(joints, lower, upper).astype(np.float32),
             joint_names=self.joint_names,
         )
 
-    def normalize_joints(self, joints: np.ndarray) -> np.ndarray:
-        joints = np.asarray(joints, dtype=np.float32).reshape(-1)
+    def finger_closure(self, joints: np.ndarray) -> np.ndarray:
+        joints = np.asarray(joints, dtype=np.float32)
         lower = self.joint_limits[:, 0]
         upper = self.joint_limits[:, 1]
-        return (2.0 * (joints - lower) / (upper - lower) - 1.0).astype(np.float32)
+        normalized = (joints - lower) / (upper - lower)
+        return np.asarray(
+            [normalized[indices].mean() for indices in self.flexion_joint_indices],
+            dtype=np.float32,
+        )
+
+    def finger_lateral(self, joints: np.ndarray) -> np.ndarray:
+        joints = np.asarray(joints, dtype=np.float32)
+        lower = self.joint_limits[:, 0]
+        upper = self.joint_limits[:, 1]
+        normalized = 2.0 * (joints - lower) / (upper - lower) - 1.0
+        return np.asarray(
+            [
+                sign * normalized[indices].mean()
+                for sign, indices in zip(
+                    LATERAL_SPREAD_SIGNS, self.lateral_joint_indices
+                )
+            ],
+            dtype=np.float32,
+        )
 
 
 def _pose_matrix(translation: np.ndarray, orientation: np.ndarray) -> np.ndarray:

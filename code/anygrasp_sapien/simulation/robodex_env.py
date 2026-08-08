@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import sys
 from pathlib import Path
 
@@ -7,6 +8,49 @@ import gymnasium as gym
 
 
 _ORIGINAL_AGENT_SENSOR_CONFIGS: dict[type, object] = {}
+
+
+def ycb_object_spawn_env_kwargs(
+    env_class: type,
+    center_xy: tuple[float, float] | list[float],
+) -> dict[str, object]:
+    """Adapt the project-specific YCB spawn offset across RoboDex versions."""
+    center = tuple(float(value) for value in center_xy)
+    if len(center) != 2:
+        raise ValueError("object spawn center must contain exactly two values")
+    if "object_spawn_center_xy" in inspect.signature(env_class.__init__).parameters:
+        return {"object_spawn_center_xy": center}
+
+    _install_ycb_object_spawn_offset(env_class)
+    env_class._anygrasp_object_spawn_center_xy = center
+    return {}
+
+
+def _install_ycb_object_spawn_offset(env_class: type) -> None:
+    if hasattr(env_class, "_anygrasp_original_initialize_episode"):
+        return
+
+    original_initialize_episode = env_class._initialize_episode
+    env_class._anygrasp_original_initialize_episode = original_initialize_episode
+    env_class._anygrasp_object_spawn_center_xy = (0.0, 0.0)
+
+    def _initialize_episode(self, env_idx, options):
+        original_initialize_episode(self, env_idx, options)
+        center = torch.as_tensor(
+            self._anygrasp_object_spawn_center_xy,
+            dtype=self.obj.pose.p.dtype,
+            device=self.device,
+        )
+        if not bool(torch.any(center != 0.0)):
+            return
+        position = self.obj.pose.p.clone()
+        position[env_idx, :2] += center
+        self.obj.set_pose(Pose.create_from_pq(p=position, q=self.obj.pose.q.clone()))
+
+    import torch
+    from mani_skill.utils.structs.pose import Pose
+
+    env_class._initialize_episode = _initialize_episode
 
 
 def add_robodex_to_path(robodex_root: str | Path) -> Path:
@@ -77,6 +121,9 @@ def make_grasping_env(
         env_kwargs["object_spawn_half_extent_xy"] = tuple(
             float(value) for value in object_spawn_half_extent_xy
         )
+        env_kwargs["object_spawn_center_xy"] = tuple(
+            float(value) for value in object_spawn_center_xy
+        )
         if dexgraspnet_object_code is not None:
             env_kwargs["dexgraspnet_object_code"] = str(dexgraspnet_object_code)
         if direct_object_mesh_path is not None:
@@ -91,6 +138,14 @@ def make_grasping_env(
         from anygrasp_sapien.simulation.ycb_env import register_ycb_env
 
         register_ycb_env()
+
+    if str(env_id) != "AnyGraspDexGraspNetPick-v1":
+        env_kwargs.update(
+            ycb_object_spawn_env_kwargs(
+                grasping.DexPickSingleYCBEnv,
+                object_spawn_center_xy,
+            )
+        )
 
     if dexhand_arm_init_qpos is not None:
         _override_dexhand_arm_init_qpos(robot_uids, dexhand_arm_init_qpos)
@@ -205,7 +260,6 @@ def make_grasping_env(
         control_mode=control_mode,
         render_mode=render_mode,
         obj_id=obj_id,
-        object_spawn_center_xy=tuple(float(value) for value in object_spawn_center_xy),
         robot_uids=robot_uids,
         **env_kwargs,
     )

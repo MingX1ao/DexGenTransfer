@@ -8,19 +8,23 @@ import torch
 from torch import nn
 from torch.distributions import Normal
 
+from anygrasp_sapien.rl.observation import (
+    CONDITION_FEATURE_SIZE,
+    CONTACT_CANDIDATE_COUNT,
+    FORCE_STATE_SIZE,
+    PRIOR_LATENT_SIZE,
+)
+
+
+FINGER_COUNT = 5
+
 
 @dataclass(frozen=True)
 class ResidualPolicyConfig:
-    """Architecture and initialization for the robot-space residual policy."""
-
-    hidden_sizes: tuple[int, ...] = (256, 256)
-    initial_log_std: float = -2.5
-    min_log_std: float = -5.0
-    max_log_std: float = 1.0
-    contact_point_count: int = 0
-    contact_point_feature_size: int = 4
-    contact_state_size: int = 0
-    contact_embedding_size: int = 128
+    hidden_sizes: tuple[int, ...] = (64, 64)
+    initial_log_std: float = -1.6
+    min_log_std: float = -4.0
+    max_log_std: float = 0.0
 
 
 class PolicyOutput(NamedTuple):
@@ -30,31 +34,36 @@ class PolicyOutput(NamedTuple):
     value: torch.Tensor
 
 
-class DiagonalNormal:
-    """An unconstrained diagonal Gaussian policy distribution."""
-
+class SquashedNormal:
     def __init__(self, mean: torch.Tensor, log_std: torch.Tensor) -> None:
         self.mean = mean
-        self.log_std = log_std
         self.normal = Normal(mean, log_std.exp())
 
     @property
     def deterministic_action(self) -> torch.Tensor:
-        return self.mean
+        return torch.tanh(self.mean)
 
     def sample(self, *, deterministic: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
-        action = self.mean if deterministic else self.normal.rsample()
-        return action, self.log_prob(action)
+        raw_action = self.mean if deterministic else self.normal.rsample()
+        action = torch.tanh(raw_action)
+        return action, self._raw_log_prob(raw_action)
 
     def log_prob(self, action: torch.Tensor) -> torch.Tensor:
-        return self.normal.log_prob(action).sum(dim=-1)
+        raw_action = torch.atanh(action.clamp(-1.0 + 1e-6, 1.0 - 1e-6))
+        return self._raw_log_prob(raw_action)
+
+    def _raw_log_prob(self, raw_action: torch.Tensor) -> torch.Tensor:
+        correction = 2.0 * (
+            math.log(2.0) - raw_action - torch.nn.functional.softplus(-2.0 * raw_action)
+        )
+        return (self.normal.log_prob(raw_action) - correction).sum(dim=-1)
 
     def entropy(self) -> torch.Tensor:
         return self.normal.entropy().sum(dim=-1)
 
 
 class ResidualActorCritic(nn.Module):
-    """Small actor-critic for one unbounded robot-space residual action."""
+    """Actor-critic with finger-conditioned pooling of contact geometry."""
 
     def __init__(
         self,
@@ -64,21 +73,23 @@ class ResidualActorCritic(nn.Module):
         config: ResidualPolicyConfig | None = None,
     ) -> None:
         super().__init__()
-        if observation_dim <= 0 or action_dim <= 0:
-            raise ValueError("observation_dim and action_dim must be positive")
         self.observation_dim = int(observation_dim)
         self.action_dim = int(action_dim)
         self.config = ResidualPolicyConfig() if config is None else config
-        self.encoder = _ObservationEncoder(self.observation_dim, self.config)
+        self.global_projection = nn.Sequential(
+            nn.Linear(CONDITION_FEATURE_SIZE + PRIOR_LATENT_SIZE, 64), nn.Tanh()
+        )
+        self.candidate_encoder = nn.Sequential(nn.Linear(7, 32), nn.Tanh())
+        encoded_size = 64 + FINGER_COUNT * (32 + 8) + FORCE_STATE_SIZE
         self.actor = _make_mlp(
-            self.encoder.output_dim,
+            encoded_size,
             self.action_dim,
             self.config.hidden_sizes,
             output_std=0.01,
             zero_output=True,
         )
         self.critic = _make_mlp(
-            self.encoder.output_dim,
+            encoded_size,
             1,
             self.config.hidden_sizes,
             output_std=1.0,
@@ -87,11 +98,51 @@ class ResidualActorCritic(nn.Module):
             torch.full((self.action_dim,), float(self.config.initial_log_std))
         )
 
+    def _encode(self, observation: torch.Tensor) -> torch.Tensor:
+        offset = 0
+
+        def take(size: int) -> torch.Tensor:
+            nonlocal offset
+            value = observation[:, offset : offset + size]
+            offset += size
+            return value
+
+        condition = take(CONDITION_FEATURE_SIZE)
+        prior = take(PRIOR_LATENT_SIZE)
+        candidate_points = take(CONTACT_CANDIDATE_COUNT * 3).reshape(-1, CONTACT_CANDIDATE_COUNT, 3)
+        candidate_normals = take(CONTACT_CANDIDATE_COUNT * 3).reshape(-1, CONTACT_CANDIDATE_COUNT, 3)
+        candidate_scores = take(CONTACT_CANDIDATE_COUNT).reshape(-1, CONTACT_CANDIDATE_COUNT, 1)
+        finger_positions = take(FINGER_COUNT * 3).reshape(-1, FINGER_COUNT, 3)
+        finger_normals = take(FINGER_COUNT * 3).reshape(-1, FINGER_COUNT, 3)
+        finger_closure = take(FINGER_COUNT).unsqueeze(-1)
+        finger_lateral = take(FINGER_COUNT).unsqueeze(-1)
+        force_state = take(FORCE_STATE_SIZE)
+
+        candidates = self.candidate_encoder(
+            torch.cat((candidate_points, candidate_normals, candidate_scores), dim=-1)
+        )
+        distance = torch.cdist(finger_positions, candidate_points)
+        normal_alignment = -torch.einsum(
+            "bfd,bcd->bfc", finger_normals, candidate_normals
+        )
+        logits = -2.0 * distance + 2.0 * candidate_scores.transpose(1, 2) + normal_alignment
+        weights = torch.softmax(logits, dim=-1)
+        pooled = torch.einsum("bfc,bcd->bfd", weights, candidates)
+        finger_state = torch.cat(
+            (finger_positions, finger_normals, finger_closure, finger_lateral), dim=-1
+        )
+        global_feature = self.global_projection(torch.cat((condition, prior), dim=-1))
+        return torch.cat(
+            (global_feature, pooled.flatten(1), finger_state.flatten(1), force_state),
+            dim=-1,
+        )
+
     def forward(
         self, observation: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        observation = _check_observation(observation, self.observation_dim)
-        encoded = self.encoder(observation)
+        if observation.ndim == 1:
+            observation = observation.unsqueeze(0)
+        encoded = self._encode(observation.float())
         mean = self.actor(encoded)
         log_std = self.log_std.clamp(
             self.config.min_log_std, self.config.max_log_std
@@ -99,9 +150,9 @@ class ResidualActorCritic(nn.Module):
         value = self.critic(encoded).squeeze(-1)
         return mean, log_std, value
 
-    def distribution(self, observation: torch.Tensor) -> DiagonalNormal:
+    def distribution(self, observation: torch.Tensor) -> SquashedNormal:
         mean, log_std, _ = self(observation)
-        return DiagonalNormal(mean, log_std)
+        return SquashedNormal(mean, log_std)
 
     def value(self, observation: torch.Tensor) -> torch.Tensor:
         return self(observation)[2]
@@ -111,13 +162,14 @@ class ResidualActorCritic(nn.Module):
 
     @torch.no_grad()
     def act(self, observation: torch.Tensor, *, deterministic: bool = False) -> PolicyOutput:
-        distribution = self.distribution(observation)
+        mean, log_std, value = self(observation)
+        distribution = SquashedNormal(mean, log_std)
         action, log_prob = distribution.sample(deterministic=deterministic)
         return PolicyOutput(
             action=action,
             log_prob=log_prob,
             entropy=distribution.entropy(),
-            value=self.value(observation),
+            value=value,
         )
 
     def get_action_and_value(
@@ -125,73 +177,13 @@ class ResidualActorCritic(nn.Module):
         observation: torch.Tensor,
         action: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        distribution = self.distribution(observation)
+        mean, log_std, value = self(observation)
+        distribution = SquashedNormal(mean, log_std)
         if action is None:
             action, log_prob = distribution.sample()
         else:
             log_prob = distribution.log_prob(action)
-        return action, log_prob, distribution.entropy(), self.value(observation)
-
-
-def _check_observation(observation: torch.Tensor, observation_dim: int) -> torch.Tensor:
-    if observation.ndim == 1:
-        observation = observation.unsqueeze(0)
-    if observation.ndim != 2 or observation.shape[-1] != observation_dim:
-        raise ValueError(
-            f"observation must have shape (B, {observation_dim}), got "
-            f"{tuple(observation.shape)}"
-        )
-    return observation.float()
-
-
-class _ObservationEncoder(nn.Module):
-    """PointNet-style contact-error encoder fused with compact hand state."""
-
-    def __init__(self, observation_dim: int, config: ResidualPolicyConfig) -> None:
-        super().__init__()
-        self.point_count = int(config.contact_point_count)
-        self.point_feature_size = int(config.contact_point_feature_size)
-        self.state_size = int(config.contact_state_size)
-        if self.point_count == 0:
-            self.point_encoder = None
-            self.state_encoder = None
-            self.output_dim = observation_dim
-            return
-        expected = self.point_count * self.point_feature_size + self.state_size
-        if expected != observation_dim:
-            raise ValueError(
-                "contact observation layout does not match observation_dim: "
-                f"expected {expected}, got {observation_dim}"
-            )
-        embedding = int(config.contact_embedding_size)
-        if embedding <= 0 or self.state_size <= 0:
-            raise ValueError("contact embedding and state sizes must be positive")
-        self.point_encoder = nn.Sequential(
-            nn.Linear(self.point_feature_size, 64),
-            nn.ReLU(),
-            nn.Linear(64, embedding),
-            nn.ReLU(),
-        )
-        self.state_encoder = nn.Sequential(
-            nn.Linear(self.state_size, 64),
-            nn.ReLU(),
-        )
-        for module in (self.point_encoder, self.state_encoder):
-            for layer in module:
-                if isinstance(layer, nn.Linear):
-                    _init_linear(layer, math.sqrt(2.0))
-        self.output_dim = embedding + 64
-
-    def forward(self, observation: torch.Tensor) -> torch.Tensor:
-        if self.point_encoder is None:
-            return observation
-        split = self.point_count * self.point_feature_size
-        points = observation[:, :split].reshape(
-            observation.shape[0], self.point_count, self.point_feature_size
-        )
-        state = observation[:, split:]
-        point_embedding = self.point_encoder(points).amax(dim=1)
-        return torch.cat((point_embedding, self.state_encoder(state)), dim=1)
+        return action, log_prob, distribution.entropy(), value
 
 
 def _make_mlp(
@@ -206,23 +198,17 @@ def _make_mlp(
     previous = input_dim
     for hidden_size in hidden_sizes:
         layer = nn.Linear(previous, int(hidden_size))
-        _init_linear(layer, math.sqrt(2.0))
+        nn.init.orthogonal_(layer.weight, math.sqrt(2.0))
+        nn.init.zeros_(layer.bias)
         layers.extend((layer, nn.Tanh()))
         previous = int(hidden_size)
     output = nn.Linear(previous, output_dim)
+    nn.init.orthogonal_(output.weight, output_std)
+    nn.init.zeros_(output.bias)
     if zero_output:
         nn.init.zeros_(output.weight)
-        nn.init.zeros_(output.bias)
-    else:
-        _init_linear(output, output_std)
     layers.append(output)
     return nn.Sequential(*layers)
 
 
-def _init_linear(layer: nn.Linear, std: float) -> None:
-    nn.init.orthogonal_(layer.weight, std)
-    nn.init.constant_(layer.bias, 0.0)
-
-
 ResidualPolicy = ResidualActorCritic
-DiagonalGaussian = DiagonalNormal

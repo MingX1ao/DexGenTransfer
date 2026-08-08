@@ -21,7 +21,7 @@ from anygrasp_sapien.rl.checkpoint import (
     load_checkpoint,
     runtime_compatibility_contract,
 )
-from anygrasp_sapien.rl.ppo import ObservationNormalizer, PPOTrainer
+from anygrasp_sapien.rl.ppo import PPOTrainer
 from anygrasp_sapien.rl.policy import ResidualActorCritic, ResidualPolicyConfig
 from anygrasp_sapien.simulation.robodex_env import add_robodex_to_path
 from anygrasp_sapien.scripts.train.train_grasp_generator_rl import (
@@ -103,32 +103,18 @@ def main() -> None:
         first_observation.size,
         contract["action_dim"],
         config=ResidualPolicyConfig(
-            hidden_sizes=tuple(policy_config.get("hidden_sizes", (256, 256))),
-            initial_log_std=float(policy_config.get("initial_log_std", -2.5)),
-            min_log_std=float(policy_config.get("min_log_std", -5.0)),
-            max_log_std=float(policy_config.get("max_log_std", 1.0)),
-            contact_point_count=int(policy_config.get("contact_point_count", 0)),
-            contact_point_feature_size=int(
-                policy_config.get("contact_point_feature_size", 4)
-            ),
-            contact_state_size=int(policy_config.get("contact_state_size", 0)),
-            contact_embedding_size=int(
-                policy_config.get("contact_embedding_size", 128)
-            ),
+            hidden_sizes=tuple(policy_config["hidden_sizes"]),
+            initial_log_std=float(policy_config["initial_log_std"]),
+            min_log_std=float(policy_config["min_log_std"]),
+            max_log_std=float(policy_config["max_log_std"]),
         ),
     ).to(policy_device)
-    normalizer = ObservationNormalizer(
-        first_observation.size,
-        point_count=first_env.observation_packer.query_point_count,
-        point_feature_size=first_env.observation_packer.point_feature_size,
-    ).to(policy_device)
-    trainer = PPOTrainer(policy, normalizer=normalizer)
+    trainer = PPOTrainer(policy)
     load_checkpoint(
         args.checkpoint,
         policy=policy,
         expected_contract=runtime_compatibility_contract(contract),
         optimizer=None,
-        normalizer=normalizer,
         map_location=policy_device,
     )
 
@@ -157,6 +143,32 @@ def main() -> None:
                     "placement_object_displacement_m": float(
                         execution.placement_object_displacement_m
                     ),
+                    "prelift_object_displacement_m": float(
+                        execution.prelift_object_displacement_m
+                    ),
+                    "lift_object_drop_m": float(execution.lift_object_drop_m),
+                    "max_object_slip_m": float(execution.max_object_slip_m),
+                    "max_finger_contact_impulse": float(
+                        execution.max_finger_contact_impulse
+                    ),
+                    "mean_finger_contact_impulse": float(
+                        execution.mean_finger_contact_impulse
+                    ),
+                    "max_palm_contact_impulse": float(
+                        execution.max_palm_contact_impulse
+                    ),
+                    "sustained_contact_fraction": float(
+                        execution.sustained_contact_fraction
+                    ),
+                    "mean_contact_enclosure": float(
+                        execution.mean_contact_enclosure
+                    ),
+                    "max_contact_penetration_depth_m": float(
+                        execution.max_contact_penetration_depth_m
+                    ),
+                    "object_equivalent_radius_m": float(
+                        execution.object_equivalent_radius_m
+                    ),
                     "elapsed_s": time.perf_counter() - started_at,
                     "retarget_fit_error": {
                         name: float(value)
@@ -182,6 +194,20 @@ def main() -> None:
         / len(rows),
         "mean_placement_object_displacement_m": sum(
             row["placement_object_displacement_m"] for row in rows
+        )
+        / len(rows),
+        "mean_prelift_object_displacement_m": sum(
+            row["prelift_object_displacement_m"] for row in rows
+        )
+        / len(rows),
+        "mean_lift_object_drop_m": sum(
+            row["lift_object_drop_m"] for row in rows
+        )
+        / len(rows),
+        "mean_max_object_slip_m": sum(row["max_object_slip_m"] for row in rows)
+        / len(rows),
+        "mean_max_finger_contact_impulse": sum(
+            row["max_finger_contact_impulse"] for row in rows
         )
         / len(rows),
         "failure_counts": _failure_counts(rows),

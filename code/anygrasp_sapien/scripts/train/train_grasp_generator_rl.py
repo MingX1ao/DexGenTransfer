@@ -20,6 +20,7 @@ if str(PACKAGE_PARENT) not in sys.path:
 from anygrasp_sapien.control.free_hand_execute import FreeHandExecutionConfig
 from anygrasp_sapien.generator.hand_registry import get_hand_adapter
 from anygrasp_sapien.generator.runtime import GeneratorRuntime, GeneratorRuntimeConfig
+from anygrasp_sapien.rl.action_transform import ACTION_NAMES
 from anygrasp_sapien.perception.generator_points import (
     build_world_fused_generator_pointcloud,
 )
@@ -44,7 +45,6 @@ from anygrasp_sapien.rl.distributed import (
     shard_episode_indices,
 )
 from anygrasp_sapien.rl.ppo import (
-    ObservationNormalizer,
     PPOConfig,
     PPOTrainer,
     make_rollout_batch,
@@ -105,15 +105,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--total-updates", type=int, default=1000)
     parser.add_argument("--episodes-per-update", type=int, default=64)
-    parser.add_argument("--learning-rate", type=float, default=5e-5)
-    parser.add_argument("--update-epochs", type=int, default=4)
+    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    parser.add_argument("--update-epochs", type=int, default=8)
     parser.add_argument("--minibatch-size", type=int, default=64)
     parser.add_argument("--clip-coef", type=float, default=0.2)
     parser.add_argument("--target-kl", type=float, default=0.05)
     parser.add_argument("--max-grad-norm", type=float, default=0.75)
     parser.add_argument("--entropy-coef", type=float, default=0.001)
     parser.add_argument("--residual-anchor-coef", type=float, default=0.001)
-    parser.add_argument("--hidden-size", type=int, nargs="+", default=(256, 256))
+    parser.add_argument("--hidden-size", type=int, nargs="+", default=(64, 64))
     parser.add_argument(
         "--output-root",
         type=Path,
@@ -213,15 +213,7 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
         contract["action_dim"],
         config=ResidualPolicyConfig(
             hidden_sizes=tuple(args.hidden_size),
-            contact_point_count=first_env.observation_packer.query_point_count,
-            contact_point_feature_size=first_env.observation_packer.point_feature_size,
-            contact_state_size=first_env.observation_packer.state_size,
         ),
-    ).to(policy_device)
-    normalizer = ObservationNormalizer(
-        first_observation.size,
-        point_count=first_env.observation_packer.query_point_count,
-        point_feature_size=first_env.observation_packer.point_feature_size,
     ).to(policy_device)
     trainer = PPOTrainer(
         policy,
@@ -235,7 +227,6 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
             entropy_coef=args.entropy_coef,
             residual_anchor_coef=args.residual_anchor_coef,
         ),
-        normalizer=normalizer,
     )
     start_update = 0
     if args.resume is not None and context.is_main:
@@ -244,13 +235,11 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
             policy=policy,
             expected_contract=resume_compatibility_contract(contract),
             optimizer=trainer.optimizer,
-            normalizer=normalizer,
             map_location=policy_device,
         )
         start_update = int(payload.get("update", 0))
     start_update = broadcast_int(start_update, context)
     broadcast_module(policy, context)
-    broadcast_module(normalizer, context)
     seed_everything(args.seed + context.rank)
 
     history = _read_metrics(metrics_path) if context.is_main else []
@@ -268,9 +257,8 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
         gathered = gather_objects(local_rollout, context)
         if context.is_main:
             rollout = merge_rollouts(gathered)
-            normalizer.update(np.asarray(rollout["raw_observations"], dtype=np.float32))
             batch = make_rollout_batch(
-                np.asarray(rollout["policy_observations"], dtype=np.float32),
+                np.asarray(rollout["observations"], dtype=np.float32),
                 np.asarray(rollout["actions"], dtype=np.float32),
                 np.asarray(rollout["log_probs"], dtype=np.float32),
                 np.asarray(rollout["rewards"], dtype=np.float32),
@@ -279,7 +267,7 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
                 gamma=trainer.config.gamma,
                 gae_lambda=trainer.config.gae_lambda,
             )
-            metrics = trainer.update(batch, normalize_observations=False)
+            metrics = trainer.update(batch)
             row = rollout_metrics(
                 rollout,
                 metrics.as_dict(),
@@ -302,7 +290,6 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
                 policy=policy,
                 contract=contract,
                 optimizer=trainer.optimizer,
-                normalizer=normalizer,
                 step=(update + 1) * args.episodes_per_update,
                 update=update + 1,
                 metadata={**checkpoint_metadata, "checkpoint_kind": "latest"},
@@ -315,7 +302,6 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
                     policy=policy,
                     contract=contract,
                     optimizer=trainer.optimizer,
-                    normalizer=normalizer,
                     step=(update + 1) * args.episodes_per_update,
                     update=update + 1,
                     metadata={
@@ -325,7 +311,6 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
                     },
                 )
         broadcast_module(policy, context)
-        broadcast_module(normalizer, context)
     if context.is_main:
         summary = {
             "run_id": run_id,
@@ -355,8 +340,7 @@ def collect_rollout(
     trainer: PPOTrainer,
 ) -> dict:
     rollout = {
-        "raw_observations": [],
-        "policy_observations": [],
+        "observations": [],
         "actions": [],
         "log_probs": [],
         "values": [],
@@ -365,7 +349,7 @@ def collect_rollout(
         "failures": [],
         "reward_terms": [],
         "retarget_errors": [],
-        "placement_displacements_m": [],
+        "execution_metrics": [],
         "rank": context.rank,
     }
     for episode in shard_episode_indices(args.episodes_per_update, context):
@@ -377,13 +361,7 @@ def collect_rollout(
             output = trainer.act(observation)
             action = output.action.squeeze(0).cpu().numpy()
             _, reward, _, _, info = env.step(action)
-            policy_observation = trainer.normalizer(
-                torch.as_tensor(
-                    observation, dtype=torch.float32, device=trainer.device
-                )
-            )
-            rollout["raw_observations"].append(observation)
-            rollout["policy_observations"].append(policy_observation.cpu().numpy())
+            rollout["observations"].append(observation)
             rollout["actions"].append(action)
             rollout["log_probs"].append(float(output.log_prob.squeeze(0).cpu()))
             rollout["values"].append(float(output.value.squeeze(0).cpu()))
@@ -392,8 +370,50 @@ def collect_rollout(
             rollout["failures"].append(info.get("failure"))
             rollout["reward_terms"].append(info["reward_terms"])
             rollout["retarget_errors"].append(env._generated.retarget_fit_error)
-            rollout["placement_displacements_m"].append(
-                float(getattr(info["execution"], "placement_object_displacement_m", 0.0))
+            execution = info["execution"]
+            rollout["execution_metrics"].append(
+                {
+                    "final_lift_m": float(
+                        execution.final_object_height
+                        - execution.initial_object_height
+                    ),
+                    "placement_displacement_m": float(
+                        execution.placement_object_displacement_m
+                    ),
+                    "prelift_displacement_m": float(
+                        execution.prelift_object_displacement_m
+                    ),
+                    "lift_drop_m": float(execution.lift_object_drop_m),
+                    "max_slip_m": float(execution.max_object_slip_m),
+                    "max_finger_impulse": float(
+                        execution.max_finger_contact_impulse
+                    ),
+                    "mean_finger_impulse": float(
+                        execution.mean_finger_contact_impulse
+                    ),
+                    "max_palm_impulse": float(
+                        execution.max_palm_contact_impulse
+                    ),
+                    "max_finger_contacts": float(
+                        execution.max_finger_contact_count
+                    ),
+                    "mean_active_finger_impulse": float(
+                        execution.mean_active_finger_contact_impulse
+                    ),
+                    "sustained_contact_fraction": float(
+                        execution.sustained_contact_fraction
+                    ),
+                    "mean_contact_enclosure": float(
+                        execution.mean_contact_enclosure
+                    ),
+                    "max_contact_penetration_depth_m": float(
+                        execution.max_contact_penetration_depth_m
+                    ),
+                    "object_equivalent_radius_m": float(
+                        execution.object_equivalent_radius_m
+                    ),
+                    "object_followed_hand": float(execution.object_followed_hand),
+                }
             )
         finally:
             env.close()
@@ -402,8 +422,7 @@ def collect_rollout(
 
 def merge_rollouts(parts: list[dict]) -> dict:
     merged = {key: [] for key in (
-        "raw_observations",
-        "policy_observations",
+        "observations",
         "actions",
         "log_probs",
         "values",
@@ -412,7 +431,7 @@ def merge_rollouts(parts: list[dict]) -> dict:
         "failures",
         "reward_terms",
         "retarget_errors",
-        "placement_displacements_m",
+        "execution_metrics",
     )}
     merged["episodes_per_rank"] = []
     for part in parts:
@@ -440,16 +459,18 @@ def rollout_metrics(
         "mean_reward": float(np.mean(rollout["rewards"])),
         "success_rate": float(np.mean(rollout["successes"])),
         "action_abs_mean": np.mean(np.abs(actions), axis=0).astype(float).tolist(),
+        "action_mean": np.mean(actions, axis=0).astype(float).tolist(),
         "action_group_abs_mean": {
-            "palm_translation": float(np.abs(actions[:, :3]).mean()),
-            "palm_rotation": float(np.abs(actions[:, 3:6]).mean()),
-            "hand_joints": float(np.abs(actions[:, 6:]).mean()),
+            name: float(np.abs(actions[:, index]).mean())
+            for index, name in enumerate(ACTION_NAMES)
+        },
+        "action_group_mean": {
+            name: float(actions[:, index].mean())
+            for index, name in enumerate(ACTION_NAMES)
         },
         "reward_terms": _mean_dicts(rollout["reward_terms"]),
+        "execution": _mean_dicts(rollout["execution_metrics"]),
         "retarget_fit_error": _mean_dicts(rollout["retarget_errors"]),
-        "mean_placement_object_displacement_m": float(
-            np.mean(rollout["placement_displacements_m"])
-        ),
         "failure_counts": _counts(rollout["failures"]),
         "elapsed_s": elapsed_s,
         "episodes_per_second": len(rollout["rewards"]) / elapsed_s,
@@ -523,7 +544,7 @@ def make_episode_env(
         scene_points_fn=scene_points_fn,
         generator_runtime=runtime,
         execution_config=execution_config,
-        query_point_count=args.segmentation_point_count,
+        use_ycb_collision_geometry=dataset == "ycb",
     )
 
 
@@ -545,14 +566,7 @@ def build_rl_contract(
         hand_type=args.hand_type,
         robot_uid=hand_adapter.robodex_free_hand_uid,
         normalization={
-            "policy": {
-                "schema_version": ObservationNormalizer.schema_version,
-                "type": "running_mean_variance",
-                "observation_dim": int(env.observation_space.shape[0]),
-                "clip": 10.0,
-                "point_count": env.observation_packer.query_point_count,
-                "point_feature_size": env.observation_packer.point_feature_size,
-            },
+            "policy": {"type": "fixed_feature_scaling"},
             "position_scale_m": env.observation_packer.position_scale_m,
             "generator": runtime.metadata["generator_normalization"],
             "target": runtime.metadata["target_normalization"],
@@ -568,11 +582,7 @@ def build_rl_contract(
             "executor": asdict(env.execution_config),
             "virtual_geometry": env.virtual_evaluator.contract(),
             "observation": env.contract()["observation"],
-            "policy_encoder": {
-                "type": "shared_point_mlp_max_pool_plus_hand_state",
-                "point_feature_size": env.observation_packer.point_feature_size,
-                "contact_embedding_size": 128,
-            },
+            "policy_encoder": {"type": "finger_conditioned_contact_pooling"},
             "sim_backend": _canonical_backend(getattr(args, "sim_backend", None)),
             "render_backend": _canonical_backend(
                 getattr(args, "render_backend", None)

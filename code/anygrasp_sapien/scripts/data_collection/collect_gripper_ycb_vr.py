@@ -11,6 +11,8 @@ PACKAGE_PARENT = Path(__file__).resolve().parents[3]
 if str(PACKAGE_PARENT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_PARENT))
 
+from anygrasp_sapien.simulation.robodex_env import ycb_object_spawn_env_kwargs
+
 
 DEFAULT_ROBODEX_ROOT = Path("data/githubRepo/RoboDex")
 DEFAULT_ENV_ID = "PickSpecificSingleYCB-v1"
@@ -121,14 +123,14 @@ def _configure_scene(args: argparse.Namespace, robodex_runner) -> None:
         raise ValueError("camera dimensions must be positive")
 
     env_kwargs = _parse_env_kwargs(args.env_kwargs)
+    grasping = robodex_runner.load_task_module(args.task)
+    env_class = grasping.DexPickSingleYCBEnv
+    env_kwargs.update(robot_uids=DEFAULT_ROBOT_UID)
     env_kwargs.update(
-        robot_uids=DEFAULT_ROBOT_UID,
-        object_spawn_center_xy=[float(v) for v in args.object_spawn_center_xy],
+        ycb_object_spawn_env_kwargs(env_class, args.object_spawn_center_xy)
     )
     args.env_kwargs = json.dumps(env_kwargs)
 
-    grasping = robodex_runner.load_task_module(args.task)
-    env_class = grasping.DexPickSingleYCBEnv
     env_class.head_camera_eye = [float(v) for v in args.head_camera_eye]
     env_class.head_camera_target = [float(v) for v in args.head_camera_target]
     _install_scene_cameras(env_class, args)

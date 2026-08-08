@@ -57,10 +57,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--total-updates", type=int, default=5)
     parser.add_argument("--episodes-per-update", type=int, default=64)
     parser.add_argument("--minibatch-size", type=int, default=64)
-    parser.add_argument("--update-epochs", type=int, default=4)
+    parser.add_argument("--update-epochs", type=int, default=8)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
-        "--learning-rates", type=float, nargs="+", default=[1e-5, 2e-5, 5e-5]
+        "--learning-rates", type=float, nargs="+", default=[1e-4, 3e-4, 5e-4]
     )
     parser.add_argument("--clip-coefs", type=float, nargs="+", default=[0.1, 0.2])
     parser.add_argument("--target-kls", type=float, nargs="+", default=[0.01, 0.02])
@@ -266,15 +266,6 @@ def summarize_metrics(
     valid_sequence = update_ids == list(range(1, len(rows) + 1))
     episodes = sum(int(row["episodes"]) for row in rows)
     successes = sum(float(row["success_rate"]) * int(row["episodes"]) for row in rows)
-    close_count = sum(
-        float(row["reward_terms"]["grasp_after_close_bonus"])
-        / 2.0
-        * int(row["episodes"])
-        for row in rows
-    )
-    collisions = sum(
-        int(row.get("failure_counts", {}).get("initial_collision", 0)) for row in rows
-    )
     kls = [float(row["metrics"]["losses/approx_kl"]) for row in rows]
     clips = [float(row["metrics"]["losses/clip_fraction"]) for row in rows]
     epochs = [float(row["metrics"]["charts/update_epochs"]) for row in rows]
@@ -287,12 +278,8 @@ def summarize_metrics(
     mean_clip = sum(clips) / len(clips)
     epoch_fraction = (sum(epochs) / len(epochs)) / configured_update_epochs
     success_rate = successes / episodes
-    close_rate = close_count / episodes
-    collision_rate = collisions / episodes
     score = (
         2.0 * success_rate
-        + 0.5 * close_rate
-        - 0.5 * collision_rate
         + 0.05 * mean_reward
         - 1.5 * kl_excess
         - mean_clip
@@ -305,8 +292,6 @@ def summarize_metrics(
         "episodes": episodes,
         "success_count": successes,
         "success_rate": success_rate,
-        "grasp_after_close_rate": close_rate,
-        "initial_collision_rate": collision_rate,
         "mean_reward": mean_reward,
         "mean_kl": mean_kl,
         "max_kl": max(kls),
@@ -351,8 +336,7 @@ def _write_report(
             "gpu_ids": args.gpu_ids,
             "nproc_per_node": _process_count(args),
             "score_definition": (
-                "2*success_rate + 0.5*grasp_after_close_rate "
-                "- 0.5*initial_collision_rate + 0.05*mean_reward "
+                "2*success_rate + 0.05*mean_reward "
                 "- 1.5*mean(max(KL/target_KL-1,0)) - mean_clip_fraction "
                 "+ 0.25*mean_update_epoch_fraction"
             ),
@@ -374,8 +358,6 @@ def _write_report(
                 key: best[key]
                 for key in (
                     "success_rate",
-                    "grasp_after_close_rate",
-                    "initial_collision_rate",
                     "mean_reward",
                     "mean_kl",
                     "max_kl",

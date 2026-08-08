@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 
-CHECKPOINT_SCHEMA_VERSION = 1
+CHECKPOINT_SCHEMA_VERSION = 2
 
 # These fields describe where and how a policy was trained, but they do not
 # affect whether the policy can run in an otherwise compatible environment.

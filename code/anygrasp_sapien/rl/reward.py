@@ -5,23 +5,15 @@ from typing import Any
 
 import numpy as np
 
-
 @dataclass(frozen=True)
 class RewardConfig:
-    lift_height_m: float = 0.10
     lift_success_threshold_m: float = 0.025
-    success_lift_bonus: float = 10.0
-    # A small diagnostic bonus; successful lifting remains the main objective.
-    grasp_after_close_bonus: float = 0.25
-    lift_progress_weight: float = 3.0
-    finger_contact_weight: float = 0.5
-    finger_impulse_weight: float = 0.05
-    multi_finger_bonus: float = 1.0
-    palm_contact_penalty_weight: float = 0.1
-    initial_collision_penalty: float = 2.0
-    early_termination_penalty: float = 1.0
-    residual_penalty_weight: float = 0.05
-    retarget_penalty_weight: float = 0.1
+    success_reward: float = 1.0
+    surface_contact_weight: float = 0.2
+    closure_weight: float = 0.3
+    penetration_weight: float = 0.0
+    penetration_dead_zone_m: float = 0.004
+    penetration_scale_m: float = 0.004
 
 
 @dataclass(frozen=True)
@@ -36,53 +28,42 @@ def compute_reward(
     execution: Any,
     *,
     action: np.ndarray,
-    retarget_error: float,
+    geometry: Any | None = None,
     config: RewardConfig | None = None,
 ) -> GraspReward:
     config = RewardConfig() if config is None else config
-    lift_delta = max(
-        0.0,
-        float(execution.final_object_height) - float(execution.initial_object_height),
+    final_lift = float(execution.final_object_height) - float(
+        execution.initial_object_height
     )
     success = bool(execution.is_grasping_after_lift) and (
-        lift_delta >= config.lift_success_threshold_m
+        final_lift >= config.lift_success_threshold_m
     )
-    failure = None if success else classify_failure(execution, lift_delta, config)
-    initial_collision = failure == "initial_collision"
-    shaped_lift_delta = 0.0 if initial_collision else lift_delta
-    early_termination = str(execution.execution_status) == "terminated_early"
-    finger_count = int(getattr(execution, "max_finger_contact_count", 0))
-    palm_count = int(getattr(execution, "max_palm_contact_count", 0))
-    finger_impulse = float(getattr(execution, "max_finger_contact_impulse", 0.0))
-    palm_impulse = float(getattr(execution, "max_palm_contact_impulse", 0.0))
+    del action  # Kept in the API for compatibility with existing callers.
+    if geometry is None:
+        contact_feasibility = 0.0
+        antipodal_score = 0.0
+        penetration_depth = float("inf")
+    else:
+        contact_feasibility = float(geometry.contact_feasibility)
+        antipodal_score = float(geometry.antipodal_score)
+        penetration_depth = float(geometry.max_penetration_depth_m)
+    penetration_excess = max(
+        0.0, penetration_depth - config.penetration_dead_zone_m
+    )
+    penetration_penalty = min(
+        penetration_excess / config.penetration_scale_m, 1.0
+    )
     terms = {
-        "success_lift_bonus": config.success_lift_bonus if success else 0.0,
-        "grasp_after_close_bonus": (
-            config.grasp_after_close_bonus
-            if bool(execution.is_grasping_after_close)
-            else 0.0
-        ),
-        "lift_progress": config.lift_progress_weight
-        * min(shaped_lift_delta / config.lift_height_m, 1.0),
-        "finger_contact": config.finger_contact_weight * min(finger_count, 5) / 5.0,
-        "finger_contact_impulse": config.finger_impulse_weight * min(finger_impulse, 1.0),
-        "multi_finger_contact": config.multi_finger_bonus if finger_count >= 2 else 0.0,
-        "palm_contact_penalty": -config.palm_contact_penalty_weight * palm_count,
-        "initial_collision": (
-            -config.initial_collision_penalty if initial_collision else 0.0
-        ),
-        "early_termination": (
-            -config.early_termination_penalty if early_termination else 0.0
-        ),
-        "residual_penalty": -config.residual_penalty_weight
-        * float(np.linalg.norm(np.asarray(action, dtype=np.float32))),
-        "retarget_penalty": -config.retarget_penalty_weight * max(0.0, retarget_error),
+        "success": config.success_reward if success else 0.0,
+        "surface_contact": config.surface_contact_weight * contact_feasibility,
+        "closure": config.closure_weight * antipodal_score,
+        "penetration": -config.penetration_weight * penetration_penalty,
     }
     return GraspReward(
         total=float(sum(terms.values())),
-        terms=terms,
+        terms={name: float(value) for name, value in terms.items()},
         success=success,
-        failure=failure,
+        failure=None if success else classify_failure(execution, final_lift, config),
     )
 
 
@@ -93,18 +74,14 @@ def classify_failure(
 ) -> str:
     status = str(execution.execution_status)
     reason = str(execution.failure_reason or "")
-    if status in {"invalid_action", "retarget_failure", "execution_exception"}:
+    if status in {"invalid_action", "execution_exception"}:
         return status
-    if status == "initial_collision" or "placement" in reason:
-        if "terminated_or_truncated" in reason:
-            return "terminated_during_placement"
-        return "initial_collision"
+    if "placement" in reason:
+        return "terminated_during_placement"
     if any(phase in reason for phase in ("close", "settle")):
         return "terminated_during_close"
     if "lift" in reason:
         return "lost_during_lift"
-    if status == "terminated_early":
-        return "early_termination"
     if bool(execution.is_grasping_after_close):
         if lift_delta < config.lift_success_threshold_m:
             return "insufficient_lift"
