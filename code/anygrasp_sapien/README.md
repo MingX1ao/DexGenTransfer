@@ -189,10 +189,12 @@ pooling before fusing the compact hand state.
 
 Each environment step follows `T0/q0 -> virtual contact/penetration check ->
 unbounded residual -> T1/q1 -> diagnostic recomputation -> physical execution`.
-Penetration is recorded as a diagnostic, but does not block the action. The
-corrected hand is then placed and executes one open-loop close, settle, and
-lift sequence. DexGraspNet remains the default training dataset. A short run can
-be started with:
+The virtual geometry reward scores aligned contact on the inner fingertip,
+distal, middle, and proximal surfaces, rewards surface coverage, and penalizes
+contact on all remaining hand surfaces. Penetration contributes a bounded
+penalty but does not block the action. The corrected hand is then placed and
+executes one open-loop close, settle, and lift sequence. DexGraspNet remains the
+default training dataset. A short run can be started with:
 
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \

@@ -58,7 +58,7 @@ class GraspGeneratorEnv(gym.Env):
         )
         self.reward_config = reward_config or RewardConfig()
         self.use_ycb_collision_geometry = bool(use_ycb_collision_geometry)
-        self.observation_packer = ObservationPacker()
+        self.observation_packer = ObservationPacker(action_transform.joint_names)
         self.action_space = gym.spaces.Box(
             -1.0, 1.0, shape=(action_transform.action_size,), dtype=np.float32
         )
@@ -125,8 +125,6 @@ class GraspGeneratorEnv(gym.Env):
         self._baseline_geometry = self.virtual_evaluator.evaluate(
             self._baseline_target,
             object_points=self._generated.object_points,
-            contact_points=self._generated.contact_points,
-            contact_scores=self._generated.contact_scores,
             collision_geometry=self._object_collision_geometry,
             object_pose_world=self._object_pose_world,
         )
@@ -162,8 +160,6 @@ class GraspGeneratorEnv(gym.Env):
             corrected_geometry = self.virtual_evaluator.evaluate(
                 corrected,
                 object_points=self._generated.object_points,
-                contact_points=self._generated.contact_points,
-                contact_scores=self._generated.contact_scores,
                 collision_geometry=self._object_collision_geometry,
                 object_pose_world=self._object_pose_world,
             )
@@ -244,10 +240,16 @@ class GraspGeneratorEnv(gym.Env):
                     self.reward_config.lift_success_threshold_m
                 ),
                 "success_reward": float(self.reward_config.success_reward),
-                "surface_contact_weight": float(
-                    self.reward_config.surface_contact_weight
+                "inner_contact_weight": float(
+                    self.reward_config.inner_contact_weight
+                ),
+                "inner_coverage_weight": float(
+                    self.reward_config.inner_coverage_weight
                 ),
                 "closure_weight": float(self.reward_config.closure_weight),
+                "undesired_contact_weight": float(
+                    self.reward_config.undesired_contact_weight
+                ),
                 "penetration_weight": float(self.reward_config.penetration_weight),
                 "penetration_dead_zone_m": float(
                     self.reward_config.penetration_dead_zone_m
@@ -268,26 +270,10 @@ def _runtime_observation(
     geometry,
 ) -> GraspRlObservation:
     return GraspRlObservation(
-        condition_feature=generated.condition_feature,
         prior_mu=generated.prior_mu,
-        candidate_points=geometry.candidate_points,
-        candidate_normals=geometry.candidate_normals,
-        candidate_scores=geometry.candidate_scores,
-        finger_positions=geometry.finger_positions,
-        finger_normals=geometry.finger_normals,
-        finger_closure=action_transform.finger_closure(generated.robot_joints),
-        finger_lateral=action_transform.finger_lateral(generated.robot_joints),
-        force_state=np.asarray(
-            [
-                geometry.contact_feasibility,
-                geometry.antipodal_score,
-                geometry.force_closure_quality,
-                geometry.contact_coverage,
-                geometry.wrench_imbalance,
-                geometry.qfc_margin,
-            ],
-            dtype=np.float32,
-        ),
+        wrist_translation=generated.robot_trans,
+        wrist_orientation=generated.robot_global_orient,
+        robot_joints=generated.robot_joints,
     )
 
 

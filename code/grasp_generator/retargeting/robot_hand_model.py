@@ -120,6 +120,17 @@ class RobotHandModel:
     def num_joints(self) -> int:
         return len(self.joint_names)
 
+    @property
+    def collision_link_names(self) -> tuple[str, ...]:
+        """URDF links that provide collision mesh geometry, in URDF order."""
+
+        return tuple(
+            dict.fromkeys(
+                link_name
+                for link_name, _, _ in self._collision_surface_samples(1)
+            )
+        )
+
     def clamp_joints(self, joints: torch.Tensor) -> torch.Tensor:
         return torch.clamp(
             joints,

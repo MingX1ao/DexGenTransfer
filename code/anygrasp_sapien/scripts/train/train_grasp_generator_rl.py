@@ -20,7 +20,6 @@ if str(PACKAGE_PARENT) not in sys.path:
 from anygrasp_sapien.control.free_hand_execute import FreeHandExecutionConfig
 from anygrasp_sapien.generator.hand_registry import get_hand_adapter
 from anygrasp_sapien.generator.runtime import GeneratorRuntime, GeneratorRuntimeConfig
-from anygrasp_sapien.rl.action_transform import ACTION_NAMES
 from anygrasp_sapien.perception.generator_points import (
     build_world_fused_generator_pointcloud,
 )
@@ -350,6 +349,7 @@ def collect_rollout(
         "reward_terms": [],
         "retarget_errors": [],
         "execution_metrics": [],
+        "action_names": None,
         "rank": context.rank,
     }
     for episode in shard_episode_indices(args.episodes_per_update, context):
@@ -357,6 +357,8 @@ def collect_rollout(
         object_id = objects[global_episode % len(objects)]
         env = make_episode_env(args, runtime, object_id)
         try:
+            if rollout["action_names"] is None:
+                rollout["action_names"] = list(env.action_transform.action_names)
             observation, _ = env.reset(seed=args.seed + global_episode)
             output = trainer.act(observation)
             action = output.action.squeeze(0).cpu().numpy()
@@ -433,11 +435,15 @@ def merge_rollouts(parts: list[dict]) -> dict:
         "retarget_errors",
         "execution_metrics",
     )}
+    merged["action_names"] = next(
+        (part.get("action_names") for part in parts if part.get("action_names")),
+        None,
+    )
     merged["episodes_per_rank"] = []
     for part in parts:
         merged["episodes_per_rank"].append(len(part["successes"]))
         for key in merged:
-            if key != "episodes_per_rank":
+            if key not in {"episodes_per_rank", "action_names"}:
                 merged[key].extend(part[key])
     return merged
 
@@ -451,6 +457,7 @@ def rollout_metrics(
     elapsed_s: float,
 ) -> dict:
     actions = np.asarray(rollout["actions"])
+    action_names = rollout.get("action_names") or [f"action_{i}" for i in range(actions.shape[1])]
     return {
         "update": update,
         "episodes": len(rollout["successes"]),
@@ -462,11 +469,11 @@ def rollout_metrics(
         "action_mean": np.mean(actions, axis=0).astype(float).tolist(),
         "action_group_abs_mean": {
             name: float(np.abs(actions[:, index]).mean())
-            for index, name in enumerate(ACTION_NAMES)
+            for index, name in enumerate(action_names)
         },
         "action_group_mean": {
             name: float(actions[:, index].mean())
-            for index, name in enumerate(ACTION_NAMES)
+            for index, name in enumerate(action_names)
         },
         "reward_terms": _mean_dicts(rollout["reward_terms"]),
         "execution": _mean_dicts(rollout["execution_metrics"]),

@@ -9,14 +9,9 @@ from torch import nn
 from torch.distributions import Normal
 
 from anygrasp_sapien.rl.observation import (
-    CONDITION_FEATURE_SIZE,
-    CONTACT_CANDIDATE_COUNT,
-    FORCE_STATE_SIZE,
     PRIOR_LATENT_SIZE,
 )
-
-
-FINGER_COUNT = 5
+OBS_FIXED_SIZE = PRIOR_LATENT_SIZE + 3 + 3
 
 
 @dataclass(frozen=True)
@@ -63,7 +58,7 @@ class SquashedNormal:
 
 
 class ResidualActorCritic(nn.Module):
-    """Actor-critic with finger-conditioned pooling of contact geometry."""
+    """Actor-critic over the generator prior and complete robot hand target."""
 
     def __init__(
         self,
@@ -76,11 +71,9 @@ class ResidualActorCritic(nn.Module):
         self.observation_dim = int(observation_dim)
         self.action_dim = int(action_dim)
         self.config = ResidualPolicyConfig() if config is None else config
-        self.global_projection = nn.Sequential(
-            nn.Linear(CONDITION_FEATURE_SIZE + PRIOR_LATENT_SIZE, 64), nn.Tanh()
-        )
-        self.candidate_encoder = nn.Sequential(nn.Linear(7, 32), nn.Tanh())
-        encoded_size = 64 + FINGER_COUNT * (32 + 8) + FORCE_STATE_SIZE
+        if self.observation_dim < OBS_FIXED_SIZE:
+            raise ValueError("observation_dim is too small for the residual observation")
+        encoded_size = self.observation_dim
         self.actor = _make_mlp(
             encoded_size,
             self.action_dim,
@@ -99,43 +92,7 @@ class ResidualActorCritic(nn.Module):
         )
 
     def _encode(self, observation: torch.Tensor) -> torch.Tensor:
-        offset = 0
-
-        def take(size: int) -> torch.Tensor:
-            nonlocal offset
-            value = observation[:, offset : offset + size]
-            offset += size
-            return value
-
-        condition = take(CONDITION_FEATURE_SIZE)
-        prior = take(PRIOR_LATENT_SIZE)
-        candidate_points = take(CONTACT_CANDIDATE_COUNT * 3).reshape(-1, CONTACT_CANDIDATE_COUNT, 3)
-        candidate_normals = take(CONTACT_CANDIDATE_COUNT * 3).reshape(-1, CONTACT_CANDIDATE_COUNT, 3)
-        candidate_scores = take(CONTACT_CANDIDATE_COUNT).reshape(-1, CONTACT_CANDIDATE_COUNT, 1)
-        finger_positions = take(FINGER_COUNT * 3).reshape(-1, FINGER_COUNT, 3)
-        finger_normals = take(FINGER_COUNT * 3).reshape(-1, FINGER_COUNT, 3)
-        finger_closure = take(FINGER_COUNT).unsqueeze(-1)
-        finger_lateral = take(FINGER_COUNT).unsqueeze(-1)
-        force_state = take(FORCE_STATE_SIZE)
-
-        candidates = self.candidate_encoder(
-            torch.cat((candidate_points, candidate_normals, candidate_scores), dim=-1)
-        )
-        distance = torch.cdist(finger_positions, candidate_points)
-        normal_alignment = -torch.einsum(
-            "bfd,bcd->bfc", finger_normals, candidate_normals
-        )
-        logits = -2.0 * distance + 2.0 * candidate_scores.transpose(1, 2) + normal_alignment
-        weights = torch.softmax(logits, dim=-1)
-        pooled = torch.einsum("bfc,bcd->bfd", weights, candidates)
-        finger_state = torch.cat(
-            (finger_positions, finger_normals, finger_closure, finger_lateral), dim=-1
-        )
-        global_feature = self.global_projection(torch.cat((condition, prior), dim=-1))
-        return torch.cat(
-            (global_feature, pooled.flatten(1), finger_state.flatten(1), force_state),
-            dim=-1,
-        )
+        return observation
 
     def forward(
         self, observation: torch.Tensor

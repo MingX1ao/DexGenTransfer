@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+
+import numpy as np
+import torch
+
+from grasp_generator.retargeting.mano_landmarks import MANO_LANDMARK_NAMES
+
+
+SHARPA_FINGER_SEGMENT_LINKS: tuple[tuple[str, str, str], ...] = (
+    ("thumb", "proximal", "right_thumb_PP"),
+    ("thumb", "distal", "right_thumb_DP"),
+    ("thumb", "fingertip", "right_thumb_elastomer"),
+    ("index", "proximal", "right_index_PP"),
+    ("index", "middle", "right_index_MP"),
+    ("index", "distal", "right_index_DP"),
+    ("index", "fingertip", "right_index_elastomer"),
+    ("middle", "proximal", "right_middle_PP"),
+    ("middle", "middle", "right_middle_MP"),
+    ("middle", "distal", "right_middle_DP"),
+    ("middle", "fingertip", "right_middle_elastomer"),
+    ("ring", "proximal", "right_ring_PP"),
+    ("ring", "middle", "right_ring_MP"),
+    ("ring", "distal", "right_ring_DP"),
+    ("ring", "fingertip", "right_ring_elastomer"),
+    ("pinky", "proximal", "right_pinky_PP"),
+    ("pinky", "middle", "right_pinky_MP"),
+    ("pinky", "distal", "right_pinky_DP"),
+    ("pinky", "fingertip", "right_pinky_elastomer"),
+)
+
+
+@dataclass(frozen=True)
+class FingerSurfacePatch:
+    finger: str
+    segment: str
+    link_name: str
+    points: np.ndarray
+    normals: np.ndarray
+    points_local: np.ndarray
+    normals_local: np.ndarray
+    inner_mask: np.ndarray
+    inner_direction_local: np.ndarray
+    inner_direction_world: np.ndarray
+
+
+@dataclass(frozen=True)
+class FingerSurfaceRegions:
+    patches: tuple[FingerSurfacePatch, ...]
+    joint_names: tuple[str, ...]
+    reference_joints: np.ndarray
+    grasp_center: np.ndarray
+    inner_max_angle_deg: float
+
+
+def build_sharpa_finger_surface_regions(
+    robot_model,
+    *,
+    samples_per_geometry: int = 2048,
+    reference_flexion: float = 0.55,
+    inner_max_angle_deg: float = 60.0,
+) -> FingerSurfaceRegions:
+    """Classify Sharpa finger surfaces in a deterministic reference grasp pose.
+
+    Each link's inward direction is calibrated toward the reference grasp cavity,
+    then stored in link-local coordinates so the same semantic patch can later be
+    transformed to arbitrary hand poses.
+    """
+
+    if robot_model.spec.name != "right_sharpa_wave":
+        raise ValueError(
+            "finger surface semantics are currently defined only for "
+            f"right_sharpa_wave, got {robot_model.spec.name!r}"
+        )
+    if samples_per_geometry <= 0:
+        raise ValueError("samples_per_geometry must be positive")
+    if not 0.0 <= reference_flexion <= 1.0:
+        raise ValueError("reference_flexion must be between 0 and 1")
+    if not 0.0 < inner_max_angle_deg < 90.0:
+        raise ValueError("inner_max_angle_deg must be between 0 and 90")
+
+    joints = _reference_joints(robot_model, reference_flexion)
+    device = robot_model.joint_limits.lower.device
+    dtype = robot_model.joint_limits.lower.dtype
+    joints_t = torch.as_tensor(joints, dtype=dtype, device=device).reshape(1, -1)
+    zeros = torch.zeros((1, 3), dtype=dtype, device=device)
+    landmarks = robot_model.landmarks(
+        trans=zeros,
+        global_orient=zeros,
+        joints=joints_t,
+    )[0]
+    grasp_center = _reference_grasp_center(landmarks)
+    fk_results = robot_model.chain.forward_kinematics(joints_t)
+    cosine_threshold = math.cos(math.radians(inner_max_angle_deg))
+    patches = []
+
+    for finger, segment, link_name in SHARPA_FINGER_SEGMENT_LINKS:
+        points_t, normals_t = robot_model.collision_surface_samples(
+            trans=zeros,
+            global_orient=zeros,
+            joints=joints_t,
+            samples_per_geometry=samples_per_geometry,
+            link_names=(link_name,),
+        )
+        points_t = points_t[0]
+        normals_t = normals_t[0]
+        link_center = points_t.mean(dim=0)
+        direction_world = torch.nn.functional.normalize(
+            grasp_center - link_center,
+            dim=0,
+        )
+        link_transform = fk_results[link_name].get_matrix()[0]
+        link_rotation = link_transform[:3, :3]
+        link_translation = link_transform[:3, 3]
+        direction_local = direction_world @ link_rotation
+        points_local = (points_t - link_translation) @ link_rotation
+        normals_local = normals_t @ link_rotation
+        alignment = torch.sum(normals_t * direction_world, dim=1)
+        inner_mask = alignment >= cosine_threshold
+        if not bool(inner_mask.any()):
+            inner_mask[alignment.argmax()] = True
+        patches.append(
+            FingerSurfacePatch(
+                finger=finger,
+                segment=segment,
+                link_name=link_name,
+                points=points_t.detach().cpu().numpy().astype(np.float32),
+                normals=normals_t.detach().cpu().numpy().astype(np.float32),
+                points_local=points_local.detach().cpu().numpy().astype(np.float32),
+                normals_local=normals_local.detach().cpu().numpy().astype(np.float32),
+                inner_mask=inner_mask.detach().cpu().numpy().astype(bool),
+                inner_direction_local=(
+                    direction_local.detach().cpu().numpy().astype(np.float32)
+                ),
+                inner_direction_world=(
+                    direction_world.detach().cpu().numpy().astype(np.float32)
+                ),
+            )
+        )
+
+    return FingerSurfaceRegions(
+        patches=tuple(patches),
+        joint_names=tuple(robot_model.joint_names),
+        reference_joints=joints,
+        grasp_center=grasp_center.detach().cpu().numpy().astype(np.float32),
+        inner_max_angle_deg=float(inner_max_angle_deg),
+    )
+
+
+def _reference_joints(robot_model, flexion: float) -> np.ndarray:
+    lower = robot_model.joint_limits.lower.detach().cpu().numpy()
+    upper = robot_model.joint_limits.upper.detach().cpu().numpy()
+    joints = lower + float(flexion) * (upper - lower)
+    for index, name in enumerate(robot_model.joint_names):
+        if name.endswith("_AA"):
+            joints[index] = np.clip(0.0, lower[index], upper[index])
+        elif name == "right_pinky_CMC":
+            joints[index] = lower[index] + 0.5 * (upper[index] - lower[index])
+    return joints.astype(np.float32)
+
+
+def _reference_grasp_center(landmarks: torch.Tensor) -> torch.Tensor:
+    index_by_name = {name: index for index, name in enumerate(MANO_LANDMARK_NAMES)}
+    palm = landmarks[index_by_name["palm"]]
+    fingertips = torch.stack(
+        [
+            landmarks[index_by_name[f"{finger}_tip"]]
+            for finger in ("thumb", "index", "middle", "ring", "pinky")
+        ]
+    )
+    # Bias toward the fingertips so proximal links still face into the grasp cavity.
+    return 0.35 * palm + 0.65 * fingertips.mean(dim=0)

@@ -55,8 +55,9 @@ geometric correction and partial-close physical feedback are later stages.
   joint targets after MANO-to-robot retargeting.
 - A contact-error observation defined on the same object query points as the
   contact-head output.
-- Pre-execution geometric penetration diagnostics. Penetration is logged but is
-  not currently used to reject the single residual physical attempt.
+- Pre-execution inner/outer contact and penetration diagnostics. Penetration
+  contributes a bounded reward penalty but does not reject the single residual
+  physical attempt.
 - One-step residual PPO first, followed by iterative geometric correction and
   approximate physical closed-loop control only after the ablations justify it.
 - Reproducible object splits, seeds, checkpoints, metrics, and evaluation.
@@ -240,8 +241,9 @@ a separate validity condition rather than an expanded contact representation.
 ### 5.2 Penetration Handling
 
 Execution proceeds for every finite, contract-valid residual candidate. The
-virtual penetration estimate is retained as a diagnostic and evaluation metric;
-it does not gate the physical attempt in this baseline.
+virtual penetration estimate is retained as a diagnostic and evaluation metric
+and contributes a bounded reward penalty. It does not gate the physical attempt
+in this baseline.
 
 For the first one-step experiment:
 
@@ -309,14 +311,19 @@ of the observation and diagnostics.
 The implemented terminal reward is decomposed as:
 
 ```text
-success_lift_bonus       +10.0
-grasp_after_close_bonus   +2.0
-lift_progress             0..2
-initial_collision         -2.0
-early_termination         -1.0
-residual_penalty          -lambda * residual norm
-retarget_penalty          -mu * retarget fit error
+successful lift           0 or +2.00
+valid inner contact       0..+0.25
+inner surface coverage    0..+0.35
+thumb-opponent closure    0..+0.20
+undesired contact         -0.40..0
+penetration               -0.30..0
 ```
+
+Inner contact requires distance and hand/object normal agreement on the
+semantic fingertip, distal, middle, and proximal patches. Undesired contact
+includes the remaining finger surfaces and every other collision link. A
+failed attempt can receive at most `0.80`; a successful attempt receives at
+least `1.30` even when both bounded penalties saturate.
 
 Success rate, not shaped return, is the primary metric. The failure taxonomy
 must distinguish at least:
@@ -391,9 +398,9 @@ stable configuration and deterministic held-out evaluation are still required.
 - No deterministic trained-policy result yet demonstrates improvement over zero
   or random residuals.
 - The matching new contact-head checkpoint is not yet available.
-- Contact-error observation and virtual penetration diagnostics are implemented,
-  but have not yet been validated with the matching contact-head checkpoint in
-  SAPIEN or run as A/B/C ablations.
+- Semantic inner/outer contact shaping and virtual penetration penalties are
+  implemented, but have not yet been calibrated on zero-residual SAPIEN
+  rollouts or run as reward ablations.
 - Generator inference and physical execution are not fully batched/vectorized.
 - Backbone and diffusion fine-tuning have not started.
 
