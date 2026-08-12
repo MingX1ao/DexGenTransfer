@@ -51,6 +51,7 @@ class FreeHandExecutionResult:
     max_contact_penetration_depth_m: float = 0.0
     object_equivalent_radius_m: float = 0.0
     object_followed_hand: bool = False
+    finger_contact_links: dict[str, dict[str, Any]] | None = None
 
 
 def free_hand_joint_limits(env, joint_names: list[str]) -> np.ndarray:
@@ -102,7 +103,7 @@ def execute_free_hand_grasp(
     object_heights = [initial_height]
     object_positions: list[np.ndarray] = []
     object_in_hand_positions: list[np.ndarray] = []
-    contact_history: list[dict[str, float | int]] = []
+    contact_history: list[dict[str, Any]] = []
 
     _set_hand_state(env, target_root, preshape_hand)
     _record_trajectory_state(
@@ -256,6 +257,7 @@ def execute_free_hand_grasp(
         object_followed_hand=object_followed_hand,
         execution_status=status,
         failure_reason=failure_reason,
+        finger_contact_links=_summarize_finger_contact_links(grasp_contact_history),
     )
 
 
@@ -400,18 +402,19 @@ def _record_frames(observation, camera_names, frames_by_camera):
         )
 
 
-def _is_grasping(contact_state: dict[str, float | int]) -> bool:
+def _is_grasping(contact_state: dict[str, Any]) -> bool:
     return int(contact_state["finger_count"]) >= 2
 
 
-def _contact_stats(env) -> dict[str, float | int]:
-    result: dict[str, float | int] = {
+def _contact_stats(env) -> dict[str, Any]:
+    result: dict[str, Any] = {
         "finger_count": 0,
         "palm_count": 0,
         "finger_impulse": 0.0,
         "palm_impulse": 0.0,
         "enclosure_extent_m": 0.0,
         "penetration_depth_m": 0.0,
+        "finger_links": {},
     }
     contacts = env.unwrapped.scene.get_contacts()
     obj = env.unwrapped.obj._objs[0]
@@ -435,6 +438,18 @@ def _contact_stats(env) -> dict[str, float | int]:
                 result["finger_impulse"] = (
                     float(result["finger_impulse"]) + impulse
                 )
+                link_stats = result["finger_links"].setdefault(
+                    hand.name,
+                    {
+                        "finger": finger_name,
+                        "contact_manifold_count": 0,
+                        "contact_point_count": 0,
+                        "impulse": 0.0,
+                    },
+                )
+                link_stats["contact_manifold_count"] += 1
+                link_stats["contact_point_count"] += len(contact.points)
+                link_stats["impulse"] += impulse
                 for point in contact.points:
                     finger_points.append(to_numpy(point.position).astype(np.float32))
                     finger_normals.append(
@@ -461,6 +476,60 @@ def _contact_stats(env) -> dict[str, float | int]:
     result["enclosure_extent_m"] = _contact_enclosure_extent(
         finger_points, finger_normals, finger_labels
     )
+    return result
+
+
+def _summarize_finger_contact_links(
+    contact_history: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    accumulated: dict[str, dict[str, Any]] = {}
+    for state in contact_history:
+        for link_name, link_state in state.get("finger_links", {}).items():
+            summary = accumulated.setdefault(
+                link_name,
+                {
+                    "finger": link_state["finger"],
+                    "active_steps": 0,
+                    "max_contact_manifold_count": 0,
+                    "max_contact_point_count": 0,
+                    "max_impulse": 0.0,
+                    "impulse_sum": 0.0,
+                },
+            )
+            summary["active_steps"] += 1
+            summary["max_contact_manifold_count"] = max(
+                summary["max_contact_manifold_count"],
+                int(link_state["contact_manifold_count"]),
+            )
+            summary["max_contact_point_count"] = max(
+                summary["max_contact_point_count"],
+                int(link_state["contact_point_count"]),
+            )
+            summary["max_impulse"] = max(
+                summary["max_impulse"], float(link_state["impulse"])
+            )
+            summary["impulse_sum"] += float(link_state["impulse"])
+
+    result = {}
+    step_count = len(contact_history)
+    for link_name in sorted(accumulated):
+        summary = accumulated[link_name]
+        active_steps = int(summary["active_steps"])
+        result[link_name] = {
+            "finger": summary["finger"],
+            "active_steps": active_steps,
+            "active_fraction": active_steps / step_count if step_count else 0.0,
+            "max_contact_manifold_count": int(
+                summary["max_contact_manifold_count"]
+            ),
+            "max_contact_point_count": int(summary["max_contact_point_count"]),
+            "max_impulse": float(summary["max_impulse"]),
+            "mean_active_impulse": (
+                float(summary["impulse_sum"]) / active_steps
+                if active_steps
+                else 0.0
+            ),
+        }
     return result
 
 

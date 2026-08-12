@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import sapien
+import sapien.physx as physx
 import torch
 
 from anygrasp_sapien.simulation.free_hand_agent import FREE_SHARPA_ROBOT_UID
@@ -309,13 +310,28 @@ def _add_dexgraspnet_meshes(builder, model_dir: Path, scale: float) -> None:
     if not visual_mesh.is_file():
         raise FileNotFoundError(f"DexGraspNet visual mesh not found: {visual_mesh}")
     mesh_scale = (float(scale), float(scale), float(scale))
+    object_material = physx.PhysxMaterial(
+        static_friction=0.6,
+        dynamic_friction=0.6,
+        restitution=0.0,
+    )
     builder.add_visual_from_file(str(visual_mesh), scale=mesh_scale)
     convex_pieces = sorted(coacd_dir.glob("coacd_convex_piece_*.obj"))
     if convex_pieces:
         for piece in convex_pieces:
-            builder.add_convex_collision_from_file(str(piece), scale=mesh_scale, density=1000)
+            builder.add_convex_collision_from_file(
+                str(piece),
+                scale=mesh_scale,
+                material=object_material,
+                density=1000,
+            )
     else:
-        builder.add_multiple_convex_collisions_from_file(str(visual_mesh), scale=mesh_scale, density=1000)
+        builder.add_multiple_convex_collisions_from_file(
+            str(visual_mesh),
+            scale=mesh_scale,
+            material=object_material,
+            density=1000,
+        )
 
 
 def _coacd_dir(model_dir: Path) -> Path:

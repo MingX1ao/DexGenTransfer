@@ -13,7 +13,7 @@ class RewardConfig:
     inner_coverage_weight: float = 0.35
     closure_weight: float = 0.20
     undesired_contact_weight: float = 0.40
-    penetration_weight: float = 0.30
+    penetration_weight: float = 0.0
     penetration_dead_zone_m: float = 0.004
     penetration_scale_m: float = 0.004
 

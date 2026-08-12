@@ -85,9 +85,9 @@ python code/anygrasp_sapien/scripts/debug/execute_generator_grasp.py \
   --env-id SharpaPickSpecificSingleYCB-v1 \
   --hand-type sharpa_wave_right \
   --obj-id 2 --seed 0 \
-  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260716_163642/best.pt \
-  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260717_102629/best.pt \
-  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260716_141341/best.pt \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260805_121258/best.pt \
+  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
   --output-dir outputs/anygrasp_sapien/execute_generator_grasp_seed0_obj2
 ```
 
@@ -117,12 +117,12 @@ lift:
 /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   code/anygrasp_sapien/scripts/debug/debug_grasp_generator_rl_env.py \
   --env-id SharpaPickSpecificSingleYCB-v1 \
-  --obj-id 2 --seed 0 \
-  --checkpoint outputs/anygrasp_sapien/train_grasp_generator_rl/<run_id>/best.pt \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
   --contact-checkpoint outputs/grasp_generator/train_contact_head/20260805_121258/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
-  --output-dir outputs/anygrasp_sapien/rl/debug_obj2_seed0
+  --checkpoint outputs/anygrasp_sapien/train_grasp_generator_rl/<run_id>/best.pt \
+  --output-dir outputs/anygrasp_sapien/rl/debug_obj2_seed0 \
+  --obj-id 2 --seed 0
 ```
 
 The output directory contains the planning RGB-D view, fused and per-camera
@@ -140,9 +140,9 @@ python code/anygrasp_sapien/scripts/debug/batch_execute_generator_grasps.py \
   --skip-existing --continue-on-error -- \
   --env-id SharpaPickSpecificSingleYCB-v1 \
   --hand-type sharpa_wave_right \
-  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260716_163642/best.pt \
-  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260717_102629/best.pt \
-  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260716_141341/best.pt
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260805_121258/best.pt \
+  --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt
 ```
 
 Arguments after `--` are forwarded to `execute_generator_grasp.py`. Use

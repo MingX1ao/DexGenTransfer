@@ -11,7 +11,9 @@ PACKAGE_PARENT = Path(__file__).resolve().parents[3]
 if str(PACKAGE_PARENT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_PARENT))
 
-from anygrasp_sapien.simulation.robodex_env import ycb_object_spawn_env_kwargs
+from anygrasp_sapien.simulation.robodex_env import (
+    configure_ycb_object_spawn_center,
+)
 
 
 DEFAULT_ROBODEX_ROOT = Path("data/githubRepo/RoboDex")
@@ -126,8 +128,9 @@ def _configure_scene(args: argparse.Namespace, robodex_runner) -> None:
     grasping = robodex_runner.load_task_module(args.task)
     env_class = grasping.DexPickSingleYCBEnv
     env_kwargs.update(robot_uids=DEFAULT_ROBOT_UID)
-    env_kwargs.update(
-        ycb_object_spawn_env_kwargs(env_class, args.object_spawn_center_xy)
+    configure_ycb_object_spawn_center(
+        env_class,
+        args.object_spawn_center_xy,
     )
     args.env_kwargs = json.dumps(env_kwargs)
 
@@ -214,6 +217,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     parser = _build_parser(robodex_runner)
     args = parser.parse_args(argv)
+    if args.arm_ik == "nullspace":
+        args.control_mode = "pd_joint_pos"
     parsed_root = args.robodex_root.expanduser().resolve()
     if parsed_root != robodex_root:
         raise RuntimeError("RoboDex root changed while parsing arguments")

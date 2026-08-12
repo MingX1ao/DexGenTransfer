@@ -494,6 +494,7 @@ def _execution_summary(execution) -> dict[str, object]:
         "object_followed_hand": bool(execution.object_followed_hand),
         "is_grasping_after_close": bool(execution.is_grasping_after_close),
         "is_grasping_after_lift": bool(execution.is_grasping_after_lift),
+        "finger_contact_links": execution.finger_contact_links or {},
         "execution_status": execution.execution_status,
         "failure_reason": execution.failure_reason,
     }

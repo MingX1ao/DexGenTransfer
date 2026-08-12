@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 import sys
 from pathlib import Path
 
@@ -10,20 +9,16 @@ import gymnasium as gym
 _ORIGINAL_AGENT_SENSOR_CONFIGS: dict[type, object] = {}
 
 
-def ycb_object_spawn_env_kwargs(
+def configure_ycb_object_spawn_center(
     env_class: type,
     center_xy: tuple[float, float] | list[float],
-) -> dict[str, object]:
-    """Adapt the project-specific YCB spawn offset across RoboDex versions."""
+) -> None:
+    """Install the project-specific spawn center on RoboDex's YCB environment."""
     center = tuple(float(value) for value in center_xy)
     if len(center) != 2:
         raise ValueError("object spawn center must contain exactly two values")
-    if "object_spawn_center_xy" in inspect.signature(env_class.__init__).parameters:
-        return {"object_spawn_center_xy": center}
-
     _install_ycb_object_spawn_offset(env_class)
     env_class._anygrasp_object_spawn_center_xy = center
-    return {}
 
 
 def _install_ycb_object_spawn_offset(env_class: type) -> None:
@@ -140,11 +135,9 @@ def make_grasping_env(
         register_ycb_env()
 
     if str(env_id) != "AnyGraspDexGraspNetPick-v1":
-        env_kwargs.update(
-            ycb_object_spawn_env_kwargs(
-                grasping.DexPickSingleYCBEnv,
-                object_spawn_center_xy,
-            )
+        configure_ycb_object_spawn_center(
+            grasping.DexPickSingleYCBEnv,
+            object_spawn_center_xy,
         )
 
     if dexhand_arm_init_qpos is not None:
