@@ -14,6 +14,8 @@ from grasp_generator.models import (
     DDPMSchedule,
     GraspGeneratorModel,
     PointNetPlusPlusSegmentation,
+    grasp_generator_ablation_group,
+    posterior_points_source_from_checkpoint,
 )
 from grasp_generator.retargeting import ManoToRobotRetargetConfig, ManoToRobotRetargeter
 from grasp_generator.retargeting.mano_model import (
@@ -99,8 +101,13 @@ class GeneratorRuntime:
             generator_checkpoint,
             requested=config.posterior_conditioning,
         )
+        generator_ablation_group = grasp_generator_ablation_group(generator_checkpoint)
+        generator_posterior_points = posterior_points_source_from_checkpoint(
+            generator_checkpoint
+        )
         self.generator = GraspGeneratorModel(
             posterior_conditioning=generator_conditioning,
+            posterior_points_source=generator_posterior_points,
         ).to(self.device)
         _load_model_weights(
             self.generator,
@@ -188,6 +195,8 @@ class GeneratorRuntime:
             "target_normalization": self.target_normalizer.config(),
             "mano_flat_hand_mean": self.mano_flat_hand_mean,
             "generator_posterior_conditioning": generator_conditioning,
+            "generator_ablation_group": generator_ablation_group,
+            "generator_posterior_points_source": generator_posterior_points,
             "diffusion_steps": int(config.diffusion_steps),
             "sample_latent": False,
             "seed": int(config.seed),

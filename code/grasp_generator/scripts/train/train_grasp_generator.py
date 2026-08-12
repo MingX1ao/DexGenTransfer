@@ -43,19 +43,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--packed-root",
         type=Path,
-        required=True,
+        default=Path(
+            "/mnt/ceph3/wjh/outputs/grasp_generator/"
+            "dexgraspnet_robodex_world_rollouts"
+        ),
         help="Packed paired MANO or sharded RoboDex world-rollout dataset root.",
     )
     parser.add_argument(
         "--rollout-view",
         choices=("top", "side", "fused"),
-        default=None,
-        help="World rollout view. Defaults to the dataset manifest (normally side).",
+        default="fused",
+        help="World rollout view.",
     )
     parser.add_argument(
         "--output-root",
         type=Path,
-        default=Path("outputs/grasp_generator/train_grasp_generator"),
+        default=Path("outputs/grasp_generator/train_grasp_generator_packed"),
     )
     parser.add_argument(
         "--run-id",
@@ -63,15 +66,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Run directory name. Defaults to current time in yyyymmdd_hhmmss format.",
     )
-    parser.add_argument("--epochs", type=int, default=20)
-    parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--val-fraction", type=float, default=0.05)
     parser.add_argument(
         "--partial-points-source",
         choices=("scene", "object", "segmentation", "segmentation_cache"),
-        default="scene",
+        default="segmentation_cache",
         help=(
             "Input source for the prior encoder. scene uses packed partial_points; "
             "object uses object_partial_points_world (or the legacy camera field) as an oracle clutter ablation; "
@@ -90,13 +93,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--segmentation-cache-root",
         type=Path,
-        default=None,
+        default=Path(
+            "/mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v8"
+        ),
         help="Offline prediction cache required by --partial-points-source segmentation_cache.",
     )
     parser.add_argument(
         "--point-translation-normalization",
         choices=("auto", "none", "object_partial_bbox"),
-        default="auto",
+        default="object_partial_bbox",
         help=(
             "auto selects object_partial_bbox for world rollout v8 and none for legacy datasets. "
             "Translate point clouds and wrist targets by an object-only partial-cloud center. "
@@ -119,6 +124,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--diffusion-weight", type=float, default=1.0)
     parser.add_argument("--kl-weight", type=float, default=1.0e-2)
+    parser.add_argument(
+        "--ablation-group",
+        type=int,
+        choices=(1, 2, 3),
+        default=3,
+        help=(
+            "Module ablation: 1 uses partial cloud only without latent alignment; "
+            "2 uses partial/full clouds without alignment; 3 uses both clouds and alignment."
+        ),
+    )
     parser.add_argument(
         "--latent-alignment-weight",
         type=float,
@@ -216,6 +231,7 @@ def main() -> None:
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
+    _apply_ablation_group(args)
     _validate_args(args)
     if str(args.point_translation_normalization) == "auto":
         args.point_translation_normalization = (
@@ -292,6 +308,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     model = GraspGeneratorModel(
         posterior_conditioning=str(args.posterior_conditioning),
+        posterior_points_source=str(args.posterior_points_source),
     ).to(device)
     if distributed:
         model = DDP(
@@ -1041,6 +1058,8 @@ def make_checkpoint(
         "epoch": epoch,
         "metrics": metrics,
         "model_class": "grasp_generator.models.GraspGeneratorModel",
+        "ablation_group": int(args.ablation_group),
+        "posterior_points_source": str(args.posterior_points_source),
     }
 
 
@@ -1108,6 +1127,8 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--prior-denoise-weight must be non-negative")
     if args.posterior_conditioning not in ("target_film", "full_feature_only"):
         raise ValueError("--posterior-conditioning must be target_film or full_feature_only")
+    if args.posterior_points_source not in ("partial", "full"):
+        raise ValueError("posterior_points_source must be partial or full")
     if args.partial_points_source == "segmentation":
         if args.segmentation_checkpoint is None:
             raise ValueError(
@@ -1147,6 +1168,14 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--val-prior-sample-steps must be non-negative")
     if args.val_prior_sample_batches < 0:
         raise ValueError("--val-prior-sample-batches must be non-negative")
+
+
+def _apply_ablation_group(args: argparse.Namespace) -> None:
+    group = int(args.ablation_group)
+    args.posterior_points_source = "partial" if group == 1 else "full"
+    if group in (1, 2):
+        args.latent_alignment_weight = 0.0
+        args.latent_logvar_alignment_weight = 0.0
 
 
 def _distributed_requested(args: argparse.Namespace) -> bool:

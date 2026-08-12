@@ -13,7 +13,11 @@ from tqdm import tqdm
 from grasp_generator.datasets import PackedDexGraspNetManoDataset, RoboDexWorldRolloutDataset
 from grasp_generator.datasets.robodex_world_rollout_dataset import is_robodex_world_rollout_dataset
 from grasp_generator.datasets.ply import write_colored_point_cloud_ply
-from grasp_generator.models import ContactMapHead, GraspGeneratorModel
+from grasp_generator.models import (
+    ContactMapHead,
+    GraspGeneratorModel,
+    posterior_points_source_from_checkpoint,
+)
 from grasp_generator.scripts.train.train_grasp_generator import (
     apply_partial_points_source,
     apply_point_translation_normalization,
@@ -120,7 +124,12 @@ def export_contact_predictions(args: argparse.Namespace) -> dict[str, Any]:
         segmentation_cache_root=segmentation_cache_root,
         split=None if args.split == "all" else str(args.split),
     )
-    backbone = GraspGeneratorModel(posterior_conditioning=posterior_conditioning).to(device)
+    backbone = GraspGeneratorModel(
+        posterior_conditioning=posterior_conditioning,
+        posterior_points_source=posterior_points_source_from_checkpoint(
+            backbone_checkpoint
+        ),
+    ).to(device)
     _load_backbone_checkpoint(backbone, backbone_checkpoint, weights=backbone_weights)
     backbone.eval()
 

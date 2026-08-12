@@ -11,6 +11,50 @@ from .encoder import GraspEncoder
 from .latent import PosteriorEncoder, PriorEncoder
 
 
+ABLATION_GROUPS = (1, 2, 3)
+POSTERIOR_POINTS_SOURCES = ("partial", "full")
+
+
+def grasp_generator_ablation_group(checkpoint: dict) -> int:
+    """Resolve the module-ablation group, including legacy checkpoints."""
+    args = checkpoint.get("args", {})
+    if not isinstance(args, dict):
+        args = {}
+    stored = checkpoint.get("ablation_group", args.get("ablation_group"))
+    if stored is not None:
+        group = int(stored)
+        if group not in ABLATION_GROUPS:
+            raise ValueError(f"invalid grasp-generator ablation group: {group}")
+        return group
+    source = checkpoint.get(
+        "posterior_points_source",
+        args.get("posterior_points_source"),
+    )
+    if source == "partial" or args.get("use_full_point_cloud") is False:
+        return 1
+    alignment_weight = float(args.get("latent_alignment_weight", 0.0))
+    logvar_alignment_weight = float(
+        args.get("latent_logvar_alignment_weight", 0.0)
+    )
+    return 3 if alignment_weight > 0.0 or logvar_alignment_weight > 0.0 else 2
+
+
+def posterior_points_source_from_checkpoint(checkpoint: dict) -> str:
+    """Return the posterior point-cloud branch recorded by a checkpoint."""
+    args = checkpoint.get("args", {})
+    if not isinstance(args, dict):
+        args = {}
+    source = checkpoint.get(
+        "posterior_points_source",
+        args.get("posterior_points_source"),
+    )
+    if source is None:
+        source = "partial" if grasp_generator_ablation_group(checkpoint) == 1 else "full"
+    if source not in POSTERIOR_POINTS_SOURCES:
+        raise ValueError(f"invalid posterior_points_source: {source!r}")
+    return str(source)
+
+
 @dataclass(frozen=True)
 class GraspGeneratorOutput:
     latent: torch.Tensor
@@ -43,12 +87,17 @@ class GraspGeneratorModel(nn.Module):
         grasp_pose_dim: int = 6,
         hand_pose_dim: int = 45,
         posterior_conditioning: str = "target_film",
+        posterior_points_source: str = "full",
         freeze_backbone: bool = False,
     ) -> None:
         super().__init__()
         if posterior_conditioning not in ("target_film", "full_feature_only"):
             raise ValueError(
                 "posterior_conditioning must be 'target_film' or 'full_feature_only'"
+            )
+        if posterior_points_source not in POSTERIOR_POINTS_SOURCES:
+            raise ValueError(
+                "posterior_points_source must be 'partial' or 'full'"
             )
         self.encoder = GraspEncoder(
             point_dim=point_dim,
@@ -73,6 +122,7 @@ class GraspGeneratorModel(nn.Module):
         )
         self.latent_dim = latent_dim
         self.posterior_conditioning = posterior_conditioning
+        self.posterior_points_source = posterior_points_source
         if freeze_backbone:
             self.freeze_backbone()
 
@@ -91,13 +141,17 @@ class GraspGeneratorModel(nn.Module):
         sample_latent: bool = True,
     ) -> GraspGeneratorOutput:
         partial_encoded = self.encoder(partial_points)
-        full_encoded = self.encoder(full_points)
+        posterior_encoded = (
+            partial_encoded
+            if self.posterior_points_source == "partial"
+            else self.encoder(full_points)
+        )
         prior = self.prior_encoder(
             partial_feature=partial_encoded.latent_input,
             sample_latent=sample_latent,
         )
         posterior = self.posterior_encoder(
-            full_feature=full_encoded.latent_input,
+            full_feature=posterior_encoded.latent_input,
             grasp_target=self._posterior_grasp_target(grasp_target),
             sample_latent=sample_latent,
         )
@@ -117,7 +171,7 @@ class GraspGeneratorModel(nn.Module):
         return GraspGeneratorOutput(
             latent=posterior.latent,
             condition_feature=partial_encoded.latent_input,
-            full_feature=full_encoded.latent_input,
+            full_feature=posterior_encoded.latent_input,
             posterior_mu=posterior.mu,
             posterior_logvar=posterior.logvar,
             prior_mu=prior.mu,
@@ -194,7 +248,11 @@ class GraspGeneratorModel(nn.Module):
         sample_latent: bool = False,
     ) -> GraspGeneratorOutput:
         partial_encoded = self.encoder(partial_points)
-        full_encoded = self.encoder(full_points)
+        posterior_encoded = (
+            partial_encoded
+            if self.posterior_points_source == "partial"
+            else self.encoder(full_points)
+        )
         if diffusion_schedule is None:
             diffusion_schedule = DDPMSchedule.create(device=partial_points.device)
         prior = self.prior_encoder(
@@ -202,7 +260,7 @@ class GraspGeneratorModel(nn.Module):
             sample_latent=sample_latent,
         )
         posterior = self.posterior_encoder(
-            full_feature=full_encoded.latent_input,
+            full_feature=posterior_encoded.latent_input,
             grasp_target=self._posterior_grasp_target(grasp_target),
             sample_latent=sample_latent,
         )
@@ -215,7 +273,7 @@ class GraspGeneratorModel(nn.Module):
         return GraspGeneratorOutput(
             latent=posterior.latent,
             condition_feature=partial_encoded.latent_input,
-            full_feature=full_encoded.latent_input,
+            full_feature=posterior_encoded.latent_input,
             posterior_mu=posterior.mu,
             posterior_logvar=posterior.logvar,
             prior_mu=prior.mu,

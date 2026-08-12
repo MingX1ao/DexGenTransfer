@@ -223,6 +223,15 @@ OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   --seed 0
 ```
 
+The training defaults are pinned to the non-ablation settings from the formal
+group-3 run `20260802_121404`; the command above trains that group. Add
+`--ablation-group 1` for the partial-point-cloud-only experiment. Group 1 reuses
+the partial-cloud feature for the posterior path and disables both
+latent-alignment terms. The normalized group and point source are stored in
+checkpoint `args`; model-loading entry points recover them automatically. Group
+2 selects the existing partial/full branches without latent alignment via
+`--ablation-group 2`.
+
 ### Contact Head
 
 ```bash

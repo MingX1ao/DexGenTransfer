@@ -10,7 +10,12 @@ from .encoder import (
     PointNetPlusPlusPointEncoder,
 )
 from .latent import PosteriorEncoder, PosteriorOutput
-from .model import GraspGeneratorModel, GraspGeneratorOutput
+from .model import (
+    GraspGeneratorModel,
+    GraspGeneratorOutput,
+    grasp_generator_ablation_group,
+    posterior_points_source_from_checkpoint,
+)
 from .segmentation import (
     PointNetPlusPlusSegmentation,
     PointSegmentationOutput,

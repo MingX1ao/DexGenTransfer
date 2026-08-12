@@ -17,7 +17,11 @@ from tqdm import tqdm
 
 from grasp_generator.datasets import PackedDexGraspNetManoDataset, RoboDexWorldRolloutDataset
 from grasp_generator.datasets.robodex_world_rollout_dataset import is_robodex_world_rollout_dataset
-from grasp_generator.models import ContactMapHead, GraspGeneratorModel
+from grasp_generator.models import (
+    ContactMapHead,
+    GraspGeneratorModel,
+    posterior_points_source_from_checkpoint,
+)
 from grasp_generator.scripts.train.train_grasp_generator import (
     apply_partial_points_source,
     apply_point_translation_normalization,
@@ -228,7 +232,10 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
         checkpoint,
         requested=str(args.posterior_conditioning),
     )
-    backbone = GraspGeneratorModel(posterior_conditioning=posterior_conditioning).to(device)
+    backbone = GraspGeneratorModel(
+        posterior_conditioning=posterior_conditioning,
+        posterior_points_source=posterior_points_source_from_checkpoint(checkpoint),
+    ).to(device)
     _load_backbone_checkpoint(backbone, checkpoint, weights=str(args.weights))
     backbone.eval()
     for param in backbone.parameters():

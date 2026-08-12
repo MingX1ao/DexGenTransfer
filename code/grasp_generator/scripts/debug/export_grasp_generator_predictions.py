@@ -22,7 +22,12 @@ from grasp_generator.datasets.ply import (
     write_colored_point_cloud_ply,
     write_point_cloud_ply,
 )
-from grasp_generator.models import ContactMapHead, DDPMSchedule, GraspGeneratorModel
+from grasp_generator.models import (
+    ContactMapHead,
+    DDPMSchedule,
+    GraspGeneratorModel,
+    posterior_points_source_from_checkpoint,
+)
 from grasp_generator.retargeting import (
     RobotHandDebugExporter,
     RobotHandPrediction,
@@ -205,6 +210,7 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
     )
     model = GraspGeneratorModel(
         posterior_conditioning=posterior_conditioning,
+        posterior_points_source=posterior_points_source_from_checkpoint(checkpoint),
     ).to(device)
     _load_checkpoint(model, checkpoint, weights=args.weights)
     model.eval()
@@ -239,6 +245,9 @@ def export_predictions(args: argparse.Namespace) -> dict[str, Any]:
         )
         contact_backbone = GraspGeneratorModel(
             posterior_conditioning=contact_posterior_conditioning,
+            posterior_points_source=posterior_points_source_from_checkpoint(
+                contact_backbone_checkpoint
+            ),
         ).to(device)
         _load_checkpoint(
             contact_backbone,
