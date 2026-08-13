@@ -98,8 +98,7 @@ def render_anygrasp_scene(
 
     mesh_material = _mesh_material()
     for index, gripper in enumerate(grippers):
-        if hasattr(gripper, "compute_vertex_normals"):
-            gripper.compute_vertex_normals()
+        gripper.compute_vertex_normals()
         scene.scene.add_geometry(f"grasp_{index}", gripper, mesh_material)
 
     bounds = _combined_bounds([cloud_vis, *grippers])

@@ -112,7 +112,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-grad-norm", type=float, default=0.75)
     parser.add_argument("--entropy-coef", type=float, default=0.001)
     parser.add_argument("--residual-anchor-coef", type=float, default=0.001)
-    parser.add_argument("--hidden-size", type=int, nargs="+", default=(64, 64))
+    parser.add_argument(
+        "--hidden-size",
+        type=int,
+        nargs=2,
+        default=(256, 64),
+        metavar=("FUSION_HIDDEN", "FUSION_OUTPUT"),
+    )
     parser.add_argument(
         "--output-root",
         type=Path,
@@ -261,7 +267,7 @@ def train(args: argparse.Namespace, context: DistributedContext) -> None:
                 np.asarray(rollout["actions"], dtype=np.float32),
                 np.asarray(rollout["log_probs"], dtype=np.float32),
                 np.asarray(rollout["rewards"], dtype=np.float32),
-                np.ones(len(rollout["rewards"]), dtype=np.float32),
+                np.asarray(rollout["dones"], dtype=np.float32),
                 np.asarray(rollout["values"], dtype=np.float32),
                 gamma=trainer.config.gamma,
                 gae_lambda=trainer.config.gae_lambda,
@@ -344,6 +350,8 @@ def collect_rollout(
         "log_probs": [],
         "values": [],
         "rewards": [],
+        "dones": [],
+        "episode_returns": [],
         "successes": [],
         "failures": [],
         "reward_terms": [],
@@ -360,14 +368,22 @@ def collect_rollout(
             if rollout["action_names"] is None:
                 rollout["action_names"] = list(env.action_transform.action_names)
             observation, _ = env.reset(seed=args.seed + global_episode)
-            output = trainer.act(observation)
-            action = output.action.squeeze(0).cpu().numpy()
-            _, reward, _, _, info = env.step(action)
-            rollout["observations"].append(observation)
-            rollout["actions"].append(action)
-            rollout["log_probs"].append(float(output.log_prob.squeeze(0).cpu()))
-            rollout["values"].append(float(output.value.squeeze(0).cpu()))
-            rollout["rewards"].append(float(reward))
+            done = False
+            episode_return = 0.0
+            while not done:
+                output = trainer.act(observation)
+                action = output.action.squeeze(0).cpu().numpy()
+                next_observation, reward, terminated, truncated, info = env.step(action)
+                done = bool(terminated or truncated)
+                rollout["observations"].append(observation)
+                rollout["actions"].append(action)
+                rollout["log_probs"].append(float(output.log_prob.squeeze(0).cpu()))
+                rollout["values"].append(float(output.value.squeeze(0).cpu()))
+                rollout["rewards"].append(float(reward))
+                rollout["dones"].append(done)
+                episode_return += float(reward)
+                observation = next_observation
+            rollout["episode_returns"].append(episode_return)
             rollout["successes"].append(bool(info["success"]))
             rollout["failures"].append(info.get("failure"))
             rollout["reward_terms"].append(info["reward_terms"])
@@ -429,6 +445,8 @@ def merge_rollouts(parts: list[dict]) -> dict:
         "log_probs",
         "values",
         "rewards",
+        "dones",
+        "episode_returns",
         "successes",
         "failures",
         "reward_terms",
@@ -461,9 +479,10 @@ def rollout_metrics(
     return {
         "update": update,
         "episodes": len(rollout["successes"]),
+        "transitions": len(rollout["rewards"]),
         "world_size": world_size,
         "episodes_per_rank": rollout["episodes_per_rank"],
-        "mean_reward": float(np.mean(rollout["rewards"])),
+        "mean_reward": float(np.mean(rollout["episode_returns"])),
         "success_rate": float(np.mean(rollout["successes"])),
         "action_abs_mean": np.mean(np.abs(actions), axis=0).astype(float).tolist(),
         "action_mean": np.mean(actions, axis=0).astype(float).tolist(),
@@ -480,7 +499,8 @@ def rollout_metrics(
         "retarget_fit_error": _mean_dicts(rollout["retarget_errors"]),
         "failure_counts": _counts(rollout["failures"]),
         "elapsed_s": elapsed_s,
-        "episodes_per_second": len(rollout["rewards"]) / elapsed_s,
+        "episodes_per_second": len(rollout["successes"]) / elapsed_s,
+        "transitions_per_second": len(rollout["rewards"]) / elapsed_s,
         "metrics": ppo_metrics,
     }
 
@@ -507,9 +527,12 @@ def make_episode_env(
 ):
     hand_adapter = get_hand_adapter(args.hand_type)
     execution_config = FreeHandExecutionConfig(lift_height_m=0.10)
+    rl_refine_steps = 6
+    rl_close_steps = 10
+    control_steps_per_action = 4
     max_episode_steps = (
-        execution_config.placement_steps
-        + execution_config.close_steps
+        execution_config.generator_steps
+        + (rl_refine_steps + rl_close_steps) * control_steps_per_action
         + execution_config.settle_steps
         + execution_config.lift_steps
         + 10
@@ -551,7 +574,9 @@ def make_episode_env(
         scene_points_fn=scene_points_fn,
         generator_runtime=runtime,
         execution_config=execution_config,
-        use_ycb_collision_geometry=dataset == "ycb",
+        refine_steps=rl_refine_steps,
+        close_steps=rl_close_steps,
+        control_steps_per_action=control_steps_per_action,
     )
 
 
@@ -583,13 +608,22 @@ def build_rl_contract(
             "dataset": getattr(args, "dataset", "dexgraspnet"),
             "env_id": args.env_id,
             "control_mode": "pd_joint_pos",
-            "execution_mode": "one_step_virtual_contact_correction_then_free_hand_execution",
+            "execution_mode": "policy_refine_close_then_fixed_settle_lift",
             "camera_names": ["base_camera", "side_camera"],
             "lift_height_m": env.execution_config.lift_height_m,
             "executor": asdict(env.execution_config),
-            "virtual_geometry": env.virtual_evaluator.contract(),
             "observation": env.contract()["observation"],
-            "policy_encoder": {"type": "finger_conditioned_contact_pooling"},
+            "policy_encoder": {
+                "type": "three_branch_small_pointnet",
+                "point_source": "generator_sa2_centers",
+                "point_frame": "generated_robot_palm",
+                "point_count": 64,
+                "object_feature_dim": 32,
+                "prior_feature_dim": 32,
+                "hand_feature_dim": 64,
+                "pooling": ["max", "mean"],
+                "fusion_dims": [128, 256, 64],
+            },
             "sim_backend": _canonical_backend(getattr(args, "sim_backend", None)),
             "render_backend": _canonical_backend(
                 getattr(args, "render_backend", None)

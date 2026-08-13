@@ -171,7 +171,7 @@ def make_rollout_batch(
 
 
 class PPOTrainer:
-    """PPO update glue for the terminal macro-action environment."""
+    """PPO update glue for sequential free-hand refinement rollouts."""
 
     def __init__(
         self,

@@ -59,6 +59,7 @@ def posterior_points_source_from_checkpoint(checkpoint: dict) -> str:
 class GraspGeneratorOutput:
     latent: torch.Tensor
     condition_feature: torch.Tensor
+    partial_sa2_points: torch.Tensor
     full_feature: torch.Tensor
     posterior_mu: torch.Tensor
     posterior_logvar: torch.Tensor
@@ -171,6 +172,7 @@ class GraspGeneratorModel(nn.Module):
         return GraspGeneratorOutput(
             latent=posterior.latent,
             condition_feature=partial_encoded.latent_input,
+            partial_sa2_points=partial_encoded.sa2_points,
             full_feature=posterior_encoded.latent_input,
             posterior_mu=posterior.mu,
             posterior_logvar=posterior.logvar,
@@ -219,6 +221,7 @@ class GraspGeneratorModel(nn.Module):
         return GraspGeneratorOutput(
             latent=latent,
             condition_feature=partial_encoded.latent_input,
+            partial_sa2_points=partial_encoded.sa2_points,
             full_feature=empty,
             posterior_mu=empty,
             posterior_logvar=empty,
@@ -273,6 +276,7 @@ class GraspGeneratorModel(nn.Module):
         return GraspGeneratorOutput(
             latent=posterior.latent,
             condition_feature=partial_encoded.latent_input,
+            partial_sa2_points=partial_encoded.sa2_points,
             full_feature=posterior_encoded.latent_input,
             posterior_mu=posterior.mu,
             posterior_logvar=posterior.logvar,

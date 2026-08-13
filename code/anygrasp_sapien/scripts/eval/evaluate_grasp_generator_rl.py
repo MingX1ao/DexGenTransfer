@@ -6,10 +6,6 @@ from pathlib import Path
 import sys
 import time
 
-import numpy as np
-import torch
-
-
 PACKAGE_PARENT = Path(__file__).resolve().parents[3]
 if str(PACKAGE_PARENT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_PARENT))
@@ -104,6 +100,12 @@ def main() -> None:
         contract["action_dim"],
         config=ResidualPolicyConfig(
             hidden_sizes=tuple(policy_config["hidden_sizes"]),
+            point_hidden_size=int(policy_config.get("point_hidden_size", 16)),
+            point_feature_size=int(policy_config.get("point_feature_size", 32)),
+            prior_hidden_size=int(policy_config.get("prior_hidden_size", 64)),
+            prior_feature_size=int(policy_config.get("prior_feature_size", 32)),
+            hand_hidden_size=int(policy_config.get("hand_hidden_size", 64)),
+            hand_feature_size=int(policy_config.get("hand_feature_size", 64)),
             initial_log_std=float(policy_config["initial_log_std"]),
             min_log_std=float(policy_config["min_log_std"]),
             max_log_std=float(policy_config["max_log_std"]),
@@ -125,9 +127,14 @@ def main() -> None:
         try:
             started_at = time.perf_counter()
             observation, _ = env.reset(seed=args.seed + episode)
-            output = trainer.act(observation, deterministic=True)
-            action = output.action.squeeze(0).cpu().numpy()
-            _, reward, _, _, info = env.step(action)
+            actions = []
+            done = False
+            while not done:
+                output = trainer.act(observation, deterministic=True)
+                action = output.action.squeeze(0).cpu().numpy()
+                observation, reward, terminated, truncated, info = env.step(action)
+                actions.append(action.astype(float).tolist())
+                done = bool(terminated or truncated)
             execution = info["execution"]
             rows.append(
                 {
@@ -174,7 +181,7 @@ def main() -> None:
                         name: float(value)
                         for name, value in env._generated.retarget_fit_error.items()
                     },
-                    "action": action.astype(float).tolist(),
+                    "actions": actions,
                 }
             )
         finally:

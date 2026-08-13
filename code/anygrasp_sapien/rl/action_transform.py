@@ -26,16 +26,16 @@ class RobotHandTarget:
 
 @dataclass(frozen=True)
 class RobotResidualLimits:
-    wrist_translation_m: float = 0.02
-    wrist_rotation_rad: float = float(np.deg2rad(10.0))
-    joint_range_fraction: float = 0.50
+    wrist_translation_m: float = 0.003
+    wrist_rotation_rad: float = float(np.deg2rad(2.0))
+    joint_range_fraction: float = 0.03
     palm_offset_from_hand_root_m: float = 0.029
 
 
 class RobotResidualTransform:
-    """Wrist-local pose correction and per-finger joint synergies."""
+    """Incremental wrist-local pose and per-joint target correction."""
 
-    schema_version = 6
+    schema_version = 8
 
     def __init__(
         self,
@@ -60,7 +60,7 @@ class RobotResidualTransform:
             "schema_version": self.schema_version,
             "action_distribution": "tanh_squashed_diagonal_gaussian",
             "action_range": [-1.0, 1.0],
-    "representation": "wrist_pose_and_per_joint_residuals",
+            "representation": "incremental_wrist_pose_and_per_joint_residuals",
             "action_names": list(self.action_names),
             "wrist_translation_scale_m": float(self.limits.wrist_translation_m),
             "wrist_rotation_scale_rad": float(self.limits.wrist_rotation_rad),

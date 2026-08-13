@@ -3,13 +3,19 @@ from anygrasp_sapien.rl.action_transform import (
     RobotResidualLimits,
     RobotResidualTransform,
 )
+from anygrasp_sapien.control.free_hand_execute import ContactConfig
 from anygrasp_sapien.rl.observation import GraspRlObservation, ObservationPacker
 from anygrasp_sapien.rl.virtual_geometry import (
     VirtualContactEvaluator,
     VirtualGeometryConfig,
     VirtualGeometryResult,
 )
-from anygrasp_sapien.rl.reward import GraspReward, RewardConfig, compute_reward
+from anygrasp_sapien.rl.reward import (
+    GraspReward,
+    RewardConfig,
+    compute_terminal_reward,
+    compute_transition_reward,
+)
 from anygrasp_sapien.rl.policy import (
     PolicyOutput,
     SquashedNormal,
@@ -50,10 +56,12 @@ __all__ = [
     "VirtualGeometryConfig",
     "VirtualGeometryResult",
     "RewardConfig",
+    "ContactConfig",
     "RobotHandTarget",
     "RobotResidualLimits",
     "RobotResidualTransform",
-    "compute_reward",
+    "compute_terminal_reward",
+    "compute_transition_reward",
     "CHECKPOINT_SCHEMA_VERSION",
     "CheckpointContractError",
     "DistributedContext",

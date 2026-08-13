@@ -9,6 +9,7 @@ from torch import nn
 @dataclass(frozen=True)
 class GraspEncoderOutput:
     point_features: torch.Tensor
+    sa2_points: torch.Tensor
     global_feature: torch.Tensor
     latent_input: torch.Tensor
 
@@ -43,6 +44,7 @@ class PointNetPlusPlusPointEncoder(nn.Module):
         hierarchy = self.encoder.encode_hierarchy(points)
         return GraspEncoderOutput(
             point_features=hierarchy.sa1_features,
+            sa2_points=hierarchy.sa2_points,
             global_feature=hierarchy.global_feature,
             latent_input=hierarchy.global_feature,
         )
@@ -74,6 +76,7 @@ class GraspEncoder(nn.Module):
         latent_input = self.latent_projection(point_output.global_feature)
         return GraspEncoderOutput(
             point_features=point_output.point_features,
+            sa2_points=point_output.sa2_points,
             global_feature=point_output.global_feature,
             latent_input=latent_input,
         )

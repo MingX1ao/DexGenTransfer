@@ -31,6 +31,7 @@ from anygrasp_sapien.rl.checkpoint import (
     runtime_compatibility_contract,
 )
 from anygrasp_sapien.rl.grasp_generator_env import GraspGeneratorEnv
+from anygrasp_sapien.rl.action_transform import RobotHandTarget
 from anygrasp_sapien.rl.ppo import PPOTrainer
 from anygrasp_sapien.rl.policy import ResidualActorCritic, ResidualPolicyConfig
 from anygrasp_sapien.rl.reward import RewardConfig
@@ -131,14 +132,17 @@ def main() -> None:
         settle_steps=args.settle_steps,
         lift_steps=args.lift_steps,
     )
-    max_episode_steps = sum(
-        (
-            execution_config.placement_steps,
-            execution_config.close_steps,
-            execution_config.settle_steps,
-            execution_config.lift_steps,
-            10,
-        )
+    rl_refine_steps = 6
+    rl_close_steps = 10
+    control_steps_per_action = 4
+    # Keep the simulator horizon identical to the RL rollout horizon used by
+    # train_grasp_generator_rl.py.
+    max_episode_steps = (
+        execution_config.generator_steps
+        + (rl_refine_steps + rl_close_steps) * control_steps_per_action
+        + execution_config.settle_steps
+        + execution_config.lift_steps
+        + 10
     )
     simulation_env = make_grasping_env(
         args.env_id,
@@ -202,6 +206,9 @@ def main() -> None:
             lift_success_threshold_m=execution_config.lift_success_threshold_m
         ),
         camera_names=tuple(args.video_cameras),
+        refine_steps=rl_refine_steps,
+        close_steps=rl_close_steps,
+        control_steps_per_action=control_steps_per_action,
     )
     try:
         started_at = time.perf_counter()
@@ -210,27 +217,71 @@ def main() -> None:
             _contract_args(args), env, runtime, hand_adapter, (args.object_code,)
         )
         trainer, checkpoint_payload = _load_policy(args, env, observation, contract)
-        policy_output = trainer.act(observation, deterministic=True)
-        policy_action = policy_output.action.squeeze(0).cpu().numpy()
-        action = (
-            policy_action
-            if args.action is None
-            else np.asarray(args.action, dtype=np.float32)
-        )
-        if action.shape != env.action_space.shape:
-            raise ValueError(
-                f"action has shape {action.shape}, expected {env.action_space.shape}"
+        policy_actions = []
+        executed_actions = []
+        close_final_target = None
+        close_final_policy_action = None
+        close_final_action = None
+        close_final_step = None
+        close_final_policy_value = None
+        close_final_policy_log_prob = None
+        done = False
+        while not done:
+            rl_step = int(env._rl_step)
+            policy_output = trainer.act(observation, deterministic=True)
+            policy_action = policy_output.action.squeeze(0).cpu().numpy()
+            action = (
+                policy_action
+                if args.action is None
+                else np.asarray(args.action, dtype=np.float32)
             )
-        corrected = env.action_transform.apply(env._baseline_target, action)
-        _, reward, _, _, info = env.step(action)
+            if action.shape != env.action_space.shape:
+                raise ValueError(
+                    f"action has shape {action.shape}, expected {env.action_space.shape}"
+                )
+            current_translation, current_orientation, current_joints = (
+                env._controller.current_target()
+            )
+            current_target = RobotHandTarget(
+                root_translation=current_translation,
+                root_orientation=current_orientation,
+                joints=current_joints,
+                joint_names=env.action_transform.joint_names,
+            )
+            corrected = env.action_transform.apply(current_target, action)
+            observation, reward, terminated, truncated, info = env.step(action)
+            # The exported RL hand represents the end of the final close
+            # action, before the policy-controlled lift phase begins.
+            if rl_step == env.refine_steps + env.close_steps - 1:
+                final_translation, final_orientation, final_joints = (
+                    env._controller.current_target()
+                )
+                close_final_target = RobotHandTarget(
+                    root_translation=final_translation,
+                    root_orientation=final_orientation,
+                    joints=final_joints,
+                    joint_names=env.action_transform.joint_names,
+                )
+                close_final_policy_action = policy_action.copy()
+                close_final_action = action.copy()
+                close_final_step = rl_step
+                close_final_policy_value = float(policy_output.value.squeeze(0).cpu())
+                close_final_policy_log_prob = float(
+                    policy_output.log_prob.squeeze(0).cpu()
+                )
+            policy_actions.append(policy_action.astype(float).tolist())
+            executed_actions.append(action.astype(float).tolist())
+            done = bool(terminated or truncated)
         elapsed_s = time.perf_counter() - started_at
         _write_outputs(
             args=args,
             env=env,
             planning=planning,
-            corrected=corrected,
+            corrected=(close_final_target if close_final_target is not None else corrected),
             action=action,
             policy_action=policy_action,
+            policy_actions=policy_actions,
+            executed_actions=executed_actions,
             policy_output=policy_output,
             checkpoint_payload=checkpoint_payload,
             contract=contract,
@@ -241,6 +292,22 @@ def main() -> None:
             robodex_root=robodex_root,
             execution_config=execution_config,
             max_episode_steps=max_episode_steps,
+            exported_stage=("close_final" if close_final_target is not None else "last_available"),
+            exported_step=(close_final_step if close_final_step is not None else int(env._rl_step) - 1),
+            exported_policy_action=(
+                close_final_policy_action if close_final_policy_action is not None else policy_action
+            ),
+            exported_action=(close_final_action if close_final_action is not None else action),
+            exported_policy_value=(
+                close_final_policy_value
+                if close_final_policy_value is not None
+                else float(policy_output.value.squeeze(0).cpu())
+            ),
+            exported_policy_log_prob=(
+                close_final_policy_log_prob
+                if close_final_policy_log_prob is not None
+                else float(policy_output.log_prob.squeeze(0).cpu())
+            ),
         )
         print(f"saved {args.output_dir}")
     finally:
@@ -256,6 +323,12 @@ def _load_policy(args, env, observation, contract):
         env.action_space.shape[0],
         config=ResidualPolicyConfig(
             hidden_sizes=tuple(policy_config["hidden_sizes"]),
+            point_hidden_size=int(policy_config.get("point_hidden_size", 16)),
+            point_feature_size=int(policy_config.get("point_feature_size", 32)),
+            prior_hidden_size=int(policy_config.get("prior_hidden_size", 64)),
+            prior_feature_size=int(policy_config.get("prior_feature_size", 32)),
+            hand_hidden_size=int(policy_config.get("hand_hidden_size", 64)),
+            hand_feature_size=int(policy_config.get("hand_feature_size", 64)),
             initial_log_std=float(policy_config["initial_log_std"]),
             min_log_std=float(policy_config["min_log_std"]),
             max_log_std=float(policy_config["max_log_std"]),
@@ -280,6 +353,8 @@ def _write_outputs(
     corrected,
     action,
     policy_action,
+    policy_actions,
+    executed_actions,
     policy_output,
     checkpoint_payload,
     contract,
@@ -290,6 +365,12 @@ def _write_outputs(
     robodex_root,
     execution_config,
     max_episode_steps,
+    exported_stage,
+    exported_step,
+    exported_policy_action,
+    exported_action,
+    exported_policy_value,
+    exported_policy_log_prob,
 ) -> None:
     output_dir = args.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -303,7 +384,9 @@ def _write_outputs(
     policy_frame = frames["side_camera"]
     summary = {
         "status": "success" if info["success"] else "failed_grasp",
-        "execution_mode": "free_hand_place_close_settle_root_lift",
+        "execution_mode": "policy_refine_close_then_fixed_settle_lift",
+        "exported_hand_stage": exported_stage,
+        "exported_hand_rl_step": int(exported_step),
         "env_id": args.env_id,
         "robot_uid": env.generator_runtime.hand_adapter.robodex_free_hand_uid,
         "hand_type": args.hand_type,
@@ -315,10 +398,12 @@ def _write_outputs(
         "checkpoint_step": int(checkpoint_payload.get("step", 0)),
         "checkpoint_update": int(checkpoint_payload.get("update", 0)),
         "action_source": "deterministic_actor_mean" if args.action is None else "cli_override",
-        "policy_action": policy_action.astype(float).tolist(),
-        "executed_action": action.astype(float).tolist(),
-        "policy_value": float(policy_output.value.squeeze(0).cpu()),
-        "policy_log_prob": float(policy_output.log_prob.squeeze(0).cpu()),
+        "policy_action": exported_policy_action.astype(float).tolist(),
+        "executed_action": exported_action.astype(float).tolist(),
+        "policy_actions": policy_actions,
+        "executed_actions": executed_actions,
+        "policy_value": exported_policy_value,
+        "policy_log_prob": exported_policy_log_prob,
         "contract": contract,
         "generator_frame": "robodex_world_z_up",
         "pointcloud_source_frame": "robodex_world_z_up",
@@ -358,7 +443,6 @@ def _write_outputs(
             "robot_joints": corrected.joints.astype(float).tolist(),
             "robot_joint_names": list(corrected.joint_names),
         },
-        "virtual_geometry": info["virtual_geometry"],
         "reset_info": _json_compatible(reset_info),
         "reward": float(reward),
         "reward_terms": info["reward_terms"],

@@ -52,6 +52,7 @@ class GeneratorRuntimeOutput:
     contact_scores: np.ndarray | None
     object_center: np.ndarray
     condition_feature: np.ndarray
+    partial_sa2_points_world: np.ndarray
     prior_mu: np.ndarray
     prior_logvar: np.ndarray
     normalized_mano_grasp: np.ndarray
@@ -251,8 +252,12 @@ class GeneratorRuntime:
         wrist, mano_orient, mano_hand_pose = _denormalize_prediction(
             prediction, target_normalizer=self.target_normalizer
         )
+        partial_sa2_points_world = self.generator_normalizer.denormalize_points(
+            prediction.partial_sa2_points[0].detach().cpu().numpy()
+        ).astype(np.float32)
         if self.generator_translation == "object_partial_bbox":
             wrist = wrist + object_center
+            partial_sa2_points_world = partial_sa2_points_world + object_center[None, :]
 
         contact_raw = None
         contact_scores = None
@@ -321,6 +326,7 @@ class GeneratorRuntime:
             .cpu()
             .numpy()
             .astype(np.float32),
+            partial_sa2_points_world=partial_sa2_points_world,
             prior_mu=prediction.prior_mu[0].detach().cpu().numpy().astype(np.float32),
             prior_logvar=prediction.prior_logvar[0]
             .detach()
@@ -648,8 +654,6 @@ def _require_world_contract(checkpoint: dict[str, Any], role: str) -> None:
     if frame != "robodex_world_z_up":
         raise ValueError(f"{role} checkpoint is not world-frame compatible: {frame!r}")
     view = checkpoint.get("pointcloud_view")
-    if view is None and isinstance(checkpoint.get("args"), dict):
-        view = checkpoint["args"].get("rollout_view")
     if view != "fused":
         raise ValueError(f"{role} checkpoint is not fused-view compatible: {view!r}")
 

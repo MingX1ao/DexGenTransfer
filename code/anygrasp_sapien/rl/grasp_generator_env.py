@@ -1,16 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 import gymnasium as gym
 import numpy as np
 from gymnasium.error import ResetNeeded
+from scipy.spatial.transform import Rotation
 
 from anygrasp_sapien.control.free_hand_execute import (
+    ContactConfig,
     FreeHandExecutionConfig,
-    execute_free_hand_grasp,
+    SequentialFreeHandExecutor,
     free_hand_joint_limits,
 )
 from anygrasp_sapien.rl.action_transform import (
@@ -19,12 +20,10 @@ from anygrasp_sapien.rl.action_transform import (
     RobotResidualTransform,
 )
 from anygrasp_sapien.rl.observation import GraspRlObservation, ObservationPacker
-from anygrasp_sapien.rl.reward import RewardConfig, compute_reward
-from anygrasp_sapien.rl.virtual_geometry import VirtualContactEvaluator
-from anygrasp_sapien.rl.ycb_collision_geometry import (
-    current_object_pose_world,
-    current_ycb_model_id,
-    load_ycb_collision_geometry,
+from anygrasp_sapien.rl.reward import (
+    RewardConfig,
+    compute_terminal_reward,
+    compute_transition_reward,
 )
 
 
@@ -36,28 +35,34 @@ class GraspGeneratorEnv(gym.Env):
         self,
         *,
         simulation_env: gym.Env,
-        scene_points_fn: Callable[[gym.Env, Any], np.ndarray],
+        scene_points_fn,
         generator_runtime: Any,
         action_transform: RobotResidualTransform,
-        virtual_evaluator: VirtualContactEvaluator,
-        executor: Callable[..., Any],
         camera_names: tuple[str, ...] = (),
         execution_config: FreeHandExecutionConfig | None = None,
         reward_config: RewardConfig | None = None,
-        use_ycb_collision_geometry: bool = False,
+        refine_steps: int = 6,
+        close_steps: int = 10,
+        control_steps_per_action: int = 4,
     ) -> None:
         self.simulation_env = simulation_env
         self.scene_points_fn = scene_points_fn
         self.generator_runtime = generator_runtime
         self.action_transform = action_transform
-        self.virtual_evaluator = virtual_evaluator
-        self.executor = executor
         self.camera_names = list(camera_names)
         self.execution_config = execution_config or FreeHandExecutionConfig(
             lift_height_m=0.10
         )
         self.reward_config = reward_config or RewardConfig()
-        self.use_ycb_collision_geometry = bool(use_ycb_collision_geometry)
+        self.refine_steps = int(refine_steps)
+        self.close_steps = int(close_steps)
+        self.control_steps_per_action = int(control_steps_per_action)
+        if min(
+            self.refine_steps,
+            self.close_steps,
+            self.control_steps_per_action,
+        ) <= 0:
+            raise ValueError("sequential step counts must be positive")
         self.observation_packer = ObservationPacker(action_transform.joint_names)
         self.action_space = gym.spaces.Box(
             -1.0, 1.0, shape=(action_transform.action_size,), dtype=np.float32
@@ -69,10 +74,10 @@ class GraspGeneratorEnv(gym.Env):
         self._generated = None
         self._baseline_target = None
         self._observation = None
-        self._baseline_geometry = None
-        self._object_collision_geometry = None
-        self._object_pose_world = None
         self._episode_done = True
+        self._rl_step = 0
+        self._controller = None
+        self._previous_action = np.zeros(self.action_space.shape, dtype=np.float32)
 
     @classmethod
     def from_runtime(
@@ -95,10 +100,6 @@ class GraspGeneratorEnv(gym.Env):
             scene_points_fn=scene_points_fn,
             generator_runtime=generator_runtime,
             action_transform=action_transform,
-            virtual_evaluator=VirtualContactEvaluator(
-                generator_runtime.robot_model
-            ),
-            executor=execute_free_hand_grasp,
             **kwargs,
         )
 
@@ -117,22 +118,26 @@ class GraspGeneratorEnv(gym.Env):
             joints=self._generated.robot_joints,
             joint_names=tuple(self._generated.robot_joint_names),
         )
-        if self.use_ycb_collision_geometry:
-            self._object_collision_geometry = load_ycb_collision_geometry(
-                current_ycb_model_id(self.simulation_env)
-            )
-            self._object_pose_world = current_object_pose_world(self.simulation_env)
-        self._baseline_geometry = self.virtual_evaluator.evaluate(
-            self._baseline_target,
-            object_points=self._generated.object_points,
-            collision_geometry=self._object_collision_geometry,
-            object_pose_world=self._object_pose_world,
+        self._controller = SequentialFreeHandExecutor(
+            self.simulation_env,
+            initial_hand_trans_world=self._baseline_target.root_translation,
+            initial_hand_global_orient_world=self._baseline_target.root_orientation,
+            initial_hand_joints=self._baseline_target.joints,
+            initial_hand_joint_names=self._baseline_target.joint_names,
+            camera_names=self.camera_names,
+            config=self.execution_config,
+            contact_config=ContactConfig(),
         )
+        self._rl_step = 0
+        self._previous_action.fill(0.0)
         packed = self.observation_packer.pack(
             _runtime_observation(
                 self._generated,
                 self.action_transform,
-                self._baseline_geometry,
+                controller=self._controller,
+                rl_step=0,
+                refine_steps=self.refine_steps,
+                close_steps=self.close_steps,
             )
         )
         if packed.shape != self.observation_space.shape:
@@ -143,62 +148,107 @@ class GraspGeneratorEnv(gym.Env):
         self._observation = packed
         self._episode_done = False
         reset_info = dict(simulator_info)
-        reset_info["baseline_virtual_geometry"] = self._baseline_geometry.diagnostics()
         return packed.copy(), reset_info
 
     def step(self, action: np.ndarray):
         if self._episode_done:
-            raise ResetNeeded("reset must be called before each macro action")
+            raise ResetNeeded("reset must be called before starting a new episode")
 
         action = np.asarray(action, dtype=np.float32)
         invalid_reason = _invalid_action_reason(action, self.action_space)
         if invalid_reason is not None:
+            self._episode_done = True
             execution = _failed_execution("invalid_action")
-            corrected_geometry = None
-        else:
-            corrected = self.action_transform.apply(self._baseline_target, action)
-            corrected_geometry = self.virtual_evaluator.evaluate(
-                corrected,
-                object_points=self._generated.object_points,
-                collision_geometry=self._object_collision_geometry,
-                object_pose_world=self._object_pose_world,
-            )
-            execution = self.executor(
-                self.simulation_env,
-                refined_hand_trans_world=corrected.root_translation,
-                refined_hand_global_orient_world=corrected.root_orientation,
-                refined_hand_joints=corrected.joints,
-                refined_hand_joint_names=list(corrected.joint_names),
-                object_center_world=self._generated.object_center,
-                camera_names=self.camera_names,
-                config=self.execution_config,
-            )
-        reward = compute_reward(
-            execution,
-            action=(
-                action
-                if invalid_reason is None
-                else np.zeros(self.action_space.shape, dtype=np.float32)
+            return self._observation.copy(), -1.0, True, False, {
+                "success": False,
+                "failure": "invalid_action",
+                "reward_terms": {"invalid_action": -1.0},
+                "execution": execution,
+                "invalid_action_reason": invalid_reason,
+            }
+        assert self._controller is not None
+        current_translation, current_orientation, current_joints = (
+            self._controller.current_target()
+        )
+        current_target = RobotHandTarget(
+            root_translation=current_translation,
+            root_orientation=current_orientation,
+            joints=current_joints,
+            joint_names=self.action_transform.joint_names,
+        )
+        phase = "refine" if self._rl_step < self.refine_steps else "close"
+        executed_action = action.copy()
+        if phase == "close":
+            executed_action[:6] = 0.0
+            for index, name in enumerate(self.action_transform.joint_names, start=6):
+                if name.endswith(("_FE", "_IP", "_PIP", "_DIP", "_CMC")):
+                    executed_action[index] = max(0.0, executed_action[index])
+                else:
+                    executed_action[index] *= 0.25
+        corrected = self.action_transform.apply(current_target, executed_action)
+        previous_contact = self._controller.contact_state
+        previous_object_position = self._controller.object_positions[-1].copy()
+        sim_terminated = self._controller.step_target(
+            root_translation=corrected.root_translation,
+            root_orientation=corrected.root_orientation,
+            joints=corrected.joints,
+            control_steps=self.control_steps_per_action,
+            phase=phase,
+        )
+        self._rl_step += 1
+        contact = self._controller.contact_state
+        transition_reward, transition_terms = compute_transition_reward(
+            phase=phase,
+            action=executed_action,
+            previous_action=self._previous_action,
+            previous_contact=previous_contact,
+            contact=contact,
+            object_displacement_m=float(
+                np.linalg.norm(
+                    self._controller.object_positions[-1] - previous_object_position
+                )
             ),
-            geometry=corrected_geometry,
+            closing_progress=float(
+                np.mean(corrected.joints - current_joints)
+            ),
             config=self.reward_config,
         )
+        self._previous_action = executed_action
+        terminal = sim_terminated or self._rl_step >= self.refine_steps + self.close_steps
+        if not terminal:
+            self._observation = self.observation_packer.pack(
+                _runtime_observation(
+                    self._generated,
+                    self.action_transform,
+                    controller=self._controller,
+                    rl_step=self._rl_step,
+                    refine_steps=self.refine_steps,
+                    close_steps=self.close_steps,
+                )
+            )
+            return self._observation.copy(), transition_reward, False, False, {
+                "success": False,
+                "failure": None,
+                "reward_terms": transition_terms,
+                "phase": phase,
+            }
+        execution = self._controller.finish_with_fixed_lift()
+        terminal_reward = compute_terminal_reward(execution, config=self.reward_config)
+        reward_terms = {**transition_terms, **terminal_reward.terms}
         info = {
-            "success": reward.success,
-            "failure": reward.failure,
-            "reward_terms": reward.terms,
+            "success": terminal_reward.success,
+            "failure": terminal_reward.failure,
+            "reward_terms": reward_terms,
             "execution": execution,
-            "virtual_geometry": {
-                "baseline": self._baseline_geometry.diagnostics(),
-                "corrected": (
-                    None if corrected_geometry is None else corrected_geometry.diagnostics()
-                ),
-            },
         }
-        if invalid_reason is not None:
-            info["invalid_action_reason"] = invalid_reason
         self._episode_done = True
-        return self._observation.copy(), reward.total, True, False, info
+        return (
+            self._observation.copy(),
+            transition_reward + terminal_reward.total,
+            True,
+            False,
+            info,
+        )
 
     def render(self):
         return self.simulation_env.render()
@@ -209,7 +259,6 @@ class GraspGeneratorEnv(gym.Env):
         runtime_observation = _runtime_observation(
             self._generated,
             self.action_transform,
-            self._baseline_geometry,
         )
         return {
             "observation_dim": int(self.observation_space.shape[0]),
@@ -217,47 +266,17 @@ class GraspGeneratorEnv(gym.Env):
             "observation": self.observation_packer.contract(runtime_observation),
             "action": self.action_transform.contract(),
             "execution": {
-                "mode": "one_step_virtual_contact_correction_then_free_hand_execution",
+                "mode": "policy_refine_close_then_fixed_settle_lift",
+                "refine_steps": self.refine_steps,
+                "rl_close_steps": self.close_steps,
+                "control_steps_per_action": self.control_steps_per_action,
                 "lift_height_m": float(self.execution_config.lift_height_m),
                 "placement_steps": int(self.execution_config.placement_steps),
                 "close_steps": int(self.execution_config.close_steps),
                 "settle_steps": int(self.execution_config.settle_steps),
                 "lift_steps": int(self.execution_config.lift_steps),
             },
-            "virtual_geometry": self.virtual_evaluator.contract(),
-            "object_geometry_source": (
-                "ycb_collision_asset_gpu_surface_samples"
-                if self.use_ycb_collision_geometry
-                else "generator_object_points"
-            ),
-            "object_geometry_surface_samples": (
-                self._object_collision_geometry.surface_sample_count
-                if self._object_collision_geometry is not None
-                else None
-            ),
-            "reward": {
-                "lift_success_threshold_m": float(
-                    self.reward_config.lift_success_threshold_m
-                ),
-                "success_reward": float(self.reward_config.success_reward),
-                "inner_contact_weight": float(
-                    self.reward_config.inner_contact_weight
-                ),
-                "inner_coverage_weight": float(
-                    self.reward_config.inner_coverage_weight
-                ),
-                "closure_weight": float(self.reward_config.closure_weight),
-                "undesired_contact_weight": float(
-                    self.reward_config.undesired_contact_weight
-                ),
-                "penetration_weight": float(self.reward_config.penetration_weight),
-                "penetration_dead_zone_m": float(
-                    self.reward_config.penetration_dead_zone_m
-                ),
-                "penetration_scale_m": float(
-                    self.reward_config.penetration_scale_m
-                ),
-            },
+            "reward": self.reward_config.__dict__,
         }
 
     def close(self) -> None:
@@ -267,13 +286,52 @@ class GraspGeneratorEnv(gym.Env):
 def _runtime_observation(
     generated: Any,
     action_transform: RobotResidualTransform,
-    geometry,
+    controller=None,
+    rl_step: int = 0,
+    refine_steps: int = 6,
+    close_steps: int = 10,
 ) -> GraspRlObservation:
+    if controller is None:
+        root_translation = generated.robot_trans
+        root_orientation = generated.robot_global_orient
+        robot_joints = generated.robot_joints
+    else:
+        root_translation, root_orientation, robot_joints = controller.current_target()
+    wrist_rotation = Rotation.from_rotvec(
+        np.asarray(root_orientation, dtype=np.float32).reshape(3)
+    ).as_matrix().astype(np.float32)
+    points_world = np.asarray(
+        generated.partial_sa2_points_world, dtype=np.float32
+    ).reshape(-1, 3)
+    palm_offset_root = np.asarray(
+        [0.0, 0.0, action_transform.limits.palm_offset_from_hand_root_m],
+        dtype=np.float32,
+    )
+    palm_position_world = (
+        np.asarray(root_translation, dtype=np.float32).reshape(3)
+        + wrist_rotation @ palm_offset_root
+    )
+    points_palm = (
+        points_world
+        - palm_position_world.reshape(1, 3)
+    ) @ wrist_rotation
     return GraspRlObservation(
+        object_points_palm=points_palm,
         prior_mu=generated.prior_mu,
-        wrist_translation=generated.robot_trans,
-        wrist_orientation=generated.robot_global_orient,
-        robot_joints=generated.robot_joints,
+        wrist_translation=root_translation,
+        wrist_orientation=root_orientation,
+        robot_joints=robot_joints,
+        phase=np.asarray(
+            [
+                float(rl_step < refine_steps),
+                float(rl_step >= refine_steps),
+            ],
+            dtype=np.float32,
+        ),
+        progress=np.asarray(
+            [rl_step / float(refine_steps + close_steps)],
+            dtype=np.float32,
+        ),
     )
 
 

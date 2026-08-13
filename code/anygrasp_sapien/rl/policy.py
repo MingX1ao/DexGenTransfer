@@ -9,14 +9,23 @@ from torch import nn
 from torch.distributions import Normal
 
 from anygrasp_sapien.rl.observation import (
+    OBJECT_POINT_COUNT,
+    OBJECT_POINT_DIM,
     PRIOR_LATENT_SIZE,
 )
 OBS_FIXED_SIZE = PRIOR_LATENT_SIZE + 3 + 3
+OBJECT_POINTS_SIZE = OBJECT_POINT_COUNT * OBJECT_POINT_DIM
 
 
 @dataclass(frozen=True)
 class ResidualPolicyConfig:
-    hidden_sizes: tuple[int, ...] = (64, 64)
+    hidden_sizes: tuple[int, ...] = (256, 64)
+    point_hidden_size: int = 16
+    point_feature_size: int = 32
+    prior_hidden_size: int = 64
+    prior_feature_size: int = 32
+    hand_hidden_size: int = 64
+    hand_feature_size: int = 64
     initial_log_std: float = -1.6
     min_log_std: float = -4.0
     max_log_std: float = 0.0
@@ -71,28 +80,84 @@ class ResidualActorCritic(nn.Module):
         self.observation_dim = int(observation_dim)
         self.action_dim = int(action_dim)
         self.config = ResidualPolicyConfig() if config is None else config
-        if self.observation_dim < OBS_FIXED_SIZE:
+        if self.observation_dim < OBJECT_POINTS_SIZE + OBS_FIXED_SIZE:
             raise ValueError("observation_dim is too small for the residual observation")
-        encoded_size = self.observation_dim
-        self.actor = _make_mlp(
-            encoded_size,
-            self.action_dim,
-            self.config.hidden_sizes,
-            output_std=0.01,
-            zero_output=True,
+        if self.config.point_hidden_size <= 0 or self.config.point_feature_size <= 0:
+            raise ValueError("point encoder dimensions must be positive")
+        if any(
+            size <= 0
+            for size in (
+                self.config.prior_hidden_size,
+                self.config.prior_feature_size,
+                self.config.hand_hidden_size,
+                self.config.hand_feature_size,
+            )
+        ):
+            raise ValueError("prior and hand encoder dimensions must be positive")
+        if tuple(self.config.hidden_sizes) != (256, 64):
+            raise ValueError("fusion hidden_sizes must be exactly (256, 64)")
+        hand_state_size = self.observation_dim - OBJECT_POINTS_SIZE - PRIOR_LATENT_SIZE
+        self.point_encoder = nn.Sequential(
+            nn.Linear(OBJECT_POINT_DIM, self.config.point_hidden_size),
+            nn.ReLU(inplace=True),
+            nn.Linear(self.config.point_hidden_size, self.config.point_feature_size),
+            nn.ReLU(inplace=True),
         )
-        self.critic = _make_mlp(
-            encoded_size,
-            1,
-            self.config.hidden_sizes,
-            output_std=1.0,
+        self.point_pool_projection = nn.Sequential(
+            nn.Linear(2 * self.config.point_feature_size, self.config.point_feature_size),
+            nn.ReLU(inplace=True),
         )
+        self.prior_encoder = nn.Sequential(
+            nn.Linear(PRIOR_LATENT_SIZE, self.config.prior_hidden_size),
+            nn.ReLU(inplace=True),
+            nn.Linear(self.config.prior_hidden_size, self.config.prior_feature_size),
+            nn.ReLU(inplace=True),
+        )
+        self.hand_encoder = nn.Sequential(
+            nn.Linear(hand_state_size, self.config.hand_hidden_size),
+            nn.ReLU(inplace=True),
+            nn.Linear(self.config.hand_hidden_size, self.config.hand_feature_size),
+            nn.ReLU(inplace=True),
+        )
+        fused_input_size = (
+            self.config.point_feature_size
+            + self.config.prior_feature_size
+            + self.config.hand_feature_size
+        )
+        self.fusion_encoder = _make_mlp(
+            fused_input_size,
+            self.config.hidden_sizes[-1],
+            self.config.hidden_sizes[:-1],
+            output_std=math.sqrt(2.0),
+        )
+        self.actor = nn.Linear(self.config.hidden_sizes[-1], self.action_dim)
+        self.critic = nn.Linear(self.config.hidden_sizes[-1], 1)
+        nn.init.zeros_(self.actor.weight)
+        nn.init.zeros_(self.actor.bias)
+        nn.init.orthogonal_(self.critic.weight, 1.0)
+        nn.init.zeros_(self.critic.bias)
         self.log_std = nn.Parameter(
             torch.full((self.action_dim,), float(self.config.initial_log_std))
         )
 
     def _encode(self, observation: torch.Tensor) -> torch.Tensor:
-        return observation
+        object_points = observation[:, :OBJECT_POINTS_SIZE].reshape(
+            -1, OBJECT_POINT_COUNT, OBJECT_POINT_DIM
+        )
+        point_features = self.point_encoder(object_points)
+        object_feature = self.point_pool_projection(
+            torch.cat(
+                [point_features.max(dim=1).values, point_features.mean(dim=1)],
+                dim=-1,
+            )
+        )
+        prior_start = OBJECT_POINTS_SIZE
+        prior_end = prior_start + PRIOR_LATENT_SIZE
+        prior_feature = self.prior_encoder(observation[:, prior_start:prior_end])
+        hand_feature = self.hand_encoder(observation[:, prior_end:])
+        return self.fusion_encoder(
+            torch.cat([object_feature, prior_feature, hand_feature], dim=-1)
+        )
 
     def forward(
         self, observation: torch.Tensor
