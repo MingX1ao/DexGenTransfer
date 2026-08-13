@@ -527,8 +527,8 @@ def make_episode_env(
 ):
     hand_adapter = get_hand_adapter(args.hand_type)
     execution_config = FreeHandExecutionConfig(lift_height_m=0.10)
-    rl_refine_steps = 6
-    rl_close_steps = 10
+    rl_refine_steps = 3
+    rl_close_steps = 5
     control_steps_per_action = 4
     max_episode_steps = (
         execution_config.generator_steps

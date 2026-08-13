@@ -26,9 +26,9 @@ class RobotHandTarget:
 
 @dataclass(frozen=True)
 class RobotResidualLimits:
-    wrist_translation_m: float = 0.003
-    wrist_rotation_rad: float = float(np.deg2rad(2.0))
-    joint_range_fraction: float = 0.03
+    wrist_translation_m: float = 0.006
+    wrist_rotation_rad: float = float(np.deg2rad(4.0))
+    joint_range_fraction: float = 0.06
     palm_offset_from_hand_root_m: float = 0.029
 
 

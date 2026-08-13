@@ -171,12 +171,20 @@ class SequentialFreeHandExecutor:
             self.agent.hand_joint_names,
             self.agent.controller,
         )
+        actual_translation, actual_orientation, actual_joints = self.current_target()
+        actual_root = _pose_matrix(actual_translation, actual_orientation)
+        actual_hand = _map_and_clamp_hand_joints(
+            actual_joints,
+            self.source_joint_names,
+            self.agent.hand_joint_names,
+            self.agent.controller,
+        )
         self.terminated = _run_root_hand_phase(
             self.env,
             name=phase,
-            start_root=self.current_root,
+            start_root=actual_root,
             target_root=target_root,
-            start_hand=self.current_hand,
+            start_hand=actual_hand,
             target_hand=target_hand,
             steps=control_steps,
             camera_names=self.camera_names,
