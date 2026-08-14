@@ -15,7 +15,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, DistributedSampler
 from tqdm import tqdm
 
-from grasp_generator.datasets import PackedDexGraspNetManoDataset, RoboDexWorldRolloutDataset
+from grasp_generator.datasets import RoboDexWorldRolloutDataset
 from grasp_generator.datasets.robodex_world_rollout_dataset import is_robodex_world_rollout_dataset
 from grasp_generator.models import (
     ContactMapHead,
@@ -23,7 +23,6 @@ from grasp_generator.models import (
     posterior_points_source_from_checkpoint,
 )
 from grasp_generator.scripts.train.train_grasp_generator import (
-    apply_partial_points_source,
     apply_point_translation_normalization,
 )
 
@@ -96,20 +95,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Point translation contract. auto follows the backbone checkpoint.",
     )
     parser.add_argument(
-        "--partial-points-source",
-        choices=("auto", "scene", "object", "segmentation_cache"),
-        default="auto",
-        help=(
-            "Input source for both the frozen backbone and contact head. "
-            "segmentation_cache reads offline points and their aligned contact targets; "
-            "auto follows the backbone checkpoint."
-        ),
-    )
-    parser.add_argument(
         "--segmentation-cache-root",
         type=Path,
         default=None,
-        help="Offline prediction cache required by --partial-points-source segmentation_cache.",
+        help=(
+            "Optional offline segmentation cache for frozen-backbone input. "
+            "Contact-head points and supervision remain GT object-only points."
+        ),
     )
     parser.add_argument("--no-progress", action="store_true")
     return parser
@@ -153,31 +145,27 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
         checkpoint,
         requested=str(args.point_translation_normalization),
     )
-    partial_points_source = _resolve_partial_points_source(
-        checkpoint,
-        requested=str(args.partial_points_source),
+    partial_points_source = (
+        "segmentation_cache" if args.segmentation_cache_root is not None else "object"
     )
-    _validate_segmentation_cache_args(
-        source=partial_points_source,
-        cache_root=args.segmentation_cache_root,
-    )
-    include_debug_fields = (
-        point_translation_normalization == "object_partial_bbox"
-        or partial_points_source == "object"
-    )
-    dataset_class = (
-        RoboDexWorldRolloutDataset
-        if is_robodex_world_rollout_dataset(args.packed_root)
-        else PackedDexGraspNetManoDataset
-    )
-    dataset_kwargs = {"segmentation_cache_root": args.segmentation_cache_root}
+    if args.segmentation_cache_root is not None and not args.segmentation_cache_root.is_dir():
+        raise FileNotFoundError(
+            f"--segmentation-cache-root does not exist: {args.segmentation_cache_root}"
+        )
+    include_debug_fields = point_translation_normalization == "object_partial_bbox"
+    if not is_robodex_world_rollout_dataset(args.packed_root):
+        raise ValueError(
+            "finger-contact supervision requires a RoboDex world rollout dataset "
+            "with object-only contact_target_finger arrays"
+        )
+    dataset_class = RoboDexWorldRolloutDataset
     train_dataset = dataset_class(
         args.packed_root,
         max_samples=args.max_samples,
         include_contact_fields=True,
         include_debug_fields=include_debug_fields,
         split="train",
-        **dataset_kwargs,
+        segmentation_cache_root=args.segmentation_cache_root,
     )
     val_dataset = dataset_class(
         args.packed_root,
@@ -185,7 +173,7 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
         include_contact_fields=True,
         include_debug_fields=include_debug_fields,
         split="val",
-        **dataset_kwargs,
+        segmentation_cache_root=args.segmentation_cache_root,
     )
     train_sampler = None
     val_sampler = None
@@ -270,6 +258,10 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
                 "normalization": train_dataset.normalizer.config(),
                 "partial_points_source": partial_points_source,
                 "point_translation_normalization": point_translation_normalization,
+                "contact_point_source": "gt_object_partial_points_world",
+                "contact_target_field": "contact_target_finger",
+                "contact_distance_field": "contact_distance_finger_m",
+                "contact_label_field": "contact_finger",
                 "distributed": distributed,
                 "rank": rank,
                 "world_size": world_size,
@@ -301,8 +293,8 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
             distributed=distributed,
             no_progress=bool(args.no_progress) or rank != 0,
             desc="train",
-            partial_points_source=partial_points_source,
             point_translation_normalization=point_translation_normalization,
+            partial_points_source=partial_points_source,
         )
         _barrier(device)
         val_metrics = _run_epoch(
@@ -320,8 +312,8 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
             distributed=distributed,
             no_progress=bool(args.no_progress) or rank != 0,
             desc="val",
-            partial_points_source=partial_points_source,
             point_translation_normalization=point_translation_normalization,
+            partial_points_source=partial_points_source,
         )
         metrics = {
             "epoch": int(epoch),
@@ -342,8 +334,8 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
                 normalization=train_dataset.metadata["normalization"],
                 target_normalization=checkpoint.get("target_normalization"),
                 posterior_conditioning=posterior_conditioning,
-                partial_points_source=partial_points_source,
                 point_translation_normalization=point_translation_normalization,
+                partial_points_source=partial_points_source,
                 coordinate_contract=train_dataset.metadata.get("coordinate_contract"),
             )
             torch.save(checkpoint_payload, latest_path)
@@ -393,8 +385,8 @@ def _run_epoch(
     distributed: bool,
     no_progress: bool,
     desc: str,
-    partial_points_source: str,
     point_translation_normalization: str,
+    partial_points_source: str,
 ) -> dict[str, float]:
     head.train(train)
     stats = MetricAccumulator()
@@ -402,10 +394,6 @@ def _run_epoch(
     context = torch.enable_grad() if train else torch.no_grad()
     with context:
         for batch in iterator:
-            apply_partial_points_source(
-                batch,
-                args=argparse.Namespace(partial_points_source=partial_points_source),
-            )
             if point_translation_normalization != "none":
                 apply_point_translation_normalization(
                     batch,
@@ -413,13 +401,38 @@ def _run_epoch(
                         point_translation_normalization=point_translation_normalization,
                     ),
                 )
-            contact_points = batch["partial_points"]
-            backbone_points = batch["partial_points"].to(device, non_blocking=True)
+            contact_points = batch.get("gt_object_partial_points_world")
+            if not isinstance(contact_points, torch.Tensor):
+                raise KeyError(
+                    "contact-head training requires gt_object_partial_points_world"
+                )
             contact_points = contact_points.to(device, non_blocking=True)
-            target = batch["contact_target"].to(device, non_blocking=True)
-            distance = batch.get("contact_distance_m")
+            backbone_points = (
+                batch["partial_points"].to(device, non_blocking=True)
+                if partial_points_source == "segmentation_cache"
+                else contact_points
+            )
+            target = batch.get("contact_target_finger")
+            if not isinstance(target, torch.Tensor):
+                raise KeyError(
+                    "contact-head training requires contact_target_finger; run "
+                    "augment_finger_contact_maps.py with --overwrite"
+                )
+            target = target.to(device, non_blocking=True)
+            distance = batch.get("contact_distance_finger_m")
             if isinstance(distance, torch.Tensor):
                 distance = distance.to(device, non_blocking=True)
+            if target.shape != contact_points.shape[:2]:
+                raise ValueError(
+                    "object-only contact supervision shape mismatch: "
+                    f"points={tuple(contact_points.shape)}, target={tuple(target.shape)}"
+                )
+            finger_labels = batch.get("contact_finger")
+            if isinstance(finger_labels, torch.Tensor) and finger_labels.shape != target.shape:
+                raise ValueError(
+                    "contact_finger must align with object-only targets: "
+                    f"labels={tuple(finger_labels.shape)}, target={tuple(target.shape)}"
+                )
             with torch.no_grad():
                 with _autocast_context(device=device, dtype=amp_dtype, enabled=use_amp):
                     encoded = backbone.encoder(backbone_points)
@@ -538,40 +551,6 @@ def _resolve_point_translation_normalization(checkpoint: dict[str, Any], *, requ
     return "none"
 
 
-def _resolve_partial_points_source(checkpoint: dict[str, Any], *, requested: str) -> str:
-    allowed = {"scene", "object", "segmentation_cache"}
-    if requested != "auto":
-        if requested not in allowed:
-            raise ValueError(
-                "partial_points_source must be auto, scene, object, or segmentation_cache"
-            )
-        return requested
-    args = checkpoint.get("args", {})
-    if isinstance(args, dict):
-        value = args.get("partial_points_source")
-        if value in allowed:
-            return str(value)
-    return "scene"
-
-
-def _validate_segmentation_cache_args(*, source: str, cache_root: Path | None) -> None:
-    if source == "segmentation_cache":
-        if cache_root is None:
-            raise ValueError(
-                "--segmentation-cache-root is required when "
-                "--partial-points-source resolves to segmentation_cache"
-            )
-        if not cache_root.is_dir():
-            raise FileNotFoundError(
-                f"--segmentation-cache-root does not exist: {cache_root}"
-            )
-    elif cache_root is not None:
-        raise ValueError(
-            "--segmentation-cache-root requires --partial-points-source "
-            "segmentation_cache (explicitly or via auto)"
-        )
-
-
 def _make_checkpoint(
     *,
     head: ContactMapHead,
@@ -605,6 +584,14 @@ def _make_checkpoint(
         "point_translation_normalization": str(point_translation_normalization),
         "coordinate_contract": coordinate_contract,
         "pointcloud_view": pointcloud_view,
+        "contact_contract": {
+            "point_source": "gt_object_partial_points_world",
+            "soft_target": "contact_target_finger",
+            "distance_m": "contact_distance_finger_m",
+            "binary_target": "contact_binary_finger",
+            "finger_label": "contact_finger (0=none, 1=thumb, 2=index, 3=middle, 4=ring, 5=pinky)",
+            "output": "single-channel any-finger contact heatmap",
+        },
         "contact_head_config": {
             "hidden_dim": int(args.hidden_dim),
             "num_layers": int(args.num_layers),

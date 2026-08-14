@@ -150,6 +150,22 @@ class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
                 if cache_arrays is not None:
                     values = values[cache_arrays["source_indices"][cache_index]]
                 sample[key] = _tensor(values)
+            # Optional incremental finger-pad supervision. Older rollouts do not
+            # contain these arrays, so retain backwards compatibility.
+            finger_fields = {
+                "contact_target_finger": "contact_target_finger",
+                "contact_distance_finger_m": "contact_distance_finger_m",
+                "contact_binary_finger": "contact_binary_finger",
+            }
+            for output_key, array_key in finger_fields.items():
+                key = f"{array_key}_{self.view}"
+                if key in arrays:
+                    values = arrays[key][row_index]
+                    sample[output_key] = _tensor(values)
+            finger_key = f"contact_finger_{self.view}"
+            if finger_key in arrays:
+                values = arrays[finger_key][row_index]
+                sample["contact_finger"] = torch.as_tensor(np.array(values, copy=True), dtype=torch.long)
         if self.include_semantic_fields:
             sample["point_semantic"] = torch.as_tensor(
                 np.array(arrays[f"point_semantic_{self.view}"][row_index], copy=True),

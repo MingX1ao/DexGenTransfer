@@ -784,7 +784,13 @@ def apply_point_translation_normalization(batch: dict[str, Any], *, args: argpar
     # Preserve the legacy alias for camera-frame packed checkpoints.
     if "object_partial_center_camera" in batch:
         batch["object_center_camera"] = center
-    for key in ("partial_points", "full_points", "object_partial_points_world", "object_partial_points_camera"):
+    for key in (
+        "partial_points",
+        "full_points",
+        "object_partial_points_world",
+        "gt_object_partial_points_world",
+        "object_partial_points_camera",
+    ):
         value = batch.get(key)
         if isinstance(value, torch.Tensor):
             batch[key] = value - center.unsqueeze(1)

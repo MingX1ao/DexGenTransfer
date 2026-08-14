@@ -220,7 +220,9 @@ def _export_one_sample(
                 point_translation_normalization=point_translation_normalization,
             ),
         )
-    contact_points = batch["partial_points"]
+    contact_points = batch.get("gt_object_partial_points_world")
+    if not isinstance(contact_points, torch.Tensor):
+        raise KeyError("contact checkpoint requires gt_object_partial_points_world")
     backbone_points = batch["partial_points"].to(device)
     contact_points = contact_points.to(device)
     with torch.inference_mode():
@@ -236,10 +238,10 @@ def _export_one_sample(
         )
     scores = output.scores.squeeze(0).detach().cpu().numpy().astype(np.float32)
     logits = output.logits.squeeze(0).detach().cpu().numpy().astype(np.float32)
-    target = sample["contact_target"].detach().cpu().numpy().astype(np.float32)
-    distance = sample["contact_distance_m"].detach().cpu().numpy().astype(np.float32)
+    target = sample["contact_target_finger"].detach().cpu().numpy().astype(np.float32)
+    distance = sample["contact_distance_finger_m"].detach().cpu().numpy().astype(np.float32)
     if "partial_points_world" in sample:
-        partial_world = sample["partial_points"].detach().cpu().numpy().astype(np.float32)
+        partial_world = sample["gt_object_partial_points_world"].detach().cpu().numpy().astype(np.float32)
         full_world = sample["full_points_world"].detach().cpu().numpy().astype(np.float32)
     else:
         partial_camera = point_normalizer.denormalize_points(

@@ -75,6 +75,40 @@ python -m anygrasp_sapien.scripts.debug.export_robodex_rollout_ply \
 Only consume rows where `static_data_valid.npy == 1`. Pass `--overwrite` to
 rebuild an existing incomplete shard.
 
+### Incremental finger-pad contact labels
+
+Augment an existing RoboDex rollout without recapturing its point clouds,
+poses, or full-hand contact labels:
+
+```bash
+PYTHONPATH=code python \
+  code/anygrasp_sapien/scripts/datasets/augment_finger_contact_maps.py \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts \
+  --gpu-ids 0,1,2,3,4,5,6,7 --num-shards 8
+```
+
+This writes finger-pad contact arrays into each shard and records labels as
+`0=none, 1=thumb, 2=index, 3=middle, 4=ring, 5=pinky`. Contact distance
+parameters default to `dataset.json`; override them with the corresponding
+`--contact-*` options, or use `--overwrite` to regenerate existing arrays.
+Finger identity is assigned only within `--contact-binary-threshold-m` (5 mm by
+default); the wider `--contact-d-max-m` support is used only for the soft target.
+Each worker processes a disjoint subset of shards and displays a tqdm row
+progress bar. For a single worker, pass `--shard-id 0 --shard-count 1`.
+
+Smoke-test all shards and export one sample as PLY files:
+
+```bash
+PYTHONPATH=code python \
+  code/anygrasp_sapien/scripts/debug/export_finger_contact_rollout_ply.py \
+  --rollout-root outputs/anygrasp_sapien/dexgraspnet_robodex_rollout \
+  --output-dir outputs/anygrasp_sapien/finger_contact_ply_debug \
+  --shard-id 0 --row-index 0 --view fused
+```
+
+The exporter writes `finger_contact_labels.ply`, `finger_contact_target.ply`,
+`finger_contact_binary.ply`, and `smoke_report.json`.
+
 ## Grasp Generator Planning and Execution
 
 By default, the script only plans a grasp and exports debug artifacts. Add

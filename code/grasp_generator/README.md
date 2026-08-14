@@ -234,6 +234,18 @@ checkpoint `args`; model-loading entry points recover them automatically. Group
 
 ### Contact Head
 
+The contact head is trained on the object-only partial point cloud and the
+incremental MANO finger-contact arrays. Generate those arrays before training:
+
+```bash
+PYTHONPATH=code python \
+  code/anygrasp_sapien/scripts/datasets/augment_finger_contact_maps.py \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts \
+  --gpu-ids 0,1,2,3,4,5,6,7 \
+  --num-shards 8 \
+  --overwrite
+```
+
 ```bash
 OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   -m grasp_generator.scripts.train.train_contact_head \
@@ -247,11 +259,19 @@ OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
   --learning-rate 1e-4 \
   --positive-weight-alpha 10.0 \
   --mse-weight 0.25 \
-  --partial-points-source segmentation_cache \
   --point-translation-normalization object_partial_bbox \
   --amp-dtype bf16 \
   --seed 0
 ```
+
+The contact head always queries the 2048-point GT object-only cloud and uses
+`contact_target_finger` and `contact_distance_finger_m` as supervision. There
+is no scene-point input option. When `--segmentation-cache-root` is present,
+only the frozen backbone reads cached segmentation points; omit the option to
+feed the same GT object-only cloud to both the backbone and contact head. The
+checkpoint records the resulting `object` or `segmentation_cache` runtime
+contract. The current single-channel output represents contact with any finger;
+`contact_finger` retains the per-finger labels for a future multi-class head.
 
 Audit packed GT contact labels:
 
@@ -276,8 +296,9 @@ Export contact-head predictions:
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.export_contact_head_predictions \
   --contact-checkpoint outputs/grasp_generator/train_contact_head/<run_id>/best.pt \
-  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_mano_world_scene_packed_v7 \
-  --output-dir outputs/grasp_generator/contact_head_v7_debug \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts \
+  --segmentation-cache-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v8 \
+  --output-dir outputs/grasp_generator/contact_head_finger_debug \
   --split val \
   --num-objects 16 \
   --grasps-per-object 2 \
