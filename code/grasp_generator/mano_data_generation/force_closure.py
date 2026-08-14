@@ -258,6 +258,52 @@ class RobotForceClosureRefiner:
             },
         )
 
+    def evaluate(
+        self,
+        *,
+        object_points: np.ndarray,
+        robot_trans: np.ndarray,
+        robot_global_orient: np.ndarray,
+        robot_joints: np.ndarray,
+    ) -> dict[str, Any]:
+        points = torch.as_tensor(
+            _downsample_points(
+                np.asarray(object_points, dtype=np.float32).reshape(-1, 3),
+                count=int(self.config.num_object_points),
+            ),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        if points.shape[0] < 32:
+            raise ValueError("object_points must contain at least 32 points")
+        center = points.mean(dim=0)
+        normals = _estimate_inward_object_normals(points, center=center)
+        weights = torch.full(
+            (points.shape[0],),
+            1.0 / float(points.shape[0]),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        with torch.no_grad():
+            state = self._contact_state(
+                trans=torch.as_tensor(
+                    robot_trans, dtype=torch.float32, device=self.device
+                ).reshape(1, 3),
+                orient=torch.as_tensor(
+                    robot_global_orient, dtype=torch.float32, device=self.device
+                ).reshape(1, 3),
+                joints=self.hand_model.clamp_joints(
+                    torch.as_tensor(
+                        robot_joints, dtype=torch.float32, device=self.device
+                    ).reshape(1, self.hand_model.num_joints)
+                ),
+                object_points=points,
+                object_normals=normals,
+                target_weights=weights,
+                object_center=center,
+            )
+            return _static_metrics_from_contact_state(state, self.config).__dict__
+
     def _contact_state(
         self,
         *,

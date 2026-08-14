@@ -12,12 +12,15 @@ import torch.nn.functional as F
 from grasp_generator.retargeting.mano_landmarks import MANO_LANDMARK_NAMES
 
 
+FINGER_NAMES = ("thumb", "index", "middle", "ring", "pinky")
+
+
 @dataclass(frozen=True)
 class RobotHandSpec:
     name: str
     urdf_path: Path
     landmark_links: dict[str, str]
-    contact_links: tuple[str, ...] = ()
+    finger_contact_links: dict[str, tuple[str, ...]]
     mano_to_joint_seed: Callable[[np.ndarray, list[str]], np.ndarray] | None = None
     mano_to_global_orient_seed: Callable[[np.ndarray], np.ndarray] | None = None
 
@@ -29,6 +32,25 @@ class RobotHandSpec:
                 "landmark_links must match MANO landmarks exactly. "
                 f"Missing: {missing}, extra: {extra}"
             )
+        missing_fingers = sorted(set(FINGER_NAMES).difference(self.finger_contact_links))
+        extra_fingers = sorted(set(self.finger_contact_links).difference(FINGER_NAMES))
+        empty_fingers = sorted(
+            finger for finger, links in self.finger_contact_links.items() if not links
+        )
+        if missing_fingers or extra_fingers or empty_fingers:
+            raise ValueError(
+                "finger_contact_links must define every finger with at least one link. "
+                f"Missing: {missing_fingers}, extra: {extra_fingers}, "
+                f"empty: {empty_fingers}"
+            )
+
+    @property
+    def contact_links(self) -> tuple[str, ...]:
+        return tuple(
+            link
+            for finger in FINGER_NAMES
+            for link in self.finger_contact_links[finger]
+        )
 
 
 @dataclass(frozen=True)
@@ -75,6 +97,7 @@ class RobotHandModel:
             int,
             list[tuple[str, torch.Tensor, torch.Tensor]],
         ] = {}
+        self._collision_mesh_cache: list[tuple[str, np.ndarray, np.ndarray]] | None = None
         self._device = torch.device("cpu")
         self._dtype = torch.float32
 
@@ -246,6 +269,45 @@ class RobotHandModel:
             normals.append(torch.matmul(link_normals, rotation.transpose(1, 2)))
         return torch.cat(points, dim=1), F.normalize(torch.cat(normals, dim=1), dim=2)
 
+    def collision_meshes(
+        self,
+        *,
+        trans: np.ndarray,
+        global_orient: np.ndarray,
+        joints: np.ndarray,
+    ) -> list[tuple[str, np.ndarray, np.ndarray]]:
+        """Return posed collision triangle meshes in the root-pose frame."""
+        trans_t = torch.as_tensor(
+            trans, dtype=self._dtype, device=self._device
+        ).reshape(1, 3)
+        orient_t = torch.as_tensor(
+            global_orient, dtype=self._dtype, device=self._device
+        ).reshape(1, 3)
+        joints_t = torch.as_tensor(
+            joints, dtype=self._dtype, device=self._device
+        ).reshape(1, self.num_joints)
+        root_rotation = self._axis_angle_to_matrix(orient_t)
+        fk_results = self.chain.forward_kinematics(joints_t)
+        posed = []
+        with torch.no_grad():
+            for link_name, vertices, faces in self._collision_meshes():
+                local = torch.as_tensor(
+                    vertices, dtype=self._dtype, device=self._device
+                ).unsqueeze(0)
+                link_points = fk_results[link_name].transform_points(local)
+                world_points = (
+                    torch.matmul(link_points, root_rotation.transpose(1, 2))
+                    + trans_t[:, None, :]
+                )
+                posed.append(
+                    (
+                        link_name,
+                        world_points[0].cpu().numpy().astype(np.float32),
+                        faces.copy(),
+                    )
+                )
+        return posed
+
     def _collision_surface_samples(
         self,
         samples_per_geometry: int,
@@ -254,11 +316,45 @@ class RobotHandModel:
         if cached is not None:
             return cached
 
+        samples: list[tuple[str, torch.Tensor, torch.Tensor]] = []
+        for geometry_index, (link_name, vertices, faces) in enumerate(
+            self._collision_meshes()
+        ):
+            local_points, local_normals = _sample_mesh_surface(
+                vertices,
+                faces,
+                count=samples_per_geometry,
+                seed=geometry_index,
+            )
+            samples.append(
+                (
+                    link_name,
+                    torch.as_tensor(
+                        local_points,
+                        dtype=self._dtype,
+                        device=self._device,
+                    ),
+                    torch.as_tensor(
+                        local_normals,
+                        dtype=self._dtype,
+                        device=self._device,
+                    ),
+                )
+            )
+        if not samples:
+            raise RuntimeError(
+                f"No collision mesh geometry found in URDF: {self.urdf_path}"
+            )
+        self._collision_sample_cache[samples_per_geometry] = samples
+        return samples
+
+    def _collision_meshes(self) -> list[tuple[str, np.ndarray, np.ndarray]]:
+        if self._collision_mesh_cache is not None:
+            return self._collision_mesh_cache
         import trimesh
 
+        meshes = []
         root = ET.parse(self.urdf_path).getroot()
-        samples: list[tuple[str, torch.Tensor, torch.Tensor]] = []
-        geometry_index = 0
         for link_element in root.findall("link"):
             link_name = str(link_element.attrib["name"])
             for collision_element in link_element.findall("collision"):
@@ -268,46 +364,34 @@ class RobotHandModel:
                 filename = mesh_element.attrib.get("filename")
                 if not filename:
                     continue
-                mesh_path = _resolve_urdf_mesh_path(self.urdf_path, filename)
-                mesh = trimesh.load_mesh(mesh_path, process=False)
+                mesh = trimesh.load_mesh(
+                    _resolve_urdf_mesh_path(self.urdf_path, filename),
+                    process=False,
+                )
                 if isinstance(mesh, trimesh.Scene):
                     mesh = mesh.dump(concatenate=True)
                 vertices = np.asarray(mesh.vertices, dtype=np.float32)
                 scale_text = mesh_element.attrib.get("scale")
                 if scale_text:
-                    vertices = vertices * _parse_vector(scale_text, size=3).reshape(1, 3)
-                faces = np.asarray(mesh.faces, dtype=np.int64)
-                local_points, local_normals = _sample_mesh_surface(
-                    vertices,
-                    faces,
-                    count=samples_per_geometry,
-                    seed=geometry_index,
+                    vertices = vertices * _parse_vector(
+                        scale_text, size=3
+                    ).reshape(1, 3)
+                vertices = _transform_points(
+                    _origin_matrix(collision_element.find("origin")), vertices
                 )
-                collision_origin = _origin_matrix(collision_element.find("origin"))
-                local_points = _transform_points(collision_origin, local_points)
-                local_normals = _transform_vectors(collision_origin, local_normals)
-                samples.append(
+                meshes.append(
                     (
                         link_name,
-                        torch.as_tensor(
-                            local_points,
-                            dtype=self._dtype,
-                            device=self._device,
-                        ),
-                        torch.as_tensor(
-                            local_normals,
-                            dtype=self._dtype,
-                            device=self._device,
-                        ),
+                        vertices,
+                        np.asarray(mesh.faces, dtype=np.int64),
                     )
                 )
-                geometry_index += 1
-        if not samples:
+        if not meshes:
             raise RuntimeError(
                 f"No collision mesh geometry found in URDF: {self.urdf_path}"
             )
-        self._collision_sample_cache[samples_per_geometry] = samples
-        return samples
+        self._collision_mesh_cache = meshes
+        return meshes
 
     def _load_joint_limits(self) -> RobotJointLimits:
         tree = ET.parse(self.urdf_path)

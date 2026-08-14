@@ -27,7 +27,7 @@ for different hands, train different MLPs by RL.
 * self-penetration
 * joints limit
 
-quantitative evaluation using static metrics. Using the initial mano representation to avoid retargeting error.
+quantitative evaluation using static metrics.
 
 ### 3.2 Grasp success rate
 
@@ -124,17 +124,6 @@ otherwise retargeting error is silently charged to only some methods.
 
 ### 6.1 Stage 1: Static metrics
 
-Ablation, representing in mano:
-
-| Ablation\Module | partial point cloud branch | full point cloud branch | Latent alignment loss | RL   | Datasets | ContactDB | YCB  | EGAD | DexGraspNet |
-| --------------- | -------------------------- | ----------------------- | --------------------- | ---- | -------- | --------- | ---- | ---- | ----------- |
-| 1               | √                          |                         |                       |      | metrics  |           |      |      |             |
-| 2               | √                          | √                       |                       |      |          |           |      |      |             |
-| 3               | √                          | √                       | √                     |      |          |           |      |      |             |
-| 4               | √                          | √                       | √                     | √    |          |           |      |      |             |
-
-Quantitatively evaluating by DexGraspNet-like static metrics.
-
 Compared with other policy:
 
 | Method & hand \ Datasets        | ContactDB | YCB  | EGAD | DexGraspNet |
@@ -143,10 +132,16 @@ Compared with other policy:
 | DexGraspNet 2.0 + LEAP Hand     |           |      |      |             |
 | DexDiffuser + Allegro Hand      |           |      |      |             |
 | ours + Shadow Hand              |           |      |      |             |
-| ours + LEAP Hand                |           |      |      |             |
 | ours + Allegro Hand             |           |      |      |             |
 | ours + Sharap Wave              |           |      |      |             |
+| ours + LEAP Hand                |           |      |      |             |
 | ours + Wuji                     |           |      |      |             |
+
+**DexGrasp Anything**: Towards Universal Robotic Dexterous Grasping with Physics Awareness (CVPR 2025 Highlight)
+
+**DexGraspNet 2.0**: Learning Generative Dexterous Grasping in Large-scale Synthetic Cluttered Scenes (CoRL 2024)
+
+**DexDiffuser**: Generating Dexterous Grasps with Diffusion Models (RA-L 2024)
 
 `ours` represent for `4` in ablation study.
 
@@ -156,22 +151,20 @@ It can also test whether the policy is suit for different hands type.
 
 Currently only two hands are ready for the test, Sharpa wave and Wuji. So will only test those two hand type.
 
-| Method & hand   | ContactDB | YCB  | EGAD | DexGraspNet |
-| --------------- | --------- | ---- | ---- | ----------- |
-| 1 + Sharpa Wave |           |      |      |             |
-| 2 + Sharpa Wave |           |      |      |             |
-| 3 + Sharpa Wave |           |      |      |             |
-| 4 + Sharpa Wave |           |      |      |             |
-| 1 + Wuji        |           |      |      |             |
-| 2 + Wuji        |           |      |      |             |
-| 3 + Wuji        |           |      |      |             |
-| 4 + Wuji        |           |      |      |             |
+| Method & hand                   | ContactDB | YCB  | EGAD | DexGraspNet |
+| ------------------------------- | --------- | ---- | ---- | ----------- |
+| DexDiffuser + Allegro Hand      |           |      |      |             |
+| DexGrasp Anything + Shadow Hand |           |      |      |             |
+| 4 + Allegro Hand                |           |      |      |             |
+| 4 + Shadow Hand                 |           |      |      |             |
+| 4 + Sharpa Wave                 |           |      |      |             |
+| 4 + Wuji                        |           |      |      |             |
 
 ### 6.3 Stage 3: Pick and Place task
 
 Based on an existing PickandPlace gripper policy. 
 
-Training a gripper policy using ACT in robodex env, masking gripper when collecting data, and masking robot hand's in inference.
+Only using robot's status and objects' position as input, with no image. RL is used as learning method.
 
 When policy predicts gripper's closing, hand's policy taking the charge. After robot hand's closure, gripper policy transport item to the destination, then drop the item by opening robot hand.
 
@@ -183,7 +176,22 @@ Calculate the success rate of complete task.
 | gripper policy + 4 + Sharpa Wave |       |       |       |       |
 | gripper policy + 4 + Wuji        |       |       |       |       |
 
-### 6.4 Real Word Experiment
+### 6.4 Ablation Study
+
+Ablation, representing in mano:
+
+| Ablation\Module | partial point cloud branch | complete point cloud branch | Latent alignment loss | rf   | Datasets | ContactDB | YCB  | EGAD | DexGraspNet |
+| --------------- | -------------------------- | --------------------------- | --------------------- | ---- | -------- | --------- | ---- | ---- | ----------- |
+| 1               | √                          |                             |                       |      | metrics  |           |      |      |             |
+| 2               | √                          | √                           |                       |      |          |           |      |      |             |
+| 3               | √                          | √                           | √                     |      |          |           |      |      |             |
+| 4               | √                          | √                           | √                     | √    |          |           |      |      |             |
+
+Quantitatively evaluating by DexGraspNet-like static metrics.
+
+rf stands for contact optimization refinement.
+
+### 6.5 Real Word Experiment
 
 Only Wuji hand, may test grasp on a few objects, then calculating success rate of grasp.
 

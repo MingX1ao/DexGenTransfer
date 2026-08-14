@@ -329,60 +329,136 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
 
 Omit `--contact-checkpoint` and `--hand-type` for MANO-only prediction export.
 
-## GT Robot Force Closure
+## GT Contact Refinement Sweep
 
-Use this exporter to tune robot-hand refinement without grasp-generator or
-contact-head prediction. It retargets GT MANO once, then directly optimizes the
-robot wrist and joints against the full object surface using force closure. GT
-contact maps are not loaded or used.
+Use this exporter to compare semantic finger-contact and force-closure
+refinement without grasp-generator or contact-head prediction. It requires a
+RoboDex world dataset augmented by `augment_finger_contact_maps.py`; the script
+uses the fused object cloud, finger-only soft scores, binary contacts, and the
+`0=none, 1=thumb, ..., 5=pinky` labels. Missing or inconsistent semantic fields
+are errors.
 
-Fixed sample:
+Define the sweep in a JSON file, for example
+`outputs/grasp_generator/gt_contact_refinement_sweep.json`:
+
+```json
+{
+  "modes": [
+    "retarget_only",
+    "semantic_contact",
+    "force_closure",
+    "semantic_then_force_closure",
+    "force_closure_then_semantic"
+  ],
+  "fixed": {
+    "semantic.record_history": true,
+    "semantic.contact_weight": 5.0,
+    "semantic.coverage_weight": 0.25,
+    "semantic.penetration_weight": 200.0,
+    "force_closure.steps": 20,
+    "force_closure.num_object_points": 1024,
+    "force_closure.surface_samples_per_geometry": 64
+  },
+  "grid": {
+    "semantic.learning_rate": [0.001, 0.005, 0.01],
+    "semantic.steps": [20, 50],
+    "semantic.top_contact_points_per_finger": [16, 32]
+  }
+}
+```
+
+Run the sweep:
 
 ```bash
 PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
   -m grasp_generator.scripts.debug.export_gt_contact_refinement \
-  --packed-root outputs/anygrasp_sapien/dexgraspnet_robodex_rollout \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts \
+  --sweep-config outputs/grasp_generator/gt_contact_refinement_sweep.json \
   --mano-asset-root data/HandsAndObejects/mano \
-  --output-dir outputs/grasp_generator/gt_contact_refinement_debug \
-  --split all \
-  --retarget-landmark-fit-steps 50 \
-  --force-closure-steps 20 \
-  --force-closure-learning-rate 2e-2 \
-  --force-closure-num-object-points 1024 \
-  --force-closure-surface-samples-per-geometry 64 \
-  --force-closure-num-contact-points 32 \
-  --force-closure-contact-weight 1.0 \
-  --force-closure-qfc-weight 1.0 \
-  --force-closure-balance-weight 0.25 \
-  --force-closure-coverage-weight 0.25 \
-  --force-closure-joint-reg-weight 1e-2 \
-  --force-closure-transl-reg-weight 10.0 \
-  --force-closure-orient-reg-weight 1.0 \
+  --output-dir outputs/grasp_generator/gt_contact_refinement_sweep \
+  --split val \
+  --retarget-landmark-fit-steps 20 \
   --optimization-device cuda:0 \
-  --num-objects 4 --grasps-per-object 1 --seed 0 \
+  --num-objects 4 \
+  --grasps-per-object 1 \
+  --seed 0 \
   --overwrite
 ```
 
-Repeat `--sample-index` to compare the same samples across configurations. To
-sample by object instead, remove `--sample-index` and use:
+Repeat `--sample-index` to scan fixed split-local samples. Use `--dry-run` to
+inspect the expanded trial contracts, `--max-trials N` for a short scan, and
+`--skip-existing` to resume an identical sweep. `--continue-on-error` records a
+failed sample and continues with the remaining trials.
+
+The output layout is:
 
 ```text
---num-objects 4 --grasps-per-object 1 --seed 0
+sweep_manifest.json
+summary.json
+shared/<sample>/
+  gt_mano_world.ply
+  object_points_world.ply
+  finger_contacts_world.ply
+  retargeted_robot_hand_world.ply
+trials/<trial_id>/
+  trial_config.json
+  summary.json
+  samples/<sample>/
+    stage_<n>_<stage>_robot_hand_world.ply
+    metadata.json
 ```
 
-Each sample directory contains:
+Every final pose is reevaluated with the same semantic contact, penetration,
+and force-closure metrics. Trial summaries report mean, median, and p90 values,
+plus force-closure success rate; the root `summary.json` contains the ranked
+trials and recommended configuration.
 
-```text
-gt_mano_<frame>.ply
-object_surface_<frame>.ply
-retargeted_robot_hand_<frame>.ply
-force_closure_robot_hand_<frame>.ply
-metadata.json
+Evaluate the exported final poses against the DexGraspNet object triangle mesh
+and the robot URDF collision meshes:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.debug.evaluate_gt_contact_refinement_static \
+  --sweep-dir outputs/grasp_generator/gt_contact_refinement_sweep \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts \
+  --dexgraspnet-mesh-root data/githubRepo/DexGraspNet/meshdata \
+  --evaluation-config outputs/grasp_generator/mesh_static_evaluation_config.json \
+  --overwrite
 ```
 
-`metadata.json` stores the initial and optimized robot poses, QFC margin,
-wrench balance, contact regions, contact distances, and optimization history.
-This temporary force-closure path does not yet include a penetration penalty.
+The evaluator reports contact distance, Ferrari-Canny force-closure epsilon,
+object penetration, non-adjacent-link self-penetration, and normalized joint
+limit violation. Every component is converted to a `[0, 1]` penalty where
+lower is better. Their weighted sum is `static_cost`; `static_valid` separately
+requires enough contacts, force closure, and all penetration/joint-limit hard
+thresholds. Results are written under `<sweep-dir>/mesh_static_evaluation`.
+
+Calibrate the continuous penalty scales on GT MANO meshes from the training
+split:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.debug.calibrate_mano_mesh_static_metrics \
+  --packed-root outputs/anygrasp_sapien/dexgraspnet_robodex_rollout \
+  --dexgraspnet-mesh-root data/githubRepo/DexGraspNet/meshdata \
+  --mano-root data/HandsAndObejects/mano \
+  --evaluation-config outputs/grasp_generator/mesh_static_evaluation_config.json \
+  --output-dir outputs/grasp_generator/mano_mesh_static_calibration \
+  --num-objects 20 --grasps-per-object 2 --seed 0 --overwrite
+```
+
+Use `--all-train` instead of `--num-objects/--grasps-per-object` for the final
+calibration. In that mode, object and MANO self-penetration hard thresholds are
+set to their full-training p95 values; contact and joint thresholds retain their
+schema/representation contracts. The final weight policy is also written into
+`calibrated_evaluation_config.json`.
+
+MANO contact, force closure, and object penetration use the full skinned MANO
+triangle mesh with finger regions derived from its dominant skinning weights.
+MANO self-penetration uses clearance violations between non-adjacent semantic
+surface regions; its joint-limit metric measures per-joint axis-angle magnitude
+past pi. The calibration updates normalization scales only. It does not tune
+metric weights, friction, or the hard `static_valid` thresholds.
 
 ## Conventions
 

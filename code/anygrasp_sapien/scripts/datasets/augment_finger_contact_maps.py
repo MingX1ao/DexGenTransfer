@@ -68,9 +68,7 @@ def main() -> None:
     if min(sigma, dmax, threshold) <= 0:
         raise ValueError("contact distances must be positive")
     mano = ManoModel(ManoModelConfig(mano_root=args.mano_root.expanduser().resolve(), device="cpu"))
-    finger_vertex_indices = _mano_finger_vertex_indices(
-        mano._mano.lbs_weights.detach().cpu().numpy(), args.finger_segments
-    )
+    finger_vertex_indices = mano.finger_vertex_indices(tuple(args.finger_segments))
     assigned = [shard for shard in manifest["shards"] if int(shard["shard_id"]) % args.shard_count == args.shard_id]
     for shard in assigned:
         shard_root = root / "shards" / f"shard_{int(shard['shard_id']):03d}"
@@ -177,30 +175,6 @@ def _forward_args(args):
         else:
             values.extend([flag, str(value)])
     return values
-
-
-def _mano_finger_vertex_indices(lbs_weights, segments):
-    """Build pose-independent MANO finger semantics from skinning weights."""
-    weights = np.asarray(lbs_weights, np.float32)
-    # MANO joint order: wrist, index, middle, pinky, ring, thumb; three joints
-    # per finger.  The requested distal/fingertip region maps to the terminal
-    # bone because MANO has no separately skinned fingertip joint.
-    bones = {
-        "thumb": {"proximal": 13, "middle": 14, "distal": 15, "fingertip": 15},
-        "index": {"proximal": 1, "middle": 2, "distal": 3, "fingertip": 3},
-        "middle": {"proximal": 4, "middle": 5, "distal": 6, "fingertip": 6},
-        "ring": {"proximal": 10, "middle": 11, "distal": 12, "fingertip": 12},
-        "pinky": {"proximal": 7, "middle": 8, "distal": 9, "fingertip": 9},
-    }
-    dominant = weights.argmax(axis=1)
-    result = {}
-    for finger in FINGERS:
-        selected_bones = {bones[finger][segment] for segment in segments}
-        indices = np.flatnonzero(np.isin(dominant, list(selected_bones)))
-        if not len(indices):
-            raise RuntimeError(f"MANO semantic region for {finger} is empty")
-        result[finger] = indices
-    return result
 
 
 def _mano_finger_distances(points, finger_points):

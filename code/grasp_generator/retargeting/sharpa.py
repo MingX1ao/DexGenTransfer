@@ -26,13 +26,13 @@ def create_sharpa_wave_right_spec(
         name="right_sharpa_wave",
         urdf_path=Path(hand_root) / urdf_name,
         landmark_links=_sharpa_wave_right_landmark_links(),
-        contact_links=(
-            "right_thumb_elastomer",
-            "right_index_elastomer",
-            "right_middle_elastomer",
-            "right_ring_elastomer",
-            "right_pinky_elastomer",
-        ),
+        finger_contact_links={
+            "thumb": ("right_thumb_elastomer",),
+            "index": ("right_index_elastomer",),
+            "middle": ("right_middle_elastomer",),
+            "ring": ("right_ring_elastomer",),
+            "pinky": ("right_pinky_elastomer",),
+        },
         mano_to_joint_seed=sharpa_wave_right_joints_from_mano,
     )
 

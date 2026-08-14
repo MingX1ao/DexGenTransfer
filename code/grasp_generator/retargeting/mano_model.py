@@ -11,6 +11,16 @@ from scipy.spatial.transform import Rotation
 import torch
 
 
+MANO_FINGER_NAMES = ("thumb", "index", "middle", "ring", "pinky")
+_MANO_FINGER_BONES = {
+    "thumb": {"proximal": 13, "middle": 14, "distal": 15, "fingertip": 15},
+    "index": {"proximal": 1, "middle": 2, "distal": 3, "fingertip": 3},
+    "middle": {"proximal": 4, "middle": 5, "distal": 6, "fingertip": 6},
+    "ring": {"proximal": 10, "middle": 11, "distal": 12, "fingertip": 12},
+    "pinky": {"proximal": 7, "middle": 8, "distal": 9, "fingertip": 9},
+}
+
+
 @dataclass(frozen=True)
 class ManoModelConfig:
     mano_root: Path
@@ -81,6 +91,29 @@ class ManoModel:
     @property
     def faces(self) -> np.ndarray:
         return np.asarray(self._mano.faces, dtype=np.int64)
+
+    @property
+    def skinning_weights(self) -> np.ndarray:
+        return self._mano.lbs_weights.detach().cpu().numpy().astype(np.float32)
+
+    def finger_vertex_indices(
+        self,
+        segments: tuple[str, ...] = ("proximal", "middle", "distal", "fingertip"),
+    ) -> dict[str, np.ndarray]:
+        unknown = sorted(
+            set(segments).difference(("proximal", "middle", "distal", "fingertip"))
+        )
+        if unknown:
+            raise ValueError(f"unknown MANO finger segments: {unknown}")
+        dominant = self.skinning_weights.argmax(axis=1)
+        regions = {}
+        for finger in MANO_FINGER_NAMES:
+            bones = {_MANO_FINGER_BONES[finger][segment] for segment in segments}
+            indices = np.flatnonzero(np.isin(dominant, list(bones)))
+            if indices.size == 0:
+                raise RuntimeError(f"MANO semantic region for {finger} is empty")
+            regions[finger] = indices
+        return regions
 
     def _create_mano_model(self) -> Any:
         model = create_mano_model_quietly(

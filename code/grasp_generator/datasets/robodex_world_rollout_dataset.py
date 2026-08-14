@@ -177,6 +177,9 @@ class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
                 "full_points_raw": full_world,
                 "wrist_translation_raw": wrist_world,
                 "mano_orient_raw": orient_world,
+                "mano_root_translation_world": _tensor(
+                    arrays["mano_root_translation_world"][row_index]
+                ),
                 "grasp_pose_raw": grasp_pose,
                 "hand_pose_raw": hand_pose,
                 "world_T_object": _tensor(arrays["world_T_object"][row_index]),
