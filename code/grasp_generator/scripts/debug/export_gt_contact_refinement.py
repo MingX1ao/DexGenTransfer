@@ -287,7 +287,7 @@ def export_gt_contact_refinement(args: argparse.Namespace) -> dict[str, Any]:
 
 def _read_sweep_config(path: Path) -> dict[str, Any]:
     payload = _read_json(path)
-    allowed = {"modes", "fixed", "grid"}
+    allowed = {"modes", "fixed", "grid", "configs"}
     unknown = sorted(set(payload).difference(allowed))
     if unknown:
         raise ValueError(f"unknown sweep config fields: {unknown}")
@@ -299,21 +299,42 @@ def _read_sweep_config(path: Path) -> dict[str, Any]:
         raise ValueError(f"unsupported refinement modes: {invalid_modes}")
     fixed = payload.get("fixed", {})
     grid = payload.get("grid", {})
+    configs = payload.get("configs")
     if not isinstance(fixed, dict) or not isinstance(grid, dict):
         raise ValueError("fixed and grid must be JSON objects")
     if any(not isinstance(values, list) or not values for values in grid.values()):
         raise ValueError("every grid value must be a non-empty list")
-    return {"modes": modes, "fixed": fixed, "grid": grid}
+    if configs is not None:
+        if not isinstance(configs, list) or not configs:
+            raise ValueError("configs must be a non-empty list")
+        if any(not isinstance(config, dict) for config in configs):
+            raise ValueError("every configs entry must be an object")
+        if grid:
+            raise ValueError("configs and grid are mutually exclusive")
+    if configs is None and not grid:
+        raise ValueError("sweep config requires grid or configs")
+    return {"modes": modes, "fixed": fixed, "grid": grid, "configs": configs}
 
 
 def _build_trials(sweep: dict[str, Any], *, device: str) -> list[SweepTrial]:
     semantic_defaults = asdict(SemanticContactRefinementConfig(device=device))
     force_defaults = asdict(RobotForceClosureRefineConfig(device=device))
-    keys = list(sweep["grid"])
-    combinations = itertools.product(*(sweep["grid"][key] for key in keys))
+    if sweep.get("configs") is not None:
+        combinations = ((config,) for config in sweep["configs"])
+        keys = None
+    else:
+        keys = list(sweep["grid"])
+        combinations = (
+            dict(zip(keys, values))
+            for values in itertools.product(*(sweep["grid"][key] for key in keys))
+        )
     trials = []
-    for values in combinations:
-        overrides = {**sweep["fixed"], **dict(zip(keys, values))}
+    for combination in combinations:
+        if keys is None:
+            grid_overrides = combination[0]
+        else:
+            grid_overrides = combination
+        overrides = {**sweep["fixed"], **grid_overrides}
         semantic = dict(semantic_defaults)
         force_closure = dict(force_defaults)
         _apply_overrides(overrides, semantic, force_closure)

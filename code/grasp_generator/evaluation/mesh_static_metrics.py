@@ -165,6 +165,10 @@ class MeshStaticEvaluator:
         link_meshes = {
             link: trimesh.util.concatenate(meshes_by_link[link]) for link in links
         }
+        link_bounds = {
+            link: np.asarray(mesh.bounds, dtype=np.float64)
+            for link, mesh in link_meshes.items()
+        }
         link_samples = {
             link: np.concatenate(samples_by_link[link], axis=0) for link in links
         }
@@ -176,10 +180,24 @@ class MeshStaticEvaluator:
                 if frozenset((link_a, link_b)) in self._adjacent_links:
                     continue
                 evaluated_pairs += 1
+                bounds_a = link_bounds[link_a]
+                bounds_b = link_bounds[link_b]
+                if np.any(bounds_a[1] < bounds_b[0]) or np.any(
+                    bounds_b[1] < bounds_a[0]
+                ):
+                    continue
                 pair_depths = np.concatenate(
                     (
-                        _inside_depths(link_meshes[link_b], link_samples[link_a]),
-                        _inside_depths(link_meshes[link_a], link_samples[link_b]),
+                        _inside_depths(
+                            link_meshes[link_b],
+                            link_samples[link_a],
+                            max_query_points=128,
+                        ),
+                        _inside_depths(
+                            link_meshes[link_a],
+                            link_samples[link_b],
+                            max_query_points=128,
+                        ),
                     )
                 )
                 if np.any(pair_depths > 0.0):
@@ -341,6 +359,7 @@ def _contact_metrics_from_finger_points(
         points = np.asarray(finger_points[finger], dtype=np.float64)
         if points.ndim != 2 or points.shape[1] != 3 or points.shape[0] == 0:
             raise ValueError(f"finger surface for {finger} must have shape (N, 3)")
+        points = _deterministic_subsample(points, maximum=64)
         closest, distance, triangle = _closest_points(object_mesh, points)
         index = int(np.argmin(distance))
         value = float(distance[index])
@@ -507,7 +526,11 @@ def _object_penetration_metrics(
     object_mesh: Any,
     hand_samples: list[np.ndarray],
 ) -> dict[str, float]:
-    depths = _inside_depths(object_mesh, np.concatenate(hand_samples, axis=0))
+    depths = _inside_depths(
+        object_mesh,
+        np.concatenate(hand_samples, axis=0),
+        max_query_points=1024,
+    )
     positive = depths[depths > 0.0]
     summary = _penetration_summary(positive)
     return {
@@ -690,9 +713,20 @@ def _closest_points(mesh: Any, points: np.ndarray) -> tuple[np.ndarray, np.ndarr
     return closest, distance, triangle
 
 
-def _inside_depths(mesh: Any, points: np.ndarray) -> np.ndarray:
+def _inside_depths(
+    mesh: Any,
+    points: np.ndarray,
+    *,
+    max_query_points: int | None = 128,
+) -> np.ndarray:
     import trimesh
 
+    points = np.asarray(points, dtype=np.float64)
+    # Signed-distance queries scale poorly for the dense URDF collision meshes.
+    # Self-penetration passes a small cap; object penetration uses a larger
+    # deterministic cap to retain local penetration coverage at lower cost.
+    if max_query_points is not None:
+        points = _deterministic_subsample(points, maximum=max_query_points)
     components = mesh.metadata.get("watertight_components", (mesh,))
     signed = np.max(
         np.stack(
@@ -703,6 +737,15 @@ def _inside_depths(mesh: Any, points: np.ndarray) -> np.ndarray:
     if not np.all(np.isfinite(signed)):
         raise RuntimeError("triangle-mesh signed distance returned invalid values")
     return np.maximum(np.asarray(signed, dtype=np.float64), 0.0)
+
+
+def _deterministic_subsample(points: np.ndarray, *, maximum: int) -> np.ndarray:
+    if maximum <= 0:
+        raise ValueError("maximum must be positive")
+    if points.shape[0] <= maximum:
+        return points
+    indices = np.linspace(0, points.shape[0] - 1, num=maximum, dtype=np.int64)
+    return points[indices]
 
 
 def _triangle_mesh(
@@ -719,13 +762,23 @@ def _triangle_mesh(
         raise ValueError("static evaluation requires a non-empty mesh")
     if require_watertight and not mesh.is_watertight:
         components = tuple(mesh.split(only_watertight=False))
-        if not components or any(not part.is_watertight for part in components):
-            raise ValueError(
-                "static signed-distance evaluation requires watertight components"
-            )
-        for part in components:
-            part.fix_normals(multibody=True)
-        mesh.metadata["watertight_components"] = components
+        if components and all(part.is_watertight for part in components):
+            for part in components:
+                part.fix_normals(multibody=True)
+            mesh.metadata["watertight_components"] = components
+        else:
+            # Some robot collision meshes are intentionally open shells. Keep
+            # the original mesh for contact/surface metrics, but use a closed
+            # convex hull only for signed-distance queries.
+            proxy = mesh.convex_hull
+            if proxy.faces.shape[0] == 0 or not proxy.is_watertight:
+                raise ValueError(
+                    "static signed-distance evaluation requires watertight "
+                    "components or a valid convex-hull proxy"
+                )
+            proxy.fix_normals(multibody=True)
+            mesh.metadata["watertight_components"] = (proxy,)
+            mesh.metadata["signed_distance_proxy"] = "convex_hull"
     mesh.fix_normals(multibody=True)
     return mesh
 

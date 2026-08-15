@@ -26,15 +26,15 @@ from grasp_generator.retargeting.robot_hand_model import (
 @dataclass(frozen=True)
 class SemanticContactRefinementConfig:
     steps: int = 20
-    learning_rate: float = 1e-2
-    top_contact_points_per_finger: int = 32
+    learning_rate: float = 4e-2
+    top_contact_points_per_finger: int = 16
     contact_weight: float = 5.0
-    contact_normal_weight: float = 1e-3
+    contact_normal_weight: float = 5e-3
     coverage_weight: float = 0.25
     seed_weight: float = 1.0
     joint_limit_weight: float = 5.0
     wrist_weight: float = 2.0
-    penetration_weight: float = 200.0
+    penetration_weight: float = 100.0
     penetration_margin_m: float = 4e-3
     sdf_normal_neighbors: int = 16
     collision_surface_samples_per_geometry: int = 64

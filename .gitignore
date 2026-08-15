@@ -38,3 +38,8 @@ tests/anygrasp_sapien/*
 
 # config
 configs/
+
+
+# some docs
+evaluation plan.md
+writing outline.md
