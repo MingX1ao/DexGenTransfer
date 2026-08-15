@@ -267,6 +267,9 @@ def _summarize_trial(
         "contact_distance_m",
         "force_closure_epsilon",
         "object_penetration_m",
+        "object_max_penetration_m",
+        "object_raw_penetration_m",
+        "object_raw_max_penetration_m",
         "self_penetration_m",
         "joint_limit_violation",
     )

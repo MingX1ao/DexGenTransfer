@@ -55,6 +55,41 @@ class FingerSurfaceRegions:
     inner_max_angle_deg: float
 
 
+def pose_finger_surface_regions(
+    robot_model,
+    regions: FingerSurfaceRegions,
+    *,
+    trans: torch.Tensor,
+    global_orient: torch.Tensor,
+    joints: torch.Tensor,
+) -> list[tuple[FingerSurfacePatch, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Pose calibrated link-local finger patches with differentiable FK."""
+
+    root_rotation = robot_model._axis_angle_to_matrix(global_orient)[0]
+    fk_results = robot_model.chain.forward_kinematics(joints)
+    posed = []
+    for patch in regions.patches:
+        local_points = torch.as_tensor(
+            patch.points_local, dtype=trans.dtype, device=trans.device
+        )
+        local_normals = torch.as_tensor(
+            patch.normals_local, dtype=trans.dtype, device=trans.device
+        )
+        link_transform = fk_results[patch.link_name]
+        link_points = link_transform.transform_points(local_points.unsqueeze(0))[0]
+        link_rotation = link_transform.get_matrix()[0, :3, :3]
+        link_normals = local_normals @ link_rotation.T
+        world_points = link_points @ root_rotation.T + trans[0]
+        world_normals = torch.nn.functional.normalize(
+            link_normals @ root_rotation.T, dim=1
+        )
+        inner_mask = torch.as_tensor(
+            patch.inner_mask, dtype=torch.bool, device=trans.device
+        )
+        posed.append((patch, world_points, world_normals, inner_mask))
+    return posed
+
+
 def build_sharpa_finger_surface_regions(
     robot_model,
     *,

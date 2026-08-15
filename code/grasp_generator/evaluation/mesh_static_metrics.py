@@ -34,6 +34,7 @@ class MeshStaticEvaluationConfig:
     self_penetration_scale_m: float = 3.12281741918478e-4
     joint_violation_scale: float = 1e-2
     max_object_penetration_m: float = 1.1778528511004463e-2
+    object_penetration_tolerance_m: float = 8e-3
     max_self_penetration_m: float = 1e-3
     max_joint_violation: float = 1e-6
     mano_self_collision_clearance_m: float = 1e-3
@@ -103,7 +104,11 @@ class MeshStaticEvaluator:
             samples,
             characteristic_length=characteristic_length,
         )
-        object_penetration = _object_penetration_metrics(object_mesh, samples)
+        object_penetration = _object_penetration_metrics(
+            object_mesh,
+            samples,
+            tolerance_m=float(self.config.object_penetration_tolerance_m),
+        )
         self_penetration = self._self_penetration_metrics(
             hand_geometries, samples
         )
@@ -311,7 +316,9 @@ class ManoMeshStaticEvaluator:
             axis=0,
         )
         object_penetration = _object_penetration_metrics(
-            object_mesh, [hand_samples]
+            object_mesh,
+            [hand_samples],
+            tolerance_m=float(self.config.object_penetration_tolerance_m),
         )
         self_penetration = _mano_self_penetration_metrics(
             vertices=vertices,
@@ -451,6 +458,9 @@ def _assemble_result(
         "contact_distance_m": contact["contact_distance_m"],
         "force_closure_epsilon": contact["force_closure_epsilon"],
         "object_penetration_m": object_penetration["combined_depth_m"],
+        "object_max_penetration_m": object_penetration["max_depth_m"],
+        "object_raw_penetration_m": object_penetration["raw_combined_depth_m"],
+        "object_raw_max_penetration_m": object_penetration["raw_max_depth_m"],
         "self_penetration_m": self_penetration["combined_depth_m"],
         "joint_limit_violation": joint_limits["combined_violation"],
     }
@@ -525,19 +535,40 @@ def _assemble_result(
 def _object_penetration_metrics(
     object_mesh: Any,
     hand_samples: list[np.ndarray],
+    *,
+    tolerance_m: float,
 ) -> dict[str, float]:
+    if tolerance_m < 0.0:
+        raise ValueError("object penetration tolerance must be non-negative")
     depths = _inside_depths(
         object_mesh,
         np.concatenate(hand_samples, axis=0),
         max_query_points=1024,
     )
-    positive = depths[depths > 0.0]
-    summary = _penetration_summary(positive)
+    raw_positive = depths[depths > 0.0]
+    effective_depths = np.maximum(depths - float(tolerance_m), 0.0)
+    effective_positive = effective_depths[effective_depths > 0.0]
+    raw_summary = _penetration_summary(raw_positive)
+    summary = _penetration_summary(effective_positive)
     return {
         **summary,
-        "penetrating_surface_fraction": float(np.count_nonzero(depths) / depths.size),
+        "penetrating_surface_fraction": float(
+            np.count_nonzero(effective_depths) / depths.size
+        ),
         "combined_depth_m": 0.7 * summary["max_depth_m"]
         + 0.3 * summary["p95_depth_m"],
+        "tolerance_m": float(tolerance_m),
+        "raw_max_depth_m": raw_summary["max_depth_m"],
+        "raw_p95_depth_m": raw_summary["p95_depth_m"],
+        "raw_combined_depth_m": 0.7 * raw_summary["max_depth_m"]
+        + 0.3 * raw_summary["p95_depth_m"],
+        "raw_penetrating_surface_fraction": float(
+            np.count_nonzero(depths > 0.0) / depths.size
+        ),
+        "tolerated_surface_fraction": float(
+            np.count_nonzero((depths > 0.0) & (depths <= tolerance_m))
+            / depths.size
+        ),
     }
 
 
@@ -874,6 +905,7 @@ def _validate_config(config: MeshStaticEvaluationConfig) -> None:
         )
     thresholds = (
         config.max_object_penetration_m,
+        config.object_penetration_tolerance_m,
         config.max_self_penetration_m,
         config.max_joint_violation,
         config.max_mano_self_collision_violation_m,

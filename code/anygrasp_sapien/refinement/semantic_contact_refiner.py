@@ -6,6 +6,10 @@ from typing import Any
 import numpy as np
 import torch
 
+from anygrasp_sapien.rl.contact_surface_regions import (
+    build_sharpa_finger_surface_regions,
+    pose_finger_surface_regions,
+)
 from anygrasp_sapien.refinement.contact_refiner import (
     _estimate_outward_normals,
     _joint_limit_loss,
@@ -26,8 +30,8 @@ from grasp_generator.retargeting.robot_hand_model import (
 @dataclass(frozen=True)
 class SemanticContactRefinementConfig:
     steps: int = 20
-    learning_rate: float = 4e-2
-    top_contact_points_per_finger: int = 16
+    learning_rate: float = 3e-2
+    top_contact_points_per_finger: int = 32
     contact_weight: float = 5.0
     contact_normal_weight: float = 5e-3
     coverage_weight: float = 0.25
@@ -38,6 +42,10 @@ class SemanticContactRefinementConfig:
     penetration_margin_m: float = 4e-3
     sdf_normal_neighbors: int = 16
     collision_surface_samples_per_geometry: int = 64
+    use_inner_finger_surfaces: bool = True
+    surface_reference_flexion: float = 0.55
+    surface_inner_max_angle_deg: float = 60.0
+    coverage_topk_fraction: float = 0.25
     max_wrist_translation_m: float = 0.04
     max_wrist_rotvec_rad: float = 0.35
     contact_recall_threshold_m: float = 5e-3
@@ -68,6 +76,19 @@ class SemanticContactRefiner:
             device=self.device,
             dtype=torch.float32,
         )
+        self.surface_regions = (
+            build_sharpa_finger_surface_regions(
+                self.hand_model,
+                samples_per_geometry=int(
+                    config.collision_surface_samples_per_geometry
+                ),
+                reference_flexion=float(config.surface_reference_flexion),
+                inner_max_angle_deg=float(config.surface_inner_max_angle_deg),
+            )
+            if config.use_inner_finger_surfaces
+            and robot_spec.name == "right_sharpa_wave"
+            else None
+        )
 
     def refine(
         self,
@@ -96,16 +117,6 @@ class SemanticContactRefiner:
             surface_points,
             neighbors=int(self.config.sdf_normal_neighbors),
         )
-        targets = {
-            finger: (
-                torch.as_tensor(points, dtype=torch.float32, device=self.device),
-                torch.as_tensor(scores, dtype=torch.float32, device=self.device),
-                surface_normals[
-                    torch.as_tensor(indices, dtype=torch.long, device=self.device)
-                ],
-            )
-            for finger, (points, scores, indices) in targets_np.items()
-        }
         sdf_np = _validate_sdf_points(sdf_object_points)
         sdf_points = torch.as_tensor(sdf_np, dtype=torch.float32, device=self.device)
         sdf_normals = _estimate_outward_normals(
@@ -123,6 +134,13 @@ class SemanticContactRefiner:
             torch.as_tensor(
                 seed_joints, dtype=torch.float32, device=self.device
             ).reshape(1, self.hand_model.num_joints)
+        )
+        target_groups = self._target_groups(
+            targets_np,
+            surface_normals=surface_normals,
+            trans=trans0,
+            orient=orient0,
+            joints=joints0,
         )
         trans_delta = torch.nn.Parameter(torch.zeros_like(trans0))
         orient_delta = torch.nn.Parameter(torch.zeros_like(orient0))
@@ -142,20 +160,22 @@ class SemanticContactRefiner:
             contact_losses = []
             normal_losses = []
             coverage_losses = []
-            for finger, (target_points, scores, target_normals) in targets.items():
-                hand_points, hand_normals = self.hand_model.collision_surface_samples(
+            posed_regions = self._posed_region_map(trans, orient, joints)
+            for group in target_groups:
+                hand_points, hand_normals = self._group_surface_samples(
+                    group,
                     trans=trans,
-                    global_orient=orient,
+                    orient=orient,
                     joints=joints,
-                    samples_per_geometry=int(
-                        self.config.collision_surface_samples_per_geometry
-                    ),
-                    link_names=self.hand_model.spec.finger_contact_links[finger],
+                    posed_regions=posed_regions,
                 )
+                target_points = group["points"]
+                scores = group["scores"]
+                target_normals = group["normals"]
                 normalized_scores = scores / torch.clamp(scores.sum(), min=1e-6)
                 contact_loss, normal_loss = _weighted_contact_losses(
-                    hand_points[0],
-                    hand_normals[0],
+                    hand_points,
+                    hand_normals,
                     target_points,
                     target_normals,
                     normalized_scores,
@@ -163,10 +183,11 @@ class SemanticContactRefiner:
                 contact_losses.append(contact_loss)
                 normal_losses.append(normal_loss)
                 coverage_losses.append(
-                    torch.cdist(hand_points, target_points.unsqueeze(0))[0]
-                    .min(dim=1)
-                    .values.square()
-                    .mean()
+                    _trimmed_surface_distance_loss(
+                        hand_points,
+                        sdf_points,
+                        fraction=float(self.config.coverage_topk_fraction),
+                    )
                 )
             contact_loss = torch.stack(contact_losses).mean()
             normal_loss = torch.stack(normal_losses).mean()
@@ -246,7 +267,14 @@ class SemanticContactRefiner:
             )
             final_penetration = _penetration_metrics(final_signed_distances)
             semantic_metrics = self._semantic_metrics(
-                trans, orient, final_joints, targets
+                trans, orient, final_joints, self._finger_targets(target_groups)
+            )
+            segment_metrics = self._segment_metrics(
+                trans,
+                orient,
+                final_joints,
+                target_groups,
+                sdf_points=sdf_points,
             )
             if initial_penetration is None:
                 initial_penetration = dict(final_penetration)
@@ -257,17 +285,202 @@ class SemanticContactRefiner:
             history=history,
             metadata={
                 "refinement_stage": "semantic_contact",
-                "active_fingers": list(targets),
+                "active_fingers": list(targets_np),
+                "active_segments": [
+                    {
+                        "finger": str(group["finger"]),
+                        "segment": str(group["segment"]),
+                        "link_name": group["link_name"],
+                        "target_points": int(group["points"].shape[0]),
+                    }
+                    for group in target_groups
+                ],
+                "contact_surface_source": (
+                    "calibrated_inner_finger_regions"
+                    if self.surface_regions is not None
+                    else "robot_spec_finger_contact_links"
+                ),
                 "selected_points_per_finger": {
                     finger: int(values[0].shape[0])
                     for finger, values in targets_np.items()
                 },
                 "semantic_metrics": semantic_metrics,
+                "segment_metrics": segment_metrics,
                 "initial_penetration": initial_penetration,
                 "final_penetration": final_penetration,
                 "config": self.config.__dict__,
             },
         )
+
+    def _target_groups(
+        self,
+        targets_np: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
+        *,
+        surface_normals: torch.Tensor,
+        trans: torch.Tensor,
+        orient: torch.Tensor,
+        joints: torch.Tensor,
+    ) -> list[dict[str, Any]]:
+        groups: list[dict[str, Any]] = []
+        if self.surface_regions is None:
+            for finger, (points, scores, indices) in targets_np.items():
+                index_tensor = torch.as_tensor(
+                    indices, dtype=torch.long, device=self.device
+                )
+                groups.append(
+                    {
+                        "finger": finger,
+                        "segment": "finger",
+                        "link_name": None,
+                        "points": torch.as_tensor(
+                            points, dtype=torch.float32, device=self.device
+                        ),
+                        "scores": torch.as_tensor(
+                            scores, dtype=torch.float32, device=self.device
+                        ),
+                        "normals": surface_normals[index_tensor],
+                    }
+                )
+            return groups
+
+        with torch.no_grad():
+            posed = pose_finger_surface_regions(
+                self.hand_model,
+                self.surface_regions,
+                trans=trans,
+                global_orient=orient,
+                joints=joints,
+            )
+        for finger, (points_np, scores_np, indices_np) in targets_np.items():
+            points = torch.as_tensor(
+                points_np, dtype=torch.float32, device=self.device
+            )
+            scores = torch.as_tensor(
+                scores_np, dtype=torch.float32, device=self.device
+            )
+            indices = torch.as_tensor(
+                indices_np, dtype=torch.long, device=self.device
+            )
+            candidates = [item for item in posed if item[0].finger == finger]
+            patch_distances = torch.stack(
+                [
+                    torch.cdist(points.unsqueeze(0), patch_points[inner].unsqueeze(0))[0]
+                    .min(dim=1)
+                    .values
+                    for _, patch_points, _, inner in candidates
+                ],
+                dim=1,
+            )
+            assignments = patch_distances.argmin(dim=1)
+            for patch_index, (patch, _, _, _) in enumerate(candidates):
+                selected = assignments == patch_index
+                if not bool(selected.any()):
+                    continue
+                groups.append(
+                    {
+                        "finger": finger,
+                        "segment": patch.segment,
+                        "link_name": patch.link_name,
+                        "points": points[selected],
+                        "scores": scores[selected],
+                        "normals": surface_normals[indices[selected]],
+                    }
+                )
+        return groups
+
+    def _posed_region_map(
+        self,
+        trans: torch.Tensor,
+        orient: torch.Tensor,
+        joints: torch.Tensor,
+    ) -> dict[str, tuple[torch.Tensor, torch.Tensor]] | None:
+        if self.surface_regions is None:
+            return None
+        return {
+            patch.link_name: (points[inner], normals[inner])
+            for patch, points, normals, inner in pose_finger_surface_regions(
+                self.hand_model,
+                self.surface_regions,
+                trans=trans,
+                global_orient=orient,
+                joints=joints,
+            )
+        }
+
+    def _segment_metrics(
+        self,
+        trans: torch.Tensor,
+        orient: torch.Tensor,
+        joints: torch.Tensor,
+        groups: list[dict[str, Any]],
+        *,
+        sdf_points: torch.Tensor,
+    ) -> dict[str, dict[str, Any]]:
+        posed_regions = self._posed_region_map(trans, orient, joints)
+        if posed_regions is None:
+            return {}
+        threshold = float(self.config.contact_recall_threshold_m)
+        metrics = {}
+        for group in groups:
+            hand_points = posed_regions[str(group["link_name"])][0]
+            target_distances = torch.cdist(
+                group["points"].unsqueeze(0), hand_points.unsqueeze(0)
+            )[0].min(dim=1).values
+            patch_distances = torch.cdist(
+                hand_points.unsqueeze(0), sdf_points.unsqueeze(0)
+            )[0].min(dim=1).values
+            key = f'{group["finger"]}.{group["segment"]}'
+            metrics[key] = {
+                "target_points": int(group["points"].shape[0]),
+                "target_mean_distance_m": float(target_distances.mean().cpu()),
+                "target_recall": float(
+                    (target_distances <= threshold).float().mean().cpu()
+                ),
+                "inner_patch_contact_fraction": float(
+                    (patch_distances <= threshold).float().mean().cpu()
+                ),
+            }
+        return metrics
+
+    def _group_surface_samples(
+        self,
+        group: dict[str, Any],
+        *,
+        trans: torch.Tensor,
+        orient: torch.Tensor,
+        joints: torch.Tensor,
+        posed_regions: dict[str, tuple[torch.Tensor, torch.Tensor]] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if posed_regions is not None:
+            return posed_regions[str(group["link_name"])]
+        points, normals = self.hand_model.collision_surface_samples(
+            trans=trans,
+            global_orient=orient,
+            joints=joints,
+            samples_per_geometry=int(
+                self.config.collision_surface_samples_per_geometry
+            ),
+            link_names=self.hand_model.spec.finger_contact_links[
+                str(group["finger"])
+            ],
+        )
+        return points[0], normals[0]
+
+    @staticmethod
+    def _finger_targets(
+        groups: list[dict[str, Any]],
+    ) -> dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        by_finger: dict[str, list[torch.Tensor]] = {}
+        for group in groups:
+            by_finger.setdefault(str(group["finger"]), []).append(group["points"])
+        return {
+            finger: (
+                torch.cat(points, dim=0),
+                torch.empty(0, device=points[0].device),
+                torch.empty(0, device=points[0].device),
+            )
+            for finger, points in by_finger.items()
+        }
 
     def evaluate(
         self,
@@ -354,18 +567,29 @@ class SemanticContactRefiner:
         joints: torch.Tensor,
         targets: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
     ) -> dict[str, Any]:
-        hand_groups = []
+        posed_regions = self._posed_region_map(trans, orient, joints)
+        hand_groups: list[torch.Tensor] = []
         hand_labels = []
         for finger_id, finger in enumerate(FINGER_NAMES, start=1):
-            points = self.hand_model.collision_surface_points(
-                trans=trans,
-                global_orient=orient,
-                joints=joints,
-                samples_per_geometry=int(
-                    self.config.collision_surface_samples_per_geometry
-                ),
-                link_names=self.hand_model.spec.finger_contact_links[finger],
-            )[0]
+            if posed_regions is None:
+                points = self.hand_model.collision_surface_points(
+                    trans=trans,
+                    global_orient=orient,
+                    joints=joints,
+                    samples_per_geometry=int(
+                        self.config.collision_surface_samples_per_geometry
+                    ),
+                    link_names=self.hand_model.spec.finger_contact_links[finger],
+                )[0]
+            else:
+                points = torch.cat(
+                    [
+                        posed_regions[patch.link_name][0]
+                        for patch in self.surface_regions.patches
+                        if patch.finger == finger
+                    ],
+                    dim=0,
+                )
             hand_groups.append(points)
             hand_labels.append(
                 torch.full(
@@ -449,7 +673,12 @@ def _select_finger_targets(
         indices = np.flatnonzero(labels == finger_id)
         if indices.size == 0:
             continue
-        order = indices[np.argsort(scores[indices])[-min(count, indices.size) :]]
+        order = _spatially_diverse_contact_indices(
+            object_points,
+            scores,
+            indices,
+            count=min(count, indices.size),
+        )
         selected[finger] = (
             object_points[order].astype(np.float32),
             scores[order].astype(np.float32),
@@ -458,6 +687,54 @@ def _select_finger_targets(
     if not selected:
         raise ValueError("sample has no finger contact targets")
     return selected
+
+
+def _spatially_diverse_contact_indices(
+    points: np.ndarray,
+    scores: np.ndarray,
+    candidates: np.ndarray,
+    *,
+    count: int,
+) -> np.ndarray:
+    """Select confident contact points without collapsing onto one local peak."""
+
+    if count >= candidates.size:
+        return candidates
+    candidate_points = np.asarray(points[candidates], dtype=np.float32)
+    candidate_scores = np.asarray(scores[candidates], dtype=np.float32)
+    score_range = float(candidate_scores.max() - candidate_scores.min())
+    normalized_scores = (
+        (candidate_scores - candidate_scores.min()) / score_range
+        if score_range > 1e-8
+        else np.ones_like(candidate_scores)
+    )
+    selected = [int(candidate_scores.argmax())]
+    min_squared_distance = np.sum(
+        np.square(candidate_points - candidate_points[selected[0]]), axis=1
+    )
+    for _ in range(1, count):
+        priority = min_squared_distance * (0.25 + 0.75 * normalized_scores)
+        priority[np.asarray(selected, dtype=np.int64)] = -1.0
+        next_index = int(priority.argmax())
+        selected.append(next_index)
+        squared_distance = np.sum(
+            np.square(candidate_points - candidate_points[next_index]), axis=1
+        )
+        min_squared_distance = np.minimum(min_squared_distance, squared_distance)
+    return candidates[np.asarray(selected, dtype=np.int64)]
+
+
+def _trimmed_surface_distance_loss(
+    hand_points: torch.Tensor,
+    object_points: torch.Tensor,
+    *,
+    fraction: float,
+) -> torch.Tensor:
+    distances = torch.cdist(
+        hand_points.unsqueeze(0), object_points.unsqueeze(0)
+    )[0].min(dim=1).values
+    count = max(1, int(np.ceil(float(fraction) * distances.shape[0])))
+    return torch.topk(distances, k=count, largest=False).values.square().mean()
 
 
 def _validate_config(config: SemanticContactRefinementConfig) -> None:
@@ -471,6 +748,12 @@ def _validate_config(config: SemanticContactRefinementConfig) -> None:
         raise ValueError("sdf_normal_neighbors must be at least 3")
     if config.collision_surface_samples_per_geometry <= 0:
         raise ValueError("collision_surface_samples_per_geometry must be positive")
+    if not 0.0 <= config.surface_reference_flexion <= 1.0:
+        raise ValueError("surface_reference_flexion must be in [0, 1]")
+    if not 0.0 < config.surface_inner_max_angle_deg < 90.0:
+        raise ValueError("surface_inner_max_angle_deg must be in (0, 90)")
+    if not 0.0 < config.coverage_topk_fraction <= 1.0:
+        raise ValueError("coverage_topk_fraction must be in (0, 1]")
     nonnegative = (
         config.contact_weight,
         config.contact_normal_weight,

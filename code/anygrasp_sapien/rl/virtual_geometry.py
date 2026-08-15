@@ -7,8 +7,8 @@ import numpy as np
 import torch
 from anygrasp_sapien.rl.action_transform import RobotHandTarget
 from anygrasp_sapien.rl.contact_surface_regions import (
-    FingerSurfaceRegions,
     build_sharpa_finger_surface_regions,
+    pose_finger_surface_regions,
 )
 
 
@@ -143,11 +143,11 @@ class VirtualContactEvaluator:
             target.joints, dtype=torch.float32, device=device
         ).reshape(1, -1)
 
-        posed_patches = _pose_surface_regions(
+        posed_patches = pose_finger_surface_regions(
             self.robot_model,
             self.surface_regions,
             trans=trans,
-            orient=orient,
+            global_orient=orient,
             joints=joints,
         )
         semantic_points = torch.cat([item[1] for item in posed_patches], dim=0)
@@ -315,39 +315,6 @@ class _ObjectSurfaceQuery:
     distances: torch.Tensor
     inward_normals: torch.Tensor
     penetration_depths: torch.Tensor
-
-
-def _pose_surface_regions(
-    robot_model,
-    regions: FingerSurfaceRegions,
-    *,
-    trans: torch.Tensor,
-    orient: torch.Tensor,
-    joints: torch.Tensor,
-):
-    root_rotation = robot_model._axis_angle_to_matrix(orient)[0]
-    fk_results = robot_model.chain.forward_kinematics(joints)
-    posed = []
-    for patch in regions.patches:
-        local_points = torch.as_tensor(
-            patch.points_local, dtype=trans.dtype, device=trans.device
-        )
-        local_normals = torch.as_tensor(
-            patch.normals_local, dtype=trans.dtype, device=trans.device
-        )
-        link_transform = fk_results[patch.link_name]
-        link_points = link_transform.transform_points(local_points.unsqueeze(0))[0]
-        link_rotation = link_transform.get_matrix()[0, :3, :3]
-        link_normals = local_normals @ link_rotation.T
-        world_points = link_points @ root_rotation.T + trans[0]
-        world_normals = torch.nn.functional.normalize(
-            link_normals @ root_rotation.T, dim=1
-        )
-        inner_mask = torch.as_tensor(
-            patch.inner_mask, dtype=torch.bool, device=trans.device
-        )
-        posed.append((patch, world_points, world_normals, inner_mask))
-    return posed
 
 
 def _query_object_surface(
