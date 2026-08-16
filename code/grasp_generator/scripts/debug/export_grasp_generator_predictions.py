@@ -797,6 +797,8 @@ def _make_contact_head(checkpoint: dict[str, Any]) -> ContactMapHead:
         "hidden_dim",
         "num_layers",
         "dropout",
+        "num_fingers",
+        "binary_threshold",
     }
     return ContactMapHead(**{key: value for key, value in config.items() if key in allowed})
 

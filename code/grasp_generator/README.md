@@ -265,13 +265,14 @@ OMP_NUM_THREADS=4 PYTHONPATH=code torchrun --standalone --nproc_per_node=8 \
 ```
 
 The contact head always queries the 2048-point GT object-only cloud and uses
-`contact_target_finger` and `contact_distance_finger_m` as supervision. There
-is no scene-point input option. When `--segmentation-cache-root` is present,
-only the frozen backbone reads cached segmentation points; omit the option to
-feed the same GT object-only cloud to both the backbone and contact head. The
-checkpoint records the resulting `object` or `segmentation_cache` runtime
-contract. The current single-channel output represents contact with any finger;
-`contact_finger` retains the per-finger labels for a future multi-class head.
+`contact_target_finger`, `contact_binary_finger`, and `contact_finger` as soft,
+binary, and finger-semantic supervision. There is no scene-point query option.
+When `--segmentation-cache-root` is present, only the frozen backbone reads
+cached segmentation points; omit the option to feed the same GT object-only
+cloud to both the backbone and contact head. The checkpoint records the
+resulting `object` or `segmentation_cache` runtime contract. The output contains
+a soft contact score, a binary mask, and `0=none, 1=thumb, ..., 5=pinky`
+finger labels.
 
 Audit packed GT contact labels:
 
@@ -289,6 +290,37 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
 ```
 
 ## Prediction Exports
+
+### Generated-MANO Geometric Contacts
+
+Use this baseline to generate a finger-semantic contact map directly from the
+MANO pose sampled by the diffusion model. It does not load or use a contact-head
+checkpoint. For every object point, the script queries the nearest surface
+vertex from each of the five MANO finger regions. The closest distance produces
+the soft score, the 5 mm cutoff produces the binary mask, and the nearest finger
+produces the `0=none, 1=thumb, ..., 5=pinky` label.
+
+Run on a deterministic selection of validation objects and grasps:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.debug.export_mano_geometric_contacts \
+  --checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --packed-root /mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts \
+  --segmentation-cache-root /mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v8 \
+  --mano-asset-root data/HandsAndObejects/mano \
+  --output-dir outputs/grasp_generator/mano_geometric_contact_debug \
+  --split val \
+  --num-objects 4 \
+  --grasps-per-object 2 \
+  --diffusion-steps 100 \
+  --mano-betas zero \
+  --seed 0 \
+  --device cuda:0 \
+  --overwrite
+```
+
+### Contact-Head Predictions
 
 Export contact-head predictions:
 

@@ -10,10 +10,14 @@ from torch import nn
 class ContactHeadOutput:
     logits: torch.Tensor
     scores: torch.Tensor
+    binary_logits: torch.Tensor
+    binary: torch.Tensor
+    finger_logits: torch.Tensor
+    finger_labels: torch.Tensor
 
 
 class ContactMapHead(nn.Module):
-    """Per-point contact heatmap head conditioned on frozen MANO prior features."""
+    """Per-point soft, binary, and finger-semantic contact prediction head."""
 
     def __init__(
         self,
@@ -24,6 +28,8 @@ class ContactMapHead(nn.Module):
         hidden_dim: int = 256,
         num_layers: int = 4,
         dropout: float = 0.0,
+        num_fingers: int = 5,
+        binary_threshold: float = 0.5,
     ) -> None:
         super().__init__()
         if point_dim <= 0:
@@ -38,9 +44,15 @@ class ContactMapHead(nn.Module):
             raise ValueError("num_layers must be at least 2")
         if dropout < 0.0:
             raise ValueError("dropout must be non-negative")
+        if num_fingers <= 0:
+            raise ValueError("num_fingers must be positive")
+        if not 0.0 < binary_threshold < 1.0:
+            raise ValueError("binary_threshold must be in (0, 1)")
         self.point_dim = point_dim
         self.condition_dim = condition_dim
         self.latent_dim = latent_dim
+        self.num_fingers = num_fingers
+        self.binary_threshold = binary_threshold
         input_dim = point_dim + condition_dim + latent_dim
         layers: list[nn.Module] = []
         current_dim = input_dim
@@ -50,8 +62,10 @@ class ContactMapHead(nn.Module):
             if dropout > 0.0:
                 layers.append(nn.Dropout(dropout))
             current_dim = hidden_dim
-        layers.append(nn.Linear(current_dim, 1))
-        self.net = nn.Sequential(*layers)
+        self.trunk = nn.Sequential(*layers)
+        self.score_head = nn.Linear(current_dim, 1)
+        self.binary_head = nn.Linear(current_dim, 1)
+        self.finger_head = nn.Linear(current_dim, num_fingers)
 
     def forward(
         self,
@@ -78,5 +92,18 @@ class ContactMapHead(nn.Module):
         batch_size, point_count, _ = points.shape
         global_condition = torch.cat([condition_feature, prior_mu], dim=-1)
         global_condition = global_condition[:, None, :].expand(batch_size, point_count, -1)
-        logits = self.net(torch.cat([points, global_condition], dim=-1)).squeeze(-1)
-        return ContactHeadOutput(logits=logits, scores=torch.sigmoid(logits))
+        features = self.trunk(torch.cat([points, global_condition], dim=-1))
+        logits = self.score_head(features).squeeze(-1)
+        binary_logits = self.binary_head(features).squeeze(-1)
+        binary = torch.sigmoid(binary_logits) >= self.binary_threshold
+        finger_logits = self.finger_head(features)
+        finger_labels = finger_logits.argmax(dim=-1) + 1
+        finger_labels = torch.where(binary, finger_labels, torch.zeros_like(finger_labels))
+        return ContactHeadOutput(
+            logits=logits,
+            scores=torch.sigmoid(logits),
+            binary_logits=binary_logits,
+            binary=binary,
+            finger_logits=finger_logits,
+            finger_labels=finger_labels,
+        )

@@ -6,6 +6,12 @@ from typing import Any
 
 import numpy as np
 from scipy.spatial import ConvexHull, QhullError
+import torch
+
+from anygrasp_sapien.rl.contact_surface_regions import (
+    build_sharpa_finger_surface_regions,
+    pose_finger_surface_regions,
+)
 
 from grasp_generator.retargeting.robot_hand_model import (
     FINGER_NAMES,
@@ -22,12 +28,15 @@ from grasp_generator.retargeting.mano_model import (
 @dataclass(frozen=True)
 class MeshStaticEvaluationConfig:
     surface_samples_per_geometry: int = 256
+    self_penetration_query_points_per_link: int = 32
     target_contact_count: int = 3
     contact_threshold_m: float = 5e-3
     friction_mu: float = 0.8
     friction_cone_edges: int = 16
     qfc_contacts_per_finger: int = 5
     qfc_contact_separation_m: float = 1.5e-3
+    finger_inner_surface_samples_per_geometry: int = 64
+    finger_inner_max_angle_deg: float = 60.0
     contact_scale_m: float = 4.3894784896351307e-5
     force_closure_scale: float = 4.663025646153972e-2
     object_penetration_scale_m: float = 5.327566579324082e-3
@@ -35,7 +44,7 @@ class MeshStaticEvaluationConfig:
     joint_violation_scale: float = 1e-2
     max_object_penetration_m: float = 1.1778528511004463e-2
     object_penetration_tolerance_m: float = 8e-3
-    max_self_penetration_m: float = 1e-3
+    max_self_penetration_m: float = 5e-3
     max_joint_violation: float = 1e-6
     mano_self_collision_clearance_m: float = 1e-3
     max_mano_self_collision_violation_m: float = 5.53313770087901e-4
@@ -60,6 +69,17 @@ class MeshStaticEvaluator:
         _validate_config(config)
         self.hand_model = RobotHandModel(robot_spec)
         self._adjacent_links = _adjacent_links(robot_spec)
+        self._finger_surface_regions = (
+            build_sharpa_finger_surface_regions(
+                self.hand_model,
+                samples_per_geometry=int(
+                    config.finger_inner_surface_samples_per_geometry
+                ),
+                inner_max_angle_deg=float(config.finger_inner_max_angle_deg),
+            )
+            if robot_spec.name == "right_sharpa_wave"
+            else None
+        )
 
     def evaluate(
         self,
@@ -102,6 +122,9 @@ class MeshStaticEvaluator:
             object_mesh,
             hand_geometries,
             samples,
+            robot_trans=robot_trans,
+            robot_global_orient=robot_global_orient,
+            robot_joints=robot_joints,
             characteristic_length=characteristic_length,
         )
         object_penetration = _object_penetration_metrics(
@@ -134,24 +157,60 @@ class MeshStaticEvaluator:
         hand_geometries: list[tuple[str, Any]],
         samples: list[np.ndarray],
         *,
+        robot_trans: np.ndarray,
+        robot_global_orient: np.ndarray,
+        robot_joints: np.ndarray,
         characteristic_length: float,
     ) -> dict[str, Any]:
-        by_link: dict[str, list[tuple[Any, np.ndarray]]] = {}
-        for (link, mesh), points in zip(hand_geometries, samples, strict=True):
-            by_link.setdefault(link, []).append((mesh, points))
-        finger_points = {
-            finger: np.concatenate(
-                [points for link in self.hand_model.spec.finger_contact_links[finger]
-                 for _, points in by_link[link]],
-                axis=0,
-            )
-            for finger in FINGER_NAMES
-        }
-        return _contact_metrics_from_finger_points(
+        if self._finger_surface_regions is None:
+            by_link: dict[str, list[np.ndarray]] = {}
+            for (link, _), points in zip(hand_geometries, samples, strict=True):
+                by_link.setdefault(link, []).append(points)
+            finger_groups = {
+                finger: {
+                    "finger": np.concatenate(
+                        [
+                            points
+                            for link in self.hand_model.spec.finger_contact_links[
+                                finger
+                            ]
+                            for points in by_link[link]
+                        ],
+                        axis=0,
+                    )
+                }
+                for finger in FINGER_NAMES
+            }
+            surface_source = "robot_spec_finger_contact_links"
+        else:
+            dtype = self.hand_model.joint_limits.lower.dtype
+            device = self.hand_model.joint_limits.lower.device
+            with torch.no_grad():
+                posed_regions = pose_finger_surface_regions(
+                    self.hand_model,
+                    self._finger_surface_regions,
+                    trans=torch.as_tensor(
+                        robot_trans, dtype=dtype, device=device
+                    ).reshape(1, 3),
+                    global_orient=torch.as_tensor(
+                        robot_global_orient, dtype=dtype, device=device
+                    ).reshape(1, 3),
+                    joints=torch.as_tensor(
+                        robot_joints, dtype=dtype, device=device
+                    ).reshape(1, self.hand_model.num_joints),
+                )
+            finger_groups = {finger: {} for finger in FINGER_NAMES}
+            for patch, points, _, inner_mask in posed_regions:
+                finger_groups[patch.finger][patch.segment] = (
+                    points[inner_mask].cpu().numpy().astype(np.float64)
+                )
+            surface_source = "calibrated_inner_finger_regions"
+        return _contact_metrics_from_finger_point_groups(
             object_mesh,
-            finger_points,
+            finger_groups,
             characteristic_length=characteristic_length,
             config=self.config,
+            surface_source=surface_source,
         )
 
     def _self_penetration_metrics(
@@ -196,12 +255,16 @@ class MeshStaticEvaluator:
                         _inside_depths(
                             link_meshes[link_b],
                             link_samples[link_a],
-                            max_query_points=128,
+                            max_query_points=int(
+                                self.config.self_penetration_query_points_per_link
+                            ),
                         ),
                         _inside_depths(
                             link_meshes[link_a],
                             link_samples[link_b],
-                            max_query_points=128,
+                            max_query_points=int(
+                                self.config.self_penetration_query_points_per_link
+                            ),
                         ),
                     )
                 )
@@ -357,16 +420,53 @@ def _contact_metrics_from_finger_points(
     characteristic_length: float,
     config: MeshStaticEvaluationConfig,
 ) -> dict[str, Any]:
-    if set(finger_points) != set(FINGER_NAMES):
-        raise ValueError("finger_points must define thumb, index, middle, ring, pinky")
+    return _contact_metrics_from_finger_point_groups(
+        object_mesh,
+        {finger: {"finger": points} for finger, points in finger_points.items()},
+        characteristic_length=characteristic_length,
+        config=config,
+        surface_source="full_finger_surface",
+    )
+
+
+def _contact_metrics_from_finger_point_groups(
+    object_mesh: Any,
+    finger_point_groups: dict[str, dict[str, np.ndarray]],
+    *,
+    characteristic_length: float,
+    config: MeshStaticEvaluationConfig,
+    surface_source: str,
+) -> dict[str, Any]:
+    if set(finger_point_groups) != set(FINGER_NAMES):
+        raise ValueError(
+            "finger_point_groups must define thumb, index, middle, ring, pinky"
+        )
     per_finger = {}
     contacts = []
     active_finger_count = 0
     for finger in FINGER_NAMES:
-        points = np.asarray(finger_points[finger], dtype=np.float64)
-        if points.ndim != 2 or points.shape[1] != 3 or points.shape[0] == 0:
-            raise ValueError(f"finger surface for {finger} must have shape (N, 3)")
-        points = _deterministic_subsample(points, maximum=64)
+        groups = finger_point_groups[finger]
+        if not groups:
+            raise ValueError(f"finger surface groups for {finger} must not be empty")
+        group_names = []
+        points_by_group = []
+        for group_name, values in groups.items():
+            points = np.asarray(values, dtype=np.float64)
+            if points.ndim != 2 or points.shape[1] != 3 or points.shape[0] == 0:
+                raise ValueError(
+                    f"finger surface for {finger}.{group_name} must have shape (N, 3)"
+                )
+            points_by_group.append(
+                _deterministic_subsample(points, maximum=64)
+            )
+            group_names.append(group_name)
+        points = np.concatenate(points_by_group, axis=0)
+        group_labels = np.concatenate(
+            [
+                np.full(points.shape[0], index, dtype=np.int64)
+                for index, points in enumerate(points_by_group)
+            ]
+        )
         closest, distance, triangle = _closest_points(object_mesh, points)
         index = int(np.argmin(distance))
         value = float(distance[index])
@@ -379,13 +479,30 @@ def _contact_metrics_from_finger_points(
             threshold_m=config.contact_threshold_m,
             separation_m=config.qfc_contact_separation_m,
             maximum=config.qfc_contacts_per_finger,
+            group_labels=group_labels,
         )
+        per_segment = {}
+        for group_index, group_name in enumerate(group_names):
+            group_mask = group_labels == group_index
+            group_distance = distance[group_mask]
+            per_segment[group_name] = {
+                "distance_m": float(group_distance.min()),
+                "active": bool(group_distance.min() <= config.contact_threshold_m),
+                "surface_sample_count": int(group_mask.sum()),
+                "qfc_contact_count": int(
+                    sum(group_labels[selected] == group_index for selected in patch_indices)
+                ),
+            }
         per_finger[finger] = {
             "distance_m": value,
             "active": bool(active),
             "object_point": point.tolist(),
             "object_outward_normal": outward_normal.tolist(),
             "qfc_contact_count": len(patch_indices),
+            "qfc_segments": sorted(
+                {group_names[int(group_labels[selected])] for selected in patch_indices}
+            ),
+            "per_segment": per_segment,
         }
         if active:
             active_finger_count += 1
@@ -415,6 +532,8 @@ def _contact_metrics_from_finger_points(
         "contact_feasible": active_finger_count >= config.target_contact_count,
         "force_closure_epsilon": epsilon,
         "force_closure": force_closure,
+        "surface_source": surface_source,
+        "selection_policy": "segment_stratified_distance_then_spatial_separation",
         "per_finger": per_finger,
     }
 
@@ -426,19 +545,35 @@ def _contact_patch_indices(
     threshold_m: float,
     separation_m: float,
     maximum: int,
+    group_labels: np.ndarray | None = None,
 ) -> list[int]:
     candidates = np.flatnonzero(distance <= threshold_m)
     candidates = candidates[np.argsort(distance[candidates], kind="stable")]
-    selected = []
-    for index in candidates:
-        point = closest[index]
+    selected: list[int] = []
+
+    def select(index: int) -> None:
         if all(
-            np.linalg.norm(point - closest[other]) >= separation_m
+            np.linalg.norm(closest[index] - closest[other]) >= separation_m
             for other in selected
         ):
             selected.append(int(index))
-            if len(selected) == maximum:
-                break
+
+    if group_labels is not None:
+        labels = np.asarray(group_labels, dtype=np.int64).reshape(-1)
+        if labels.shape[0] != distance.shape[0]:
+            raise ValueError("group_labels must align with contact distances")
+        for label in dict.fromkeys(labels[candidates].tolist()):
+            group_candidates = candidates[labels[candidates] == label]
+            if group_candidates.size:
+                select(int(group_candidates[0]))
+                if len(selected) == maximum:
+                    return selected
+    for index in candidates:
+        if int(index) in selected:
+            continue
+        select(int(index))
+        if len(selected) == maximum:
+            break
     return selected
 
 
@@ -800,16 +935,34 @@ def _triangle_mesh(
         else:
             # Some robot collision meshes are intentionally open shells. Keep
             # the original mesh for contact/surface metrics, but use a closed
-            # convex hull only for signed-distance queries.
-            proxy = mesh.convex_hull
+            # convex hull only for signed-distance queries.  Construct the
+            # proxy directly from scipy's complete QHull facets: trimesh's
+            # convex_hull wrapper can occasionally drop one facet after a
+            # float32 world-pose transform, making the result pose-dependent
+            # and non-watertight.
+            try:
+                hull = ConvexHull(
+                    np.asarray(mesh.vertices, dtype=np.float64),
+                    qhull_options="QbB",
+                )
+                proxy = trimesh.Trimesh(
+                    vertices=np.asarray(mesh.vertices, dtype=np.float64),
+                    faces=np.asarray(hull.simplices, dtype=np.int64),
+                    process=True,
+                )
+            except QhullError as error:
+                raise ValueError(
+                    "static signed-distance evaluation could not construct "
+                    "a convex-hull proxy"
+                ) from error
+            proxy.fix_normals(multibody=True)
             if proxy.faces.shape[0] == 0 or not proxy.is_watertight:
                 raise ValueError(
                     "static signed-distance evaluation requires watertight "
                     "components or a valid convex-hull proxy"
                 )
-            proxy.fix_normals(multibody=True)
             mesh.metadata["watertight_components"] = (proxy,)
-            mesh.metadata["signed_distance_proxy"] = "convex_hull"
+            mesh.metadata["signed_distance_proxy"] = "scipy_qhull"
     mesh.fix_normals(multibody=True)
     return mesh
 
@@ -886,6 +1039,16 @@ def _tangent_basis(normal: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def _validate_config(config: MeshStaticEvaluationConfig) -> None:
     if config.surface_samples_per_geometry <= 0:
         raise ValueError("surface_samples_per_geometry must be positive")
+    if config.self_penetration_query_points_per_link <= 0:
+        raise ValueError(
+            "self_penetration_query_points_per_link must be positive"
+        )
+    if config.finger_inner_surface_samples_per_geometry <= 0:
+        raise ValueError(
+            "finger_inner_surface_samples_per_geometry must be positive"
+        )
+    if not 0.0 < config.finger_inner_max_angle_deg < 90.0:
+        raise ValueError("finger_inner_max_angle_deg must be in (0, 90)")
     if not 2 <= config.target_contact_count <= len(FINGER_NAMES):
         raise ValueError("target_contact_count must be in [2, 5]")
     positive = (

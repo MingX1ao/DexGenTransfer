@@ -50,6 +50,8 @@ class GeneratorRuntimeOutput:
     segmentation_scores: np.ndarray
     contact_points: np.ndarray | None
     contact_scores: np.ndarray | None
+    contact_binary: np.ndarray | None
+    contact_finger_labels: np.ndarray | None
     object_center: np.ndarray
     condition_feature: np.ndarray
     partial_sa2_points_world: np.ndarray
@@ -261,6 +263,8 @@ class GeneratorRuntime:
 
         contact_raw = None
         contact_scores = None
+        contact_binary = None
+        contact_finger_labels = None
         if self.contact_head is not None:
             assert self.contact_source is not None
             assert self.contact_translation is not None
@@ -291,6 +295,16 @@ class GeneratorRuntime:
             contact_scores = (
                 contact_output.scores[0].detach().cpu().numpy().astype(np.float32)
             )
+            contact_binary = (
+                contact_output.binary[0].detach().cpu().numpy().astype(np.float32)
+            )
+            contact_finger_labels = (
+                contact_output.finger_labels[0]
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(np.int64)
+            )
 
         init_orient = None
         if self.hand_adapter.orient_seed_from_mano_frame is not None:
@@ -320,6 +334,8 @@ class GeneratorRuntime:
             segmentation_scores=segmentation_scores,
             contact_points=contact_raw,
             contact_scores=contact_scores,
+            contact_binary=contact_binary,
+            contact_finger_labels=contact_finger_labels,
             object_center=object_center,
             condition_feature=prediction.condition_feature[0]
             .detach()
@@ -588,7 +604,16 @@ def _resolve_posterior_conditioning(
 
 def _make_contact_head(checkpoint: dict[str, Any]) -> ContactMapHead:
     config = dict(checkpoint.get("contact_head_config", {}))
-    allowed = {"point_dim", "condition_dim", "latent_dim", "hidden_dim", "num_layers", "dropout"}
+    allowed = {
+        "point_dim",
+        "condition_dim",
+        "latent_dim",
+        "hidden_dim",
+        "num_layers",
+        "dropout",
+        "num_fingers",
+        "binary_threshold",
+    }
     return ContactMapHead(**{key: value for key, value in config.items() if key in allowed})
 
 

@@ -47,6 +47,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--positive-weight-alpha", type=float, default=10.0)
     parser.add_argument("--mse-weight", type=float, default=0.25)
+    parser.add_argument("--binary-weight", type=float, default=1.0)
+    parser.add_argument("--finger-weight", type=float, default=1.0)
     parser.add_argument("--hidden-dim", type=int, default=256)
     parser.add_argument("--num-layers", type=int, default=4)
     parser.add_argument("--dropout", type=float, default=0.0)
@@ -287,6 +289,8 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
             train=True,
             positive_weight_alpha=float(args.positive_weight_alpha),
             mse_weight=float(args.mse_weight),
+            binary_weight=float(args.binary_weight),
+            finger_weight=float(args.finger_weight),
             amp_dtype=amp_dtype,
             use_amp=use_amp,
             scaler=scaler,
@@ -306,6 +310,8 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
             train=False,
             positive_weight_alpha=float(args.positive_weight_alpha),
             mse_weight=float(args.mse_weight),
+            binary_weight=float(args.binary_weight),
+            finger_weight=float(args.finger_weight),
             amp_dtype=amp_dtype,
             use_amp=use_amp,
             scaler=None,
@@ -339,7 +345,11 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
                 coordinate_contract=train_dataset.metadata.get("coordinate_contract"),
             )
             torch.save(checkpoint_payload, latest_path)
-            selection = float(metrics["val_heatmap_correlation"]) + float(metrics["val_topk_recall"])
+            selection = (
+                float(metrics["val_heatmap_correlation"])
+                + float(metrics["val_topk_recall"])
+                + float(metrics["val_finger_accuracy"])
+            )
             if selection > best_metric:
                 best_metric = selection
                 best_epoch = epoch
@@ -353,7 +363,9 @@ def train_contact_head(args: argparse.Namespace) -> dict[str, Any]:
         "run_dir": run_dir.as_posix(),
         "best_checkpoint_path": best_path.as_posix(),
         "latest_checkpoint_path": latest_path.as_posix(),
-        "best_metric_name": "val_heatmap_correlation + val_topk_recall",
+        "best_metric_name": (
+            "val_heatmap_correlation + val_topk_recall + val_finger_accuracy"
+        ),
         "best_selection_score": best_metric,
         "best_epoch": best_epoch,
         "train_sample_count": len(train_dataset),
@@ -379,6 +391,8 @@ def _run_epoch(
     train: bool,
     positive_weight_alpha: float,
     mse_weight: float,
+    binary_weight: float,
+    finger_weight: float,
     amp_dtype: torch.dtype | None,
     use_amp: bool,
     scaler: torch.cuda.amp.GradScaler | None,
@@ -428,11 +442,27 @@ def _run_epoch(
                     f"points={tuple(contact_points.shape)}, target={tuple(target.shape)}"
                 )
             finger_labels = batch.get("contact_finger")
-            if isinstance(finger_labels, torch.Tensor) and finger_labels.shape != target.shape:
+            binary_target = batch.get("contact_binary_finger")
+            if not isinstance(binary_target, torch.Tensor):
+                raise KeyError("contact-head training requires contact_binary_finger")
+            if not isinstance(finger_labels, torch.Tensor):
+                raise KeyError("contact-head training requires contact_finger")
+            binary_target = binary_target.to(device, non_blocking=True)
+            finger_labels = finger_labels.to(device, non_blocking=True)
+            if binary_target.shape != target.shape:
+                raise ValueError(
+                    "contact_binary_finger must align with object-only targets: "
+                    f"binary={tuple(binary_target.shape)}, target={tuple(target.shape)}"
+                )
+            if finger_labels.shape != target.shape:
                 raise ValueError(
                     "contact_finger must align with object-only targets: "
                     f"labels={tuple(finger_labels.shape)}, target={tuple(target.shape)}"
                 )
+            if bool(((finger_labels < 0) | (finger_labels > 5)).any()):
+                raise ValueError("contact_finger labels must be in [0, 5]")
+            if not torch.equal(finger_labels > 0, binary_target > 0.5):
+                raise ValueError("contact binary mask and finger labels disagree")
             with torch.no_grad():
                 with _autocast_context(device=device, dtype=amp_dtype, enabled=use_amp):
                     encoded = backbone.encoder(backbone_points)
@@ -453,7 +483,26 @@ def _run_epoch(
                     weight=weights,
                 )
                 mse = torch.mean(weights * torch.square(output.scores - target))
-                loss = bce + float(mse_weight) * mse
+                binary_weights = 1.0 + float(positive_weight_alpha) * binary_target
+                binary_bce = torch.nn.functional.binary_cross_entropy_with_logits(
+                    output.binary_logits,
+                    binary_target,
+                    weight=binary_weights,
+                )
+                active = finger_labels > 0
+                if bool(active.any()):
+                    finger_ce = torch.nn.functional.cross_entropy(
+                        output.finger_logits[active],
+                        finger_labels[active] - 1,
+                    )
+                else:
+                    finger_ce = output.finger_logits.sum() * 0.0
+                loss = (
+                    bce
+                    + float(mse_weight) * mse
+                    + float(binary_weight) * binary_bce
+                    + float(finger_weight) * finger_ce
+                )
             if train:
                 if optimizer is None:
                     raise RuntimeError("optimizer is required for training")
@@ -469,6 +518,16 @@ def _run_epoch(
             stats.update("loss", loss, weight=batch_size)
             stats.update("bce", bce, weight=batch_size)
             stats.update("mse", mse, weight=batch_size)
+            stats.update("binary_bce", binary_bce, weight=batch_size)
+            stats.update("finger_ce", finger_ce, weight=batch_size)
+            binary_metrics = _binary_metrics(output.binary.detach(), binary_target.detach())
+            for name, value in binary_metrics.items():
+                stats.update(name, value, weight=batch_size)
+            stats.update(
+                "finger_accuracy",
+                _finger_accuracy(output.finger_labels.detach(), finger_labels.detach()),
+                weight=batch_size,
+            )
             stats.update("heatmap_correlation", _batch_correlations(output.scores.detach(), target.detach()).mean(), weight=batch_size)
             stats.update("topk_recall", _batch_topk_recall(output.scores.detach(), target.detach()).mean(), weight=batch_size)
             if isinstance(distance, torch.Tensor):
@@ -508,6 +567,33 @@ def _batch_topk_distance(scores: torch.Tensor, distance: torch.Tensor) -> torch.
     topk = torch.topk(scores, k=k, dim=1).indices
     selected = torch.gather(distance, dim=1, index=topk)
     return selected.mean(dim=1)
+
+
+def _binary_metrics(
+    prediction: torch.Tensor,
+    target: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+    predicted = prediction.bool()
+    expected = target > 0.5
+    true_positive = (predicted & expected).sum().float()
+    predicted_positive = predicted.sum().clamp(min=1).float()
+    expected_positive = expected.sum().clamp(min=1).float()
+    union = (predicted | expected).sum().clamp(min=1).float()
+    return {
+        "binary_precision": true_positive / predicted_positive,
+        "binary_recall": true_positive / expected_positive,
+        "binary_iou": true_positive / union,
+    }
+
+
+def _finger_accuracy(
+    prediction: torch.Tensor,
+    target: torch.Tensor,
+) -> torch.Tensor:
+    active = target > 0
+    if not bool(active.any()):
+        return prediction.new_tensor(0.0, dtype=torch.float32)
+    return (prediction[active] == target[active]).float().mean()
 
 
 def _load_backbone_checkpoint(
@@ -585,17 +671,24 @@ def _make_checkpoint(
         "coordinate_contract": coordinate_contract,
         "pointcloud_view": pointcloud_view,
         "contact_contract": {
+            "version": 2,
             "point_source": "gt_object_partial_points_world",
             "soft_target": "contact_target_finger",
             "distance_m": "contact_distance_finger_m",
             "binary_target": "contact_binary_finger",
             "finger_label": "contact_finger (0=none, 1=thumb, 2=index, 3=middle, 4=ring, 5=pinky)",
-            "output": "single-channel any-finger contact heatmap",
+            "output": {
+                "scores": "single-channel any-finger soft contact heatmap",
+                "binary": "single-channel binary contact mask",
+                "finger_labels": "0=none, 1=thumb, 2=index, 3=middle, 4=ring, 5=pinky",
+            },
         },
         "contact_head_config": {
             "hidden_dim": int(args.hidden_dim),
             "num_layers": int(args.num_layers),
             "dropout": float(args.dropout),
+            "num_fingers": 5,
+            "binary_threshold": 0.5,
         },
     }
     if isinstance(target_normalization, dict):
@@ -761,6 +854,10 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--positive-weight-alpha must be non-negative")
     if args.mse_weight < 0.0:
         raise ValueError("--mse-weight must be non-negative")
+    if args.binary_weight < 0.0:
+        raise ValueError("--binary-weight must be non-negative")
+    if args.finger_weight < 0.0:
+        raise ValueError("--finger-weight must be non-negative")
     if args.save_every < 0:
         raise ValueError("--save-every must be non-negative")
     if args.prefetch_factor <= 0:

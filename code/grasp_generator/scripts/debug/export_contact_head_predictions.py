@@ -31,6 +31,17 @@ from grasp_generator.scripts.debug.sample_selection import (
 
 PARTIAL_COLOR = (80, 170, 255)
 FULL_COLOR = (180, 180, 180)
+FINGER_COLORS = np.asarray(
+    [
+        (120, 120, 120),
+        (230, 70, 70),
+        (70, 170, 255),
+        (80, 200, 110),
+        (245, 180, 55),
+        (180, 90, 220),
+    ],
+    dtype=np.uint8,
+)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -238,7 +249,11 @@ def _export_one_sample(
         )
     scores = output.scores.squeeze(0).detach().cpu().numpy().astype(np.float32)
     logits = output.logits.squeeze(0).detach().cpu().numpy().astype(np.float32)
+    binary = output.binary.squeeze(0).detach().cpu().numpy().astype(np.float32)
+    finger_labels = output.finger_labels.squeeze(0).detach().cpu().numpy().astype(np.int64)
     target = sample["contact_target_finger"].detach().cpu().numpy().astype(np.float32)
+    binary_target = sample["contact_binary_finger"].detach().cpu().numpy().astype(np.float32)
+    finger_target = sample["contact_finger"].detach().cpu().numpy().astype(np.int64)
     distance = sample["contact_distance_finger_m"].detach().cpu().numpy().astype(np.float32)
     if "partial_points_world" in sample:
         partial_world = sample["gt_object_partial_points_world"].detach().cpu().numpy().astype(np.float32)
@@ -257,6 +272,8 @@ def _export_one_sample(
         "gt_contact_world": output_dir / "contact_gt_world.ply",
         "pred_contact_world": output_dir / "contact_pred_world.ply",
         "abs_error_world": output_dir / "contact_abs_error_world.ply",
+        "gt_fingers_world": output_dir / "contact_fingers_gt_world.ply",
+        "pred_fingers_world": output_dir / "contact_fingers_pred_world.ply",
     }
     write_colored_point_cloud_ply(
         paths["partial_world"],
@@ -278,8 +295,25 @@ def _export_one_sample(
     write_colored_point_cloud_ply(
         paths["abs_error_world"], partial_world, _heatmap_colors(abs_error)
     )
+    write_colored_point_cloud_ply(
+        paths["gt_fingers_world"], partial_world, FINGER_COLORS[finger_target]
+    )
+    write_colored_point_cloud_ply(
+        paths["pred_fingers_world"], partial_world, FINGER_COLORS[finger_labels]
+    )
 
     metrics = _contact_metrics(scores=scores, target=target, distance=distance)
+    active = finger_target > 0
+    metrics.update(
+        {
+            "binary_accuracy": float(np.mean(binary == (binary_target > 0.5))),
+            "finger_accuracy": (
+                float(np.mean(finger_labels[active] == finger_target[active]))
+                if np.any(active)
+                else 0.0
+            ),
+        }
+    )
     metadata = {
         "sample_index": int(sample_index),
         "dataset_index": int(sample.get("dataset_index", sample_index)),
@@ -298,6 +332,8 @@ def _export_one_sample(
         "logit_max": float(np.max(logits)) if logits.size else 0.0,
         "target_max": float(np.max(target)) if target.size else 0.0,
         "target_mean": float(np.mean(target)) if target.size else 0.0,
+        "predicted_contact_count": int(np.count_nonzero(binary)),
+        "target_contact_count": int(np.count_nonzero(binary_target > 0.5)),
         "distance_min_m": float(np.min(distance)) if distance.size else 0.0,
         "distance_mean_m": float(np.mean(distance)) if distance.size else 0.0,
         "metrics": metrics,
@@ -316,6 +352,8 @@ def _make_contact_head(checkpoint: dict[str, Any]) -> ContactMapHead:
         "hidden_dim",
         "num_layers",
         "dropout",
+        "num_fingers",
+        "binary_threshold",
     }
     return ContactMapHead(**{key: value for key, value in config.items() if key in allowed})
 
