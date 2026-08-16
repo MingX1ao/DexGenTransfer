@@ -112,7 +112,11 @@ The exporter writes `finger_contact_labels.ply`, `finger_contact_target.ply`,
 ## Grasp Generator Planning and Execution
 
 By default, the script only plans a grasp and exports debug artifacts. Add
-`--execute` to execute the grasp.
+`--execute` to execute the grasp. The generated MANO mesh defines a five-channel
+geometric semantic-contact map (thumb through pinky), which refines the
+retargeted hand before execution. Execution uses the free-hand robot: it closes
+at the refined root pose, contracts toward the joint upper limits, settles, and
+lifts.
 
 ```bash
 python code/anygrasp_sapien/scripts/debug/execute_generator_grasp.py \
@@ -120,7 +124,6 @@ python code/anygrasp_sapien/scripts/debug/execute_generator_grasp.py \
   --hand-type sharpa_wave_right \
   --obj-id 2 --seed 0 \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
-  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260805_121258/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
   --output-dir outputs/anygrasp_sapien/execute_generator_grasp_seed0_obj2
 ```
@@ -175,7 +178,6 @@ python code/anygrasp_sapien/scripts/debug/batch_execute_generator_grasps.py \
   --env-id SharpaPickSpecificSingleYCB-v1 \
   --hand-type sharpa_wave_right \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
-  --contact-checkpoint outputs/grasp_generator/train_contact_head/20260805_121258/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt
 ```
 
