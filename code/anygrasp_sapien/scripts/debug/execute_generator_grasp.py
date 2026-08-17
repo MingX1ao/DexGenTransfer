@@ -78,7 +78,13 @@ def parse_args() -> argparse.Namespace:
         type=float,
         nargs=2,
         default=(0.0, 0.0),
-        help="World-frame center of the 0.2 x 0.2 m object spawn region.",
+        help="Exact world-frame x and y coordinates used for the object.",
+    )
+    parser.add_argument(
+        "--object-yaw-deg",
+        type=float,
+        default=0.0,
+        help="Exact world-frame object yaw in degrees.",
     )
     parser.add_argument(
         "--video-cameras",
@@ -107,7 +113,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--retarget-landmark-fit-steps", type=int, default=75)
     parser.add_argument("--contact-sigma-m", type=float, default=0.01)
     parser.add_argument("--contact-d-max-m", type=float, default=0.03)
-    parser.add_argument("--contact-binary-threshold-m", type=float, default=0.01)
+    parser.add_argument("--contact-binary-threshold-m", type=float, default=0.010)
     parser.add_argument(
         "--finger-segments",
         nargs="+",
@@ -143,6 +149,22 @@ def parse_args() -> argparse.Namespace:
         "--semantic-coverage-weight",
         type=float,
         default=DEFAULT_SEMANTIC_REFINEMENT.coverage_weight,
+    )
+    parser.add_argument(
+        "--semantic-thumb-loss-weight",
+        type=float,
+        default=DEFAULT_SEMANTIC_REFINEMENT.thumb_loss_weight,
+        help=(
+            "Relative thumb weight in semantic contact, normal, and coverage losses."
+        ),
+    )
+    parser.add_argument(
+        "--semantic-pinky-loss-weight",
+        type=float,
+        default=DEFAULT_SEMANTIC_REFINEMENT.pinky_loss_weight,
+        help=(
+            "Relative pinky weight in semantic contact, normal, and coverage losses."
+        ),
     )
     parser.add_argument(
         "--semantic-coverage-topk-fraction",
@@ -233,6 +255,11 @@ def main() -> None:
         raise ValueError("--contact-binary-threshold-m must not exceed --contact-d-max-m")
     if args.semantic_refine_steps < 0:
         raise ValueError("--semantic-refine-steps must be positive")
+    if (
+        args.semantic_thumb_loss_weight <= 0
+        or args.semantic_pinky_loss_weight <= 0
+    ):
+        raise ValueError("semantic thumb and pinky loss weights must be positive")
     if not 0.0 <= args.contract_fraction <= 1.0:
         raise ValueError("--contract-fraction must be between 0 and 1")
     if args.contract_steps <= 0:
@@ -257,6 +284,12 @@ def main() -> None:
     )
     try:
         obs, _ = env.reset(seed=args.seed)
+        _set_object_planar_pose(
+            env,
+            xy=tuple(args.object_spawn_center_xy),
+            yaw_deg=float(args.object_yaw_deg),
+        )
+        obs = env.unwrapped.get_obs()
         frames = {
             name: copy_rgbd_frame(extract_base_camera_rgbd(obs, name))
             for name in pointcloud_cameras
@@ -314,6 +347,8 @@ def main() -> None:
                 contact_weight=float(args.semantic_contact_weight),
                 contact_normal_weight=float(args.semantic_contact_normal_weight),
                 coverage_weight=float(args.semantic_coverage_weight),
+                thumb_loss_weight=float(args.semantic_thumb_loss_weight),
+                pinky_loss_weight=float(args.semantic_pinky_loss_weight),
                 coverage_topk_fraction=float(
                     args.semantic_coverage_topk_fraction
                 ),
@@ -395,14 +430,15 @@ def main() -> None:
             "video_cameras": video_cameras,
             "obj_id": int(args.obj_id),
             "object_spawn_center_xy": list(args.object_spawn_center_xy),
+            "object_yaw_deg": float(args.object_yaw_deg),
             "object_spawn_range_xy": [
                 [
-                    float(args.object_spawn_center_xy[0] - 0.1),
-                    float(args.object_spawn_center_xy[0] + 0.1),
+                    float(args.object_spawn_center_xy[0]),
+                    float(args.object_spawn_center_xy[0]),
                 ],
                 [
-                    float(args.object_spawn_center_xy[1] - 0.1),
-                    float(args.object_spawn_center_xy[1] + 0.1),
+                    float(args.object_spawn_center_xy[1]),
+                    float(args.object_spawn_center_xy[1]),
                 ],
             ],
             "seed": int(args.seed),
@@ -657,6 +693,29 @@ def _pointcloud_stats(points: np.ndarray) -> dict[str, object]:
         "norm_max": float(norms.max()),
         "norm_mean": float(norms.mean()),
     }
+
+
+def _set_object_planar_pose(
+    env,
+    *,
+    xy: tuple[float, float],
+    yaw_deg: float,
+) -> None:
+    """Fix object x, y, and yaw while preserving RoboDex's tabletop z."""
+    from mani_skill.utils.structs.pose import Pose
+
+    base_env = env.unwrapped
+    position = base_env.obj.pose.p.clone()
+    position[:, 0] = float(xy[0])
+    position[:, 1] = float(xy[1])
+
+    yaw = np.deg2rad(yaw_deg)
+    orientation = base_env.obj.pose.q.clone()
+    orientation[:, 0] = np.cos(yaw / 2.0)
+    orientation[:, 1] = 0.0
+    orientation[:, 2] = 0.0
+    orientation[:, 3] = np.sin(yaw / 2.0)
+    base_env.obj.set_pose(Pose.create_from_pq(p=position, q=orientation))
 
 
 def _score_stats(scores: np.ndarray) -> dict[str, float]:

@@ -35,10 +35,12 @@ class SemanticContactRefinementConfig:
     contact_weight: float = 5.0
     contact_normal_weight: float = 1.5e-2
     coverage_weight: float = 0.25
-    seed_weight: float = 1.5
+    thumb_loss_weight: float = 5.0
+    pinky_loss_weight: float = 1.0
+    seed_weight: float = 0.2
     joint_limit_weight: float = 5.0
     wrist_weight: float = 2.0
-    penetration_weight: float = 40.0
+    penetration_weight: float = 10.0
     penetration_margin_m: float = 4e-3
     sdf_normal_neighbors: int = 16
     collision_surface_samples_per_geometry: int = 64
@@ -160,6 +162,7 @@ class SemanticContactRefiner:
             contact_losses = []
             normal_losses = []
             coverage_losses = []
+            loss_fingers = []
             posed_regions = self._posed_region_map(trans, orient, joints)
             for group in target_groups:
                 hand_points, hand_normals = self._group_surface_samples(
@@ -182,6 +185,7 @@ class SemanticContactRefiner:
                 )
                 contact_losses.append(contact_loss)
                 normal_losses.append(normal_loss)
+                loss_fingers.append(str(group["finger"]))
                 coverage_losses.append(
                     _trimmed_surface_distance_loss(
                         hand_points,
@@ -189,9 +193,19 @@ class SemanticContactRefiner:
                         fraction=float(self.config.coverage_topk_fraction),
                     )
                 )
-            contact_loss = torch.stack(contact_losses).mean()
-            normal_loss = torch.stack(normal_losses).mean()
-            coverage_loss = torch.stack(coverage_losses).mean()
+            finger_weights = {
+                "thumb": float(self.config.thumb_loss_weight),
+                "pinky": float(self.config.pinky_loss_weight),
+            }
+            contact_loss = _finger_weighted_mean(
+                contact_losses, loss_fingers, finger_weights
+            )
+            normal_loss = _finger_weighted_mean(
+                normal_losses, loss_fingers, finger_weights
+            )
+            coverage_loss = _finger_weighted_mean(
+                coverage_losses, loss_fingers, finger_weights
+            )
 
             collision_points = self.hand_model.collision_surface_points(
                 trans=trans,
@@ -737,6 +751,30 @@ def _trimmed_surface_distance_loss(
     return torch.topk(distances, k=count, largest=False).values.square().mean()
 
 
+def _finger_weighted_mean(
+    losses: list[torch.Tensor],
+    fingers: list[str],
+    weights: dict[str, float],
+) -> torch.Tensor:
+    if not losses or len(losses) != len(fingers):
+        raise ValueError("finger losses and labels must be non-empty and aligned")
+    losses_by_finger: dict[str, list[torch.Tensor]] = {}
+    for loss, finger in zip(losses, fingers, strict=True):
+        losses_by_finger.setdefault(finger, []).append(loss)
+    finger_losses = []
+    active_weights = []
+    for finger, values in losses_by_finger.items():
+        finger_losses.append(torch.stack(values).mean())
+        active_weights.append(float(weights.get(finger, 1.0)))
+    weight_tensor = torch.as_tensor(
+        active_weights,
+        dtype=finger_losses[0].dtype,
+        device=finger_losses[0].device,
+    )
+    weighted_losses = torch.stack(finger_losses) * weight_tensor
+    return torch.sum(weighted_losses) / weight_tensor.sum()
+
+
 def _validate_config(config: SemanticContactRefinementConfig) -> None:
     if config.steps < 0:
         raise ValueError("steps must be non-negative")
@@ -758,6 +796,8 @@ def _validate_config(config: SemanticContactRefinementConfig) -> None:
         config.contact_weight,
         config.contact_normal_weight,
         config.coverage_weight,
+        config.thumb_loss_weight,
+        config.pinky_loss_weight,
         config.seed_weight,
         config.joint_limit_weight,
         config.wrist_weight,
@@ -771,3 +811,5 @@ def _validate_config(config: SemanticContactRefinementConfig) -> None:
         raise ValueError(
             "semantic refinement weights and distance bounds must be non-negative"
         )
+    if config.thumb_loss_weight <= 0 or config.pinky_loss_weight <= 0:
+        raise ValueError("thumb and pinky loss weights must be positive")

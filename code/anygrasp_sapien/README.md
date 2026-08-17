@@ -172,7 +172,7 @@ Batch execution:
 
 ```bash
 python code/anygrasp_sapien/scripts/debug/batch_execute_generator_grasps.py \
-  --obj-id-start 1 --obj-id-end 73 --seed 0 \
+  --obj-id-start 2 --obj-id-end 73 --seed 0 \
   --output-root outputs/anygrasp_sapien/batch_execute_generator_grasps \
   --skip-existing --continue-on-error -- \
   --env-id SharpaPickSpecificSingleYCB-v1 \
