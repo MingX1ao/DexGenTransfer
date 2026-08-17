@@ -86,7 +86,6 @@ def parse_args() -> argparse.Namespace:
         choices=("base_camera", "side_camera"),
         default=["base_camera", "side_camera"],
     )
-    parser.add_argument("--video-static-frames", type=int, default=30)
     parser.add_argument("--fps", type=int, default=20)
     parser.add_argument("--camera-width", type=int, default=640)
     parser.add_argument("--camera-height", type=int, default=480)
@@ -108,7 +107,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--retarget-landmark-fit-steps", type=int, default=75)
     parser.add_argument("--contact-sigma-m", type=float, default=0.01)
     parser.add_argument("--contact-d-max-m", type=float, default=0.03)
-    parser.add_argument("--contact-binary-threshold-m", type=float, default=0.005)
+    parser.add_argument("--contact-binary-threshold-m", type=float, default=0.01)
     parser.add_argument(
         "--finger-segments",
         nargs="+",
@@ -232,7 +231,7 @@ def main() -> None:
         raise ValueError("geometric contact distances must be positive")
     if args.contact_binary_threshold_m > args.contact_d_max_m:
         raise ValueError("--contact-binary-threshold-m must not exceed --contact-d-max-m")
-    if args.semantic_refine_steps <= 0:
+    if args.semantic_refine_steps < 0:
         raise ValueError("--semantic-refine-steps must be positive")
     if not 0.0 <= args.contract_fraction <= 1.0:
         raise ValueError("--contract-fraction must be between 0 and 1")
@@ -264,11 +263,6 @@ def main() -> None:
         }
         frame = frames[policy_camera]
         video_cameras = _video_cameras(args.video_cameras, policy_camera)
-        video_frames = _static_video_frames(
-            obs=obs,
-            camera_names=video_cameras,
-            frame_count=args.video_static_frames,
-        )
         world_t_policy_camera = _invert_rigid_transform(
             _as_homogeneous_extrinsic(frame.extrinsic_cv)
         )
@@ -372,6 +366,7 @@ def main() -> None:
                 execution_traceback = sys.exc_info()[2]
         output_dir = args.output_dir.resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
+        _remove_obsolete_debug_outputs(output_dir)
         _export_debug(
             output_dir=output_dir,
             pointcloud=pointcloud,
@@ -480,12 +475,6 @@ def main() -> None:
             },
         }
         save_rgbd_images(frame, output_dir, summary)
-        for camera_name, frames in video_frames.items():
-            save_mp4(
-                np.stack(frames, axis=0),
-                output_dir / f"planning_{camera_name}.mp4",
-                fps=args.fps,
-            )
         if execution is not None:
             for camera_name, frames in execution.frames_by_camera.items():
                 if frames:
@@ -498,7 +487,7 @@ def main() -> None:
         print(f"saved {output_dir}")
         if execution_error is not None:
             print(
-                "execution failed; planning observations and debug outputs were saved",
+                "execution failed; observations and debug outputs were saved",
                 file=sys.stderr,
             )
             raise execution_error.with_traceback(execution_traceback)
@@ -536,23 +525,6 @@ def _export_debug(
         generated.object_points,
         FINGER_COLORS[semantic_contacts["labels"]],
     )
-    for channel, finger in enumerate(MANO_FINGER_NAMES):
-        write_colored_point_cloud_ply(
-            output_dir / f"semantic_contact_{finger}_world.ply",
-            generated.object_points,
-            _heatmap_colors(semantic_contacts["score_channels"][:, channel]),
-        )
-    np.savez_compressed(
-        output_dir / "semantic_contacts.npz",
-        object_points=generated.object_points,
-        finger_names=np.asarray(MANO_FINGER_NAMES),
-        score_channels=semantic_contacts["score_channels"],
-        distance_channels_m=semantic_contacts["distance_channels_m"],
-        binary_channels=semantic_contacts["binary_channels"],
-        contact_scores=semantic_contacts["scores"],
-        contact_binary=semantic_contacts["binary"],
-        contact_finger_labels=semantic_contacts["labels"],
-    )
     mano_vertices = generated.mano_vertices
     write_colored_mesh_ply(
         output_dir / "mano_prior_world.ply",
@@ -587,6 +559,27 @@ def _export_debug(
     )
 
 
+def _remove_obsolete_debug_outputs(output_dir: Path) -> None:
+    obsolete = [
+        output_dir / "semantic_contacts.npz",
+        *(
+            output_dir / f"semantic_contact_{finger}_world.ply"
+            for finger in MANO_FINGER_NAMES
+        ),
+        *(
+            output_dir / f"planning_{camera}.mp4"
+            for camera in (
+                "base_camera",
+                "side_camera",
+                "recording_camera",
+                "right_wrist_camera",
+            )
+        ),
+    ]
+    for path in obsolete:
+        path.unlink(missing_ok=True)
+
+
 def _geometric_semantic_contacts(
     *,
     object_points: np.ndarray,
@@ -619,7 +612,6 @@ def _geometric_semantic_contacts(
         np.exp(-np.square(distance_channels / sigma_m)),
         0.0,
     ).astype(np.float32)
-    binary_channels = distance_channels <= binary_threshold_m
     nearest_channels = distance_channels.argmin(axis=1)
     rows = np.arange(points.shape[0])
     nearest_distances = distance_channels[rows, nearest_channels]
@@ -628,8 +620,6 @@ def _geometric_semantic_contacts(
     scores = score_channels[rows, nearest_channels].astype(np.float32)
     return {
         "score_channels": score_channels,
-        "distance_channels_m": distance_channels,
-        "binary_channels": binary_channels.astype(np.float32),
         "scores": scores,
         "binary": binary.astype(np.float32),
         "labels": labels,
@@ -795,36 +785,6 @@ def _video_cameras(requested: list[str], policy_camera: str) -> list[str]:
     if policy_camera not in names:
         names.append(policy_camera)
     return names
-
-
-def _static_video_frames(
-    *,
-    obs: dict,
-    camera_names: list[str],
-    frame_count: int,
-) -> dict[str, list[np.ndarray]]:
-    if frame_count <= 0:
-        raise ValueError("--video-static-frames must be positive")
-    frames: dict[str, list[np.ndarray]] = {}
-    for camera_name in camera_names:
-        frame = extract_base_camera_rgbd(obs, camera_name)
-        rgb = np.clip(frame.rgb * 255.0, 0, 255).astype(np.uint8)
-        frames[camera_name] = [rgb.copy() for _ in range(int(frame_count))]
-    return frames
-
-
-def _heatmap_colors(values: np.ndarray) -> np.ndarray:
-    values = np.asarray(values, dtype=np.float32).reshape(-1)
-    clipped = np.clip(values, 0.0, 1.0)
-    colors = np.zeros((values.shape[0], 3), dtype=np.uint8)
-    colors[:, 0] = np.clip(255.0 * clipped, 0, 255).astype(np.uint8)
-    colors[:, 1] = np.clip(
-        255.0 * (1.0 - np.abs(clipped - 0.5) * 2.0),
-        0,
-        255,
-    ).astype(np.uint8)
-    colors[:, 2] = np.clip(255.0 * (1.0 - clipped), 0, 255).astype(np.uint8)
-    return colors
 
 
 def _solid_colors(count: int, color: tuple[int, int, int]) -> np.ndarray:

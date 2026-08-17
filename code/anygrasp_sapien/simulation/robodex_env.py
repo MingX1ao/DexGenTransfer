@@ -288,7 +288,7 @@ def _enable_free_hand_ycb_support(grasping, free_hand_uid: str) -> None:
 
         batch_size = len(env_idx)
         init_qpos = torch.zeros(
-            (batch_size, len(self.agent.hand_joint_names)),
+            (batch_size, len(self.agent.keyframes["rest"].qpos)),
             device=self.device,
         )
         self.agent.reset(init_qpos)

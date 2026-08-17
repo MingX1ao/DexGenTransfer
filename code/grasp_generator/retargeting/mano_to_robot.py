@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import torch
 
 from grasp_generator.retargeting.mano_landmarks import select_mano_landmarks
 from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
@@ -152,6 +153,7 @@ class ManoToRobotRetargeter:
             transl=mano_transl,
         )
         target_wrist_translation = target_landmarks[:, 0, :]
+        init_robot_trans_provided = init_robot_trans is not None
         init_robot_trans = (
             target_wrist_translation
             if init_robot_trans is None
@@ -179,6 +181,17 @@ class ManoToRobotRetargeter:
                 mano_hand_pose,
                 list(self._robot_model.joint_names),
             )
+        target_landmarks = self._scale_landmarks_to_robot_finger_lengths(
+            target_landmarks=target_landmarks,
+            init_robot_global_orient=init_robot_global_orient,
+            init_robot_joints=init_robot_joints,
+        )
+        if not init_robot_trans_provided:
+            init_robot_trans = self._align_root_to_finger_targets(
+                target_landmarks=target_landmarks,
+                init_robot_global_orient=init_robot_global_orient,
+                init_robot_joints=init_robot_joints,
+            )
         fit = self._fitter.fit_batch(
             target_landmarks=target_landmarks,
             init_trans=init_robot_trans,
@@ -189,6 +202,60 @@ class ManoToRobotRetargeter:
             self._result_from_fit(fit, index)
             for index in range(batch_size)
         ]
+
+    def _scale_landmarks_to_robot_finger_lengths(
+        self,
+        *,
+        target_landmarks: np.ndarray,
+        init_robot_global_orient: np.ndarray,
+        init_robot_joints: np.ndarray,
+    ) -> np.ndarray:
+        """Stretch MANO finger targets to the corresponding robot lengths."""
+        with torch.no_grad():
+            robot_landmarks = self._robot_model.landmarks(
+                trans=torch.zeros(
+                    (target_landmarks.shape[0], 3), device=self._fitter.device
+                ),
+                global_orient=torch.as_tensor(
+                    init_robot_global_orient, device=self._fitter.device
+                ),
+                joints=torch.as_tensor(init_robot_joints, device=self._fitter.device),
+            ).cpu().numpy()
+        scaled = target_landmarks.copy()
+        for middle, distal, tip in ((1, 2, 3), (4, 5, 6), (7, 8, 9), (10, 11, 12), (13, 14, 15)):
+            mano_length = np.linalg.norm(
+                target_landmarks[:, tip] - target_landmarks[:, middle], axis=1
+            )
+            robot_length = np.linalg.norm(
+                robot_landmarks[:, tip] - robot_landmarks[:, middle], axis=1
+            )
+            ratio = robot_length / mano_length
+            for index in (distal, tip):
+                scaled[:, index] = target_landmarks[:, middle] + ratio[:, None] * (
+                    target_landmarks[:, index] - target_landmarks[:, middle]
+                )
+        return scaled.astype(np.float32)
+
+    def _align_root_to_finger_targets(
+        self,
+        *,
+        target_landmarks: np.ndarray,
+        init_robot_global_orient: np.ndarray,
+        init_robot_joints: np.ndarray,
+    ) -> np.ndarray:
+        """Initialize root translation from distal and fingertip targets."""
+        with torch.no_grad():
+            robot_landmarks = self._robot_model.landmarks(
+                trans=torch.zeros(
+                    (target_landmarks.shape[0], 3), device=self._fitter.device
+                ),
+                global_orient=torch.as_tensor(
+                    init_robot_global_orient, device=self._fitter.device
+                ),
+                joints=torch.as_tensor(init_robot_joints, device=self._fitter.device),
+            ).cpu().numpy()
+        indices = (2, 3, 5, 6, 8, 9, 11, 12, 14, 15)
+        return np.mean(target_landmarks[:, indices] - robot_landmarks[:, indices], axis=1)
 
     def _mano_landmarks_batch(
         self,

@@ -125,7 +125,7 @@ python code/anygrasp_sapien/scripts/debug/execute_generator_grasp.py \
   --obj-id 2 --seed 0 \
   --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
   --segmentation-checkpoint outputs/grasp_generator/train_point_segmentation/20260723_214142/best.pt \
-  --output-dir outputs/anygrasp_sapien/execute_generator_grasp_seed0_obj2
+  --output-dir outputs/anygrasp_sapien/execute_generator_grasp_seed0_obj2  --execute
 ```
 
 dexgraspnet's objects:

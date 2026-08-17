@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-import sapien
 import torch
 from scipy.spatial.transform import Rotation
 
@@ -119,6 +118,7 @@ class SequentialFreeHandExecutor:
         self.terminated = _run_hand_phase(
             env,
             name="generator_target",
+            root=self.current_root,
             start_hand=spawn_hand,
             target_hand=self.current_hand,
             steps=self.config.generator_steps,
@@ -141,10 +141,17 @@ class SequentialFreeHandExecutor:
     def current_target(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         root = _current_root_world(self.agent)
         controller_qpos = to_numpy(self.agent.robot.get_qpos())[0].astype(np.float32)
-        controller_names = [name.removeprefix("right_") for name in self.agent.hand_joint_names]
-        by_name = dict(zip(controller_names, controller_qpos, strict=True))
+        active_names = [joint.name for joint in self.agent.robot.get_active_joints()]
+        by_name = dict(zip(active_names, controller_qpos, strict=True))
         source_qpos = np.asarray(
-            [by_name[name.removeprefix("right_")] for name in self.source_joint_names],
+            [
+                by_name[
+                    name
+                    if name in by_name
+                    else f"right_{name.removeprefix('right_')}"
+                ]
+                for name in self.source_joint_names
+            ],
             dtype=np.float32,
         )
         return (
@@ -171,20 +178,12 @@ class SequentialFreeHandExecutor:
             self.agent.hand_joint_names,
             self.agent.controller,
         )
-        actual_translation, actual_orientation, actual_joints = self.current_target()
-        actual_root = _pose_matrix(actual_translation, actual_orientation)
-        actual_hand = _map_and_clamp_hand_joints(
-            actual_joints,
-            self.source_joint_names,
-            self.agent.hand_joint_names,
-            self.agent.controller,
-        )
         self.terminated = _run_root_hand_phase(
             self.env,
             name=phase,
-            start_root=actual_root,
+            start_root=self.current_root,
             target_root=target_root,
-            start_hand=actual_hand,
+            start_hand=self.current_hand,
             target_hand=target_hand,
             steps=control_steps,
             camera_names=self.camera_names,
@@ -208,6 +207,7 @@ class SequentialFreeHandExecutor:
             self.terminated = _run_hand_phase(
                 self.env,
                 name="settle",
+                root=self.current_root,
                 start_hand=self.current_hand,
                 target_hand=self.current_hand,
                 steps=self.config.settle_steps,
@@ -256,8 +256,12 @@ class SequentialFreeHandExecutor:
 
 def free_hand_joint_limits(env, joint_names: list[str]) -> np.ndarray:
     agent = env.unwrapped.agent
-    controller_names = list(agent.hand_joint_names)
-    indices = {name.removeprefix("right_"): i for i, name in enumerate(controller_names)}
+    controller_names = _controller_joint_names(agent.controller)
+    indices = {
+        name.removeprefix("right_"): i
+        for i, name in enumerate(controller_names)
+        if name in agent.hand_joint_names
+    }
     order = [indices[name.removeprefix("right_")] for name in joint_names]
     low = np.asarray(agent.controller.single_action_space.low, dtype=np.float32)
     high = np.asarray(agent.controller.single_action_space.high, dtype=np.float32)
@@ -313,6 +317,7 @@ def execute_free_hand_grasp(
     terminated = _run_hand_phase(
         env,
         name="placement_check",
+        root=target_root,
         start_hand=preshape_hand,
         target_hand=preshape_hand,
         steps=config.placement_steps,
@@ -338,6 +343,7 @@ def execute_free_hand_grasp(
         terminated = _run_hand_phase(
             env,
             name="close_hand",
+            root=target_root,
             start_hand=preshape_hand,
             target_hand=target_hand,
             steps=config.close_steps,
@@ -359,6 +365,7 @@ def execute_free_hand_grasp(
         terminated = _run_hand_phase(
             env,
             name="settle",
+            root=target_root,
             start_hand=target_hand,
             target_hand=target_hand,
             steps=config.settle_steps,
@@ -476,6 +483,7 @@ def _run_hand_phase(
     env,
     *,
     name,
+    root,
     start_hand,
     target_hand,
     steps,
@@ -493,7 +501,9 @@ def _run_hand_phase(
     for step in range(int(steps)):
         alpha = _smoothstep((step + 1) / max(int(steps), 1))
         hand = start_hand + alpha * (target_hand - start_hand)
-        observation, _, terminated, truncated, _ = env.step(hand)
+        observation, _, terminated, truncated, _ = env.step(
+            _compose_action(env.unwrapped.agent, root, hand)
+        )
         _record_frames(observation, camera_names, frames_by_camera)
         object_heights.append(_object_height(env))
         _record_trajectory_state(
@@ -551,8 +561,9 @@ def _run_root_hand_phase(
             alpha * relative_rotvec
         ).as_matrix()
         hand = start_hand + alpha * (target_hand - start_hand)
-        _set_root_pose(env, root)
-        observation, _, terminated, truncated, _ = env.step(hand)
+        observation, _, terminated, truncated, _ = env.step(
+            _compose_action(env.unwrapped.agent, root, hand)
+        )
         _record_frames(observation, camera_names, frames_by_camera)
         object_heights.append(_object_height(env))
         _record_trajectory_state(
@@ -601,8 +612,9 @@ def _run_root_lift_phase(
         root[:3, 3] = start_root[:3, 3] + alpha * (
             target_root[:3, 3] - start_root[:3, 3]
         )
-        _set_root_pose(env, root)
-        observation, _, terminated, truncated, _ = env.step(hand_qpos)
+        observation, _, terminated, truncated, _ = env.step(
+            _compose_action(env.unwrapped.agent, root, hand_qpos)
+        )
         _record_frames(observation, camera_names, frames_by_camera)
         object_heights.append(_object_height(env))
         _record_trajectory_state(
@@ -706,9 +718,14 @@ def _sequential_result(
 
 def _set_hand_state(env, root: np.ndarray, qpos: np.ndarray) -> None:
     agent = env.unwrapped.agent
-    _set_root_pose(env, root)
+    mount_qpos = _root_pose_to_mount_qpos(agent, root)
+    values = dict(zip(agent.free_root_joint_names, mount_qpos, strict=True))
+    values.update(dict(zip(agent.hand_joint_names, qpos, strict=True)))
+    active_names = [joint.name for joint in agent.robot.get_active_joints()]
     qpos_tensor = torch.as_tensor(
-        qpos, dtype=agent.robot.get_qpos().dtype, device=agent.robot.get_qpos().device
+        [values[name] for name in active_names],
+        dtype=agent.robot.get_qpos().dtype,
+        device=agent.robot.get_qpos().device,
     ).reshape(1, -1)
     agent.robot.set_qpos(qpos_tensor)
     agent.robot.set_qvel(torch.zeros_like(agent.robot.get_qvel()))
@@ -716,13 +733,31 @@ def _set_hand_state(env, root: np.ndarray, qpos: np.ndarray) -> None:
     agent.controller.reset()
 
 
-def _set_root_pose(env, transform: np.ndarray) -> None:
-    rotation_xyzw = Rotation.from_matrix(transform[:3, :3]).as_quat()
-    quaternion_wxyz = np.roll(rotation_xyzw, 1)
-    env.unwrapped.agent.robot.set_root_pose(
-        sapien.Pose(transform[:3, 3], quaternion_wxyz)
+def _compose_action(agent, root: np.ndarray, hand_qpos: np.ndarray) -> np.ndarray:
+    mount_qpos = _root_pose_to_mount_qpos(agent, root)
+    values = dict(zip(agent.free_root_joint_names, mount_qpos, strict=True))
+    values.update(dict(zip(agent.hand_joint_names, hand_qpos, strict=True)))
+    return np.asarray(
+        [values[name] for name in _controller_joint_names(agent.controller)],
+        dtype=np.float32,
     )
-    _sync_after_state_write(env)
+
+
+def _root_pose_to_mount_qpos(agent, transform: np.ndarray) -> np.ndarray:
+    base_world = to_numpy(agent.robot.pose.to_transformation_matrix())[0].astype(
+        np.float32
+    )
+    mount_pose = np.linalg.inv(base_world) @ np.asarray(transform, dtype=np.float32)
+    return np.concatenate(
+        [
+            mount_pose[:3, 3],
+            Rotation.from_matrix(mount_pose[:3, :3]).as_euler("XYZ"),
+        ]
+    ).astype(np.float32)
+
+
+def _controller_joint_names(controller) -> list[str]:
+    return list(controller.config.joint_names)
 
 
 def _sync_after_state_write(env) -> None:
@@ -744,10 +779,12 @@ def _map_and_clamp_hand_joints(joints, source_names, target_names, controller):
     if missing or len(values) != len(normalized_targets):
         raise ValueError(f"hand joint-name mismatch; missing={missing}")
     ordered = np.asarray([values[name] for name in normalized_targets], dtype=np.float32)
+    controller_names = _controller_joint_names(controller)
+    indices = [controller_names.index(name) for name in target_names]
     return np.clip(
         ordered,
-        np.asarray(controller.single_action_space.low, dtype=np.float32),
-        np.asarray(controller.single_action_space.high, dtype=np.float32),
+        np.asarray(controller.single_action_space.low, dtype=np.float32)[indices],
+        np.asarray(controller.single_action_space.high, dtype=np.float32)[indices],
     ).astype(np.float32)
 
 
@@ -976,7 +1013,9 @@ def _object_height(env) -> float:
 
 
 def _current_root_world(agent) -> np.ndarray:
-    return to_numpy(agent.robot.pose.to_transformation_matrix())[0].astype(np.float32)
+    return to_numpy(agent.hand_root_link.pose.to_transformation_matrix())[0].astype(
+        np.float32
+    )
 
 
 def _pose_matrix(translation, orientation) -> np.ndarray:

@@ -48,7 +48,7 @@ def _make_ycb_env_class():
                 self.robot_uids = robot_uid
             batch_size = len(env_idx)
             init_qpos = torch.zeros(
-                (batch_size, len(self.agent.hand_joint_names)),
+                (batch_size, len(self.agent.keyframes["rest"].qpos)),
                 device=self.device,
             )
             self.agent.reset(init_qpos)

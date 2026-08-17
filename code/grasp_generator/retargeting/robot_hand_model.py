@@ -519,9 +519,10 @@ class RobotHandLandmarkFitConfig:
     device: str = "auto"
     steps: int = 300
     learning_rate: float = 2e-2
-    landmark_weight: float = 20.0
+    landmark_weight: float = 100.0
+    direction_weight: float = 0.5
     joint_limit_weight: float = 1.0
-    joint_reg_weight: float = 1e-3
+    joint_reg_weight: float = 5e-3
     trans_reg_weight: float = 1e-4
     orient_reg_weight: float = 1e-4
     record_history: bool = False
@@ -608,6 +609,7 @@ class RobotHandLandmarkFitter:
             )
             diff = pred - target_t
             landmark_loss = torch.mean(landmark_weights * diff.square())
+            direction_loss = _finger_direction_loss(pred, target_t)
             joint_limit_loss = _joint_limit_loss(
                 joints,
                 self.hand_model.joint_limits.lower,
@@ -618,6 +620,7 @@ class RobotHandLandmarkFitter:
             orient_reg = torch.mean((global_orient - orient0).square())
             total = (
                 float(self.config.landmark_weight) * landmark_loss
+                + float(self.config.direction_weight) * direction_loss
                 + float(self.config.joint_limit_weight) * joint_limit_loss
                 + float(self.config.joint_reg_weight) * joint_reg
                 + float(self.config.trans_reg_weight) * trans_reg
@@ -682,13 +685,30 @@ def _joint_limit_loss(
 
 
 def _landmark_weights() -> np.ndarray:
+    """Prioritize the wrist and finger bases over absolute fingertip position."""
     weights = np.ones(len(MANO_LANDMARK_NAMES), dtype=np.float32)
     for index, name in enumerate(MANO_LANDMARK_NAMES):
-        if name.endswith("_tip"):
-            weights[index] = 2.0
-        if name == "pinky_tip":
-            weights[index] = 3.0
-    return weights
+        if name == "palm":
+            weights[index] = 0.05
+        elif name.endswith("_distal"):
+            weights[index] = 1.5
+        elif name.endswith("_tip"):
+            weights[index] = 10
+    return (weights / weights.mean()).astype(np.float32)
+
+
+def _finger_direction_loss(
+    predicted: torch.Tensor,
+    target: torch.Tensor,
+) -> torch.Tensor:
+    """Match finger directions while allowing their lengths to differ."""
+    finger_indices = ((1, 2, 3), (4, 5, 6), (7, 8, 9), (10, 11, 12), (13, 14, 15))
+    losses = []
+    for middle, _, tip in finger_indices:
+        pred_vec = F.normalize(predicted[:, tip] - predicted[:, middle], dim=-1)
+        target_vec = F.normalize(target[:, tip] - target[:, middle], dim=-1)
+        losses.append((pred_vec - target_vec).square().mean())
+    return torch.stack(losses).mean()
 
 
 def _resolve_device(device: str) -> torch.device:

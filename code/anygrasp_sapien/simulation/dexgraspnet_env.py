@@ -265,7 +265,8 @@ def _install_env_class() -> None:
                     self.agent.robot.set_root_pose(sapien.Pose([-0.615, 0, 0]))
                 elif self.robot_uids == FREE_SHARPA_ROBOT_UID:
                     init_qpos = torch.zeros(
-                        (b, len(self.agent.hand_joint_names)), device=self.device
+                        (b, len(self.agent.keyframes["rest"].qpos)),
+                        device=self.device,
                     )
                     self.agent.reset(init_qpos)
                     # Keep the hand out of both scene cameras until generator inference
