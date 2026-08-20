@@ -60,10 +60,22 @@ SHADOW_FINGER_SEGMENT_LINKS: tuple[tuple[str, str, str], ...] = tuple(
     )
 )
 
+ALLEGRO_FINGER_SEGMENT_LINKS = tuple(
+    (finger, segment, link)
+    for finger, links in (
+        ("thumb", ("link_13.0", "link_14.0", "link_15.0", "link_15.0_tip")),
+        ("index", ("link_1.0", "link_2.0", "link_3.0", "link_3.0_tip")),
+        ("middle", ("link_5.0", "link_6.0", "link_7.0", "link_7.0_tip")),
+        ("pinky", ("link_9.0", "link_10.0", "link_11.0", "link_11.0_tip")),
+    )
+    for segment, link in zip(("proximal", "middle", "distal", "fingertip"), links)
+)
+
 FINGER_SEGMENT_LINKS_BY_HAND = {
     "right_sharpa_wave": SHARPA_FINGER_SEGMENT_LINKS,
     "right_wuji_hand": WUJI_FINGER_SEGMENT_LINKS,
     "right_shadow_hand": SHADOW_FINGER_SEGMENT_LINKS,
+    "right_allegro_hand": ALLEGRO_FINGER_SEGMENT_LINKS,
 }
 
 
@@ -162,7 +174,7 @@ def build_finger_surface_regions(
         global_orient=zeros,
         joints=joints_t,
     )[0]
-    grasp_center = _reference_grasp_center(landmarks)
+    grasp_center = _reference_grasp_center(landmarks, robot_model.spec.landmark_names)
     fk_results = robot_model.chain.forward_kinematics(joints_t)
     cosine_threshold = math.cos(math.radians(inner_max_angle_deg))
     patches = []
@@ -246,13 +258,16 @@ def _reference_joints(robot_model, flexion: float) -> np.ndarray:
     return joints.astype(np.float32)
 
 
-def _reference_grasp_center(landmarks: torch.Tensor) -> torch.Tensor:
-    index_by_name = {name: index for index, name in enumerate(MANO_LANDMARK_NAMES)}
+def _reference_grasp_center(
+    landmarks: torch.Tensor, landmark_names: tuple[str, ...]
+) -> torch.Tensor:
+    names = tuple(landmark_names)
+    index_by_name = {name: index for index, name in enumerate(names)}
     palm = landmarks[index_by_name["palm"]]
     fingertips = torch.stack(
         [
-            landmarks[index_by_name[f"{finger}_tip"]]
-            for finger in ("thumb", "index", "middle", "ring", "pinky")
+            landmarks[index_by_name[name]]
+            for name in index_by_name if name.endswith("_tip")
         ]
     )
     # Bias toward the fingertips so proximal links still face into the grasp cavity.

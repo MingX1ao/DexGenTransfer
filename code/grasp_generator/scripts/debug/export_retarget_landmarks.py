@@ -94,6 +94,10 @@ def main() -> None:
     device = _resolve_device(args.device)
     adapter = get_hand_adapter(args.hand_type)
     robot_spec = adapter.create_spec(args.hand_assets_root)
+    landmark_names = robot_spec.landmark_names
+    landmark_indices = [MANO_LANDMARK_NAMES.index(name) for name in landmark_names]
+    mano_points = mano_points[landmark_indices]
+    colors = LANDMARK_COLORS[landmark_indices]
     retargeter = ManoToRobotRetargeter(
         robot_spec=robot_spec,
         config=ManoToRobotRetargetConfig(
@@ -136,7 +140,6 @@ def main() -> None:
         robot_model=robot_model,
     )
 
-    colors = np.repeat(LANDMARK_COLORS, 1, axis=0)
     write_colored_point_cloud_ply(
         args.output_dir / "mano_landmarks_world.ply", mano_points, colors
     )
@@ -177,7 +180,7 @@ def main() -> None:
         ),
     )
     metadata = {
-        "landmark_names": list(MANO_LANDMARK_NAMES),
+        "landmark_names": list(landmark_names),
         "colors_rgb_by_index": colors.tolist(),
         "mano_points_world": mano_points.tolist(),
         "fit_target_points_world": fit_target_points.tolist(),
@@ -229,13 +232,13 @@ def _scaled_fit_target_points(
             ),
         )[0].cpu().numpy()
     scaled = np.asarray(mano_points, dtype=np.float32).copy()
-    for middle, distal, tip in (
-        (1, 2, 3),
-        (4, 5, 6),
-        (7, 8, 9),
-        (10, 11, 12),
-        (13, 14, 15),
-    ):
+    index_by_name = {name: index for index, name in enumerate(robot_model.spec.landmark_names)}
+    for finger in robot_model.spec.finger_names:
+        middle, distal, tip = (
+            index_by_name[f"{finger}_middle"],
+            index_by_name[f"{finger}_distal"],
+            index_by_name[f"{finger}_tip"],
+        )
         mano_length = np.linalg.norm(mano_points[tip] - mano_points[middle])
         robot_length = np.linalg.norm(seed_points[tip] - seed_points[middle])
         ratio = robot_length / mano_length

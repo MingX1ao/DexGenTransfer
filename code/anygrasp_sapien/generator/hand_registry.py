@@ -19,6 +19,7 @@ from grasp_generator.retargeting.wuji import (
     create_wuji_hand_right_spec,
     wuji_hand_right_global_orient_from_mano,
 )
+from grasp_generator.retargeting.allegro import create_allegro_hand_right_spec
 
 
 RobotHandSpecFactory = Callable[[Path], RobotHandSpec]
@@ -86,6 +87,10 @@ def _shadow_orient_seed(mano_orient_frame: np.ndarray) -> np.ndarray:
     return shadow_hand_right_global_orient_from_mano(mano_orient_frame)
 
 
+def _allegro_spec(hand_assets_root: Path) -> RobotHandSpec:
+    return create_allegro_hand_right_spec()
+
+
 _HAND_ADAPTERS: dict[str, HandAdapter] = {
     "shadow_hand_right": HandAdapter(
         hand_type="shadow_hand_right",
@@ -110,5 +115,12 @@ _HAND_ADAPTERS: dict[str, HandAdapter] = {
         default_policy_camera="side_camera",
         spec_factory=_wuji_spec,
         orient_seed_from_mano_frame=_wuji_orient_seed,
+    ),
+    "allegro_hand_right": HandAdapter(
+        hand_type="allegro_hand_right",
+        robodex_robot_uid="allegro_hand_right",
+        robodex_free_hand_uid="anygrasp_allegro_hand_free",
+        default_policy_camera="side_camera",
+        spec_factory=_allegro_spec,
     ),
 }

@@ -176,15 +176,18 @@ def make_grasping_env(
     import numpy as np
 
     from anygrasp_sapien.simulation.free_hand_agent import (
+        FREE_ALLEGRO_ROBOT_UID,
         FREE_SHARPA_ROBOT_UID,
         FREE_SHADOW_ROBOT_UID,
         FREE_WUJI_ROBOT_UID,
+        register_free_allegro_agent,
         register_free_sharpa_agent,
         register_free_shadow_agent,
         register_free_wuji_agent,
     )
 
     free_hand_registrations = {
+        FREE_ALLEGRO_ROBOT_UID: register_free_allegro_agent,
         FREE_SHARPA_ROBOT_UID: register_free_sharpa_agent,
         FREE_SHADOW_ROBOT_UID: register_free_shadow_agent,
         FREE_WUJI_ROBOT_UID: register_free_wuji_agent,

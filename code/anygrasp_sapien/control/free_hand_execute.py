@@ -829,6 +829,7 @@ def _is_grasping(
 
 
 def _contact_stats(env, config: ContactConfig) -> dict[str, Any]:
+    agent = env.unwrapped.agent
     result: dict[str, Any] = {
         "finger_count": 0,
         "palm_count": 0,
@@ -860,7 +861,9 @@ def _contact_stats(env, config: ContactConfig) -> dict[str, Any]:
             float(np.linalg.norm(point.impulse)) for point in contact.points
         )
         explicit_finger = explicit_finger_links.get(hand.name)
-        for finger_name in ("thumb", "index", "middle", "ring", "pinky"):
+        for finger_name in getattr(
+            agent, "finger_names", ("thumb", "index", "middle", "ring", "pinky")
+        ):
             matches_finger = (
                 explicit_finger == finger_name
                 if explicit_finger is not None

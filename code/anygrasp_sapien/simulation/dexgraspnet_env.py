@@ -8,6 +8,7 @@ import sapien.physx as physx
 import torch
 
 from anygrasp_sapien.simulation.free_hand_agent import (
+    FREE_ALLEGRO_ROBOT_UID,
     FREE_SHARPA_ROBOT_UID,
     FREE_SHADOW_ROBOT_UID,
     FREE_WUJI_ROBOT_UID,
@@ -15,6 +16,7 @@ from anygrasp_sapien.simulation.free_hand_agent import (
 
 
 FREE_HAND_ROBOT_UIDS = (
+    FREE_ALLEGRO_ROBOT_UID,
     FREE_SHARPA_ROBOT_UID,
     FREE_SHADOW_ROBOT_UID,
     FREE_WUJI_ROBOT_UID,

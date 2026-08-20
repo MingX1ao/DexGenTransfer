@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from grasp_generator.retargeting.mano_landmarks import select_mano_landmarks
+from grasp_generator.retargeting.mano_landmarks import MANO_LANDMARK_NAMES
 from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
 from grasp_generator.retargeting.robot_hand_model import (
     RobotHandLandmarkFitConfig,
@@ -222,7 +223,7 @@ class ManoToRobotRetargeter:
                 joints=torch.as_tensor(init_robot_joints, device=self._fitter.device),
             ).cpu().numpy()
         scaled = target_landmarks.copy()
-        for middle, distal, tip in ((1, 2, 3), (4, 5, 6), (7, 8, 9), (10, 11, 12), (13, 14, 15)):
+        for middle, distal, tip in self._finger_landmark_triplets():
             mano_length = np.linalg.norm(
                 target_landmarks[:, tip] - target_landmarks[:, middle], axis=1
             )
@@ -254,8 +255,25 @@ class ManoToRobotRetargeter:
                 ),
                 joints=torch.as_tensor(init_robot_joints, device=self._fitter.device),
             ).cpu().numpy()
-        indices = (2, 3, 5, 6, 8, 9, 11, 12, 14, 15)
+        indices = tuple(
+            index
+            for middle, distal, tip in self._finger_landmark_triplets()
+            for index in (distal, tip)
+        )
         return np.mean(target_landmarks[:, indices] - robot_landmarks[:, indices], axis=1)
+
+    def _finger_landmark_triplets(self) -> tuple[tuple[int, int, int], ...]:
+        index_by_name = {
+            name: index for index, name in enumerate(self._robot_model.spec.landmark_names)
+        }
+        return tuple(
+            (
+                index_by_name[f"{finger}_middle"],
+                index_by_name[f"{finger}_distal"],
+                index_by_name[f"{finger}_tip"],
+            )
+            for finger in self._robot_model.spec.finger_names
+        )
 
     def _mano_landmarks_batch(
         self,
@@ -273,12 +291,15 @@ class ManoToRobotRetargeter:
                 betas=betas[index],
                 transl=transl[index],
             )
-            landmarks.append(
-                select_mano_landmarks(
+            all_landmarks = select_mano_landmarks(
                     output["joints"][0],
                     output["vertices"][0],
                 ).astype(np.float32)
-            )
+            indices = [
+                MANO_LANDMARK_NAMES.index(name)
+                for name in self._robot_model.spec.landmark_names
+            ]
+            landmarks.append(all_landmarks[indices])
         return np.stack(landmarks, axis=0).astype(np.float32)
 
     def _result_from_fit(

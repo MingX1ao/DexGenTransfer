@@ -78,6 +78,7 @@ class SemanticContactRefiner:
             device=self.device,
             dtype=torch.float32,
         )
+        self.finger_names = robot_spec.finger_names
         self.surface_regions = (
             build_finger_surface_regions(
                 self.hand_model,
@@ -89,7 +90,7 @@ class SemanticContactRefiner:
             )
             if config.use_inner_finger_surfaces
             and robot_spec.name
-            in ("right_sharpa_wave", "right_wuji_hand", "right_shadow_hand")
+            in ("right_sharpa_wave", "right_wuji_hand", "right_shadow_hand", "right_allegro_hand")
             else None
         )
 
@@ -112,6 +113,7 @@ class SemanticContactRefiner:
             contact_binary,
             contact_finger_labels,
             count=int(self.config.top_contact_points_per_finger),
+            active_fingers=self.finger_names,
         )
         surface_points = torch.as_tensor(
             points_np, dtype=torch.float32, device=self.device
@@ -516,6 +518,7 @@ class SemanticContactRefiner:
             contact_binary,
             contact_finger_labels,
             count=points_np.shape[0],
+            active_fingers=self.finger_names,
         )
         targets = {
             finger: (
@@ -585,7 +588,9 @@ class SemanticContactRefiner:
         posed_regions = self._posed_region_map(trans, orient, joints)
         hand_groups: list[torch.Tensor] = []
         hand_labels = []
-        for finger_id, finger in enumerate(FINGER_NAMES, start=1):
+        finger_ids = {finger: FINGER_NAMES.index(finger) + 1 for finger in self.finger_names}
+        for finger in self.finger_names:
+            finger_id = finger_ids[finger]
             if posed_regions is None:
                 points = self.hand_model.collision_surface_points(
                     trans=trans,
@@ -597,14 +602,12 @@ class SemanticContactRefiner:
                     link_names=self.hand_model.spec.finger_contact_links[finger],
                 )[0]
             else:
-                points = torch.cat(
-                    [
-                        posed_regions[patch.link_name][0]
-                        for patch in self.surface_regions.patches
-                        if patch.finger == finger
-                    ],
-                    dim=0,
-                )
+                finger_points = [
+                    posed_regions[patch.link_name][0]
+                    for patch in self.surface_regions.patches
+                    if patch.finger == finger
+                ]
+                points = torch.cat(finger_points, dim=0)
             hand_groups.append(points)
             hand_labels.append(
                 torch.full(
@@ -616,12 +619,14 @@ class SemanticContactRefiner:
         per_finger: dict[str, dict[str, float]] = {}
         correct_distances = []
         semantic_matches = []
-        for finger_id, finger in enumerate(FINGER_NAMES, start=1):
+        for finger in self.finger_names:
+            finger_id = finger_ids[finger]
             if finger not in targets:
                 continue
             target_points = targets[finger][0]
+            group_index = self.finger_names.index(finger)
             correct = torch.cdist(
-                target_points.unsqueeze(0), hand_groups[finger_id - 1].unsqueeze(0)
+                target_points.unsqueeze(0), hand_groups[group_index].unsqueeze(0)
             )[0].min(dim=1).values
             nearest_all = torch.cdist(
                 target_points.unsqueeze(0), all_hand_points.unsqueeze(0)
@@ -663,6 +668,7 @@ def _select_finger_targets(
     contact_finger_labels: np.ndarray,
     *,
     count: int,
+    active_fingers: tuple[str, ...] = FINGER_NAMES,
 ) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
     scores = np.asarray(contact_scores, dtype=np.float32).reshape(-1)
     binary = np.asarray(contact_binary, dtype=np.float32).reshape(-1)
@@ -684,7 +690,8 @@ def _select_finger_targets(
     if count <= 0:
         raise ValueError("top_contact_points_per_finger must be positive")
     selected = {}
-    for finger_id, finger in enumerate(FINGER_NAMES, start=1):
+    for finger in active_fingers:
+        finger_id = FINGER_NAMES.index(finger) + 1
         indices = np.flatnonzero(labels == finger_id)
         if indices.size == 0:
             continue

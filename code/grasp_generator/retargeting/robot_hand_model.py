@@ -21,34 +21,54 @@ class RobotHandSpec:
     urdf_path: Path
     landmark_links: dict[str, str]
     finger_contact_links: dict[str, tuple[str, ...]]
+    active_fingers: tuple[str, ...] | None = None
     mano_to_joint_seed: Callable[[np.ndarray, list[str]], np.ndarray] | None = None
     mano_to_global_orient_seed: Callable[[np.ndarray], np.ndarray] | None = None
 
     def __post_init__(self) -> None:
-        missing = sorted(set(MANO_LANDMARK_NAMES).difference(self.landmark_links))
+        finger_names = self.finger_names
+        if not finger_names or len(set(finger_names)) != len(finger_names):
+            raise ValueError("active_fingers must be a non-empty tuple of unique fingers")
+        unknown_fingers = sorted(set(finger_names).difference(FINGER_NAMES))
+        if unknown_fingers:
+            raise ValueError(f"active_fingers contains unknown fingers: {unknown_fingers}")
+        required_landmarks = {"palm"}
+        for finger in finger_names:
+            required_landmarks.update(
+                f"{finger}_{part}" for part in ("middle", "distal", "tip")
+            )
+        missing = sorted(required_landmarks.difference(self.landmark_links))
         extra = sorted(set(self.landmark_links).difference(MANO_LANDMARK_NAMES))
         if missing or extra:
             raise ValueError(
-                "landmark_links must match MANO landmarks exactly. "
+                "landmark_links must define palm and every active-finger landmark. "
                 f"Missing: {missing}, extra: {extra}"
             )
-        missing_fingers = sorted(set(FINGER_NAMES).difference(self.finger_contact_links))
-        extra_fingers = sorted(set(self.finger_contact_links).difference(FINGER_NAMES))
+        missing_fingers = sorted(set(finger_names).difference(self.finger_contact_links))
+        extra_fingers = sorted(set(self.finger_contact_links).difference(finger_names))
         empty_fingers = sorted(
             finger for finger, links in self.finger_contact_links.items() if not links
         )
         if missing_fingers or extra_fingers or empty_fingers:
             raise ValueError(
-                "finger_contact_links must define every finger with at least one link. "
+                "finger_contact_links must define every active finger with at least one link. "
                 f"Missing: {missing_fingers}, extra: {extra_fingers}, "
                 f"empty: {empty_fingers}"
             )
 
     @property
+    def finger_names(self) -> tuple[str, ...]:
+        return FINGER_NAMES if self.active_fingers is None else self.active_fingers
+
+    @property
+    def landmark_names(self) -> tuple[str, ...]:
+        return tuple(name for name in MANO_LANDMARK_NAMES if name in self.landmark_links)
+
+    @property
     def contact_links(self) -> tuple[str, ...]:
         return tuple(
             link
-            for finger in FINGER_NAMES
+            for finger in self.finger_names
             for link in self.finger_contact_links[finger]
         )
 
@@ -189,7 +209,7 @@ class RobotHandModel:
             device=trans.device,
         )
         points = []
-        for landmark_name in MANO_LANDMARK_NAMES:
+        for landmark_name in self.spec.landmark_names:
             link_name = self.spec.landmark_links[landmark_name]
             link_point = fk_results[link_name].transform_points(zero)[:, 0, :]
             points.append(torch.matmul(link_point.unsqueeze(1), rotation.transpose(1, 2))[:, 0, :] + trans)
@@ -594,9 +614,11 @@ class RobotHandLandmarkFitter:
         init_joints: np.ndarray | None = None,
     ) -> RobotHandLandmarkFitResult:
         target_landmarks = np.asarray(target_landmarks, dtype=np.float32)
-        if target_landmarks.ndim != 3 or target_landmarks.shape[1:] != (16, 3):
+        landmark_count = len(self.hand_model.spec.landmark_names)
+        if target_landmarks.ndim != 3 or target_landmarks.shape[1:] != (landmark_count, 3):
             raise ValueError(
-                f"target_landmarks must have shape (B, 16, 3), got {target_landmarks.shape}"
+                "target_landmarks must have shape "
+                f"(B, {landmark_count}, 3), got {target_landmarks.shape}"
             )
         batch_size = int(target_landmarks.shape[0])
         target_t = torch.as_tensor(target_landmarks, dtype=torch.float32, device=self.device)
@@ -630,7 +652,7 @@ class RobotHandLandmarkFitter:
             lr=float(self.config.learning_rate),
         )
         landmark_weights = torch.as_tensor(
-            _landmark_weights(),
+            _landmark_weights(self.hand_model.spec.landmark_names),
             dtype=torch.float32,
             device=self.device,
         ).view(1, -1, 1)
@@ -644,7 +666,9 @@ class RobotHandLandmarkFitter:
             )
             diff = pred - target_t
             landmark_loss = torch.mean(landmark_weights * diff.square())
-            direction_loss = _finger_direction_loss(pred, target_t)
+            direction_loss = _finger_direction_loss(
+                pred, target_t, self.hand_model.spec.landmark_names
+            )
             joint_limit_loss = _joint_limit_loss(
                 joints,
                 self.hand_model.joint_limits.lower,
@@ -693,7 +717,7 @@ class RobotHandLandmarkFitter:
         )
         metadata = [
             {
-                "target_landmark_names": list(MANO_LANDMARK_NAMES),
+                "target_landmark_names": list(self.hand_model.spec.landmark_names),
                 "landmark_rmse_m": float(rmse[index].detach().cpu()),
                 "weighted_landmark_rmse_m": float(weighted_rmse[index].detach().cpu()),
                 "history": history,
@@ -719,10 +743,10 @@ def _joint_limit_loss(
     return torch.mean(lower_violation.square() + upper_violation.square())
 
 
-def _landmark_weights() -> np.ndarray:
+def _landmark_weights(landmark_names: tuple[str, ...]) -> np.ndarray:
     """Prioritize the wrist and finger bases over absolute fingertip position."""
-    weights = np.ones(len(MANO_LANDMARK_NAMES), dtype=np.float32)
-    for index, name in enumerate(MANO_LANDMARK_NAMES):
+    weights = np.ones(len(landmark_names), dtype=np.float32)
+    for index, name in enumerate(landmark_names):
         if name == "palm":
             weights[index] = 0.05
         elif name.endswith("_distal"):
@@ -735,9 +759,15 @@ def _landmark_weights() -> np.ndarray:
 def _finger_direction_loss(
     predicted: torch.Tensor,
     target: torch.Tensor,
+    landmark_names: tuple[str, ...],
 ) -> torch.Tensor:
     """Match finger directions while allowing their lengths to differ."""
-    finger_indices = ((1, 2, 3), (4, 5, 6), (7, 8, 9), (10, 11, 12), (13, 14, 15))
+    index_by_name = {name: index for index, name in enumerate(landmark_names)}
+    finger_indices = [
+        (index_by_name[f"{finger}_middle"], index_by_name[f"{finger}_distal"], index_by_name[f"{finger}_tip"])
+        for finger in FINGER_NAMES
+        if all(f"{finger}_{part}" in index_by_name for part in ("middle", "distal", "tip"))
+    ]
     losses = []
     for middle, _, tip in finger_indices:
         pred_vec = F.normalize(predicted[:, tip] - predicted[:, middle], dim=-1)

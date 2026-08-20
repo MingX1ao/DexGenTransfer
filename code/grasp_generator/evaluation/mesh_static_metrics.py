@@ -68,6 +68,12 @@ class MeshStaticEvaluator:
         self.config = config
         _validate_config(config)
         self.hand_model = RobotHandModel(robot_spec)
+        self.finger_names = robot_spec.finger_names
+        if int(config.target_contact_count) > len(self.finger_names):
+            raise ValueError(
+                "target_contact_count cannot exceed the active robot finger count "
+                f"({len(self.finger_names)})"
+            )
         self._adjacent_links = _adjacent_links(robot_spec)
         self._finger_surface_regions = (
             build_finger_surface_regions(
@@ -78,7 +84,7 @@ class MeshStaticEvaluator:
                 inner_max_angle_deg=float(config.finger_inner_max_angle_deg),
             )
             if robot_spec.name
-            in ("right_sharpa_wave", "right_wuji_hand", "right_shadow_hand")
+            in ("right_sharpa_wave", "right_wuji_hand", "right_shadow_hand", "right_allegro_hand")
             else None
         )
 
@@ -180,7 +186,7 @@ class MeshStaticEvaluator:
                         axis=0,
                     )
                 }
-                for finger in FINGER_NAMES
+                for finger in self.finger_names
             }
             surface_source = "robot_spec_finger_contact_links"
         else:
@@ -200,7 +206,7 @@ class MeshStaticEvaluator:
                         robot_joints, dtype=dtype, device=device
                     ).reshape(1, self.hand_model.num_joints),
                 )
-            finger_groups = {finger: {} for finger in FINGER_NAMES}
+            finger_groups = {finger: {} for finger in self.finger_names}
             for patch, points, _, inner_mask in posed_regions:
                 finger_groups[patch.finger][patch.segment] = (
                     points[inner_mask].cpu().numpy().astype(np.float64)
@@ -212,6 +218,7 @@ class MeshStaticEvaluator:
             characteristic_length=characteristic_length,
             config=self.config,
             surface_source=surface_source,
+            finger_names=self.finger_names,
         )
 
     def _self_penetration_metrics(
@@ -437,15 +444,16 @@ def _contact_metrics_from_finger_point_groups(
     characteristic_length: float,
     config: MeshStaticEvaluationConfig,
     surface_source: str,
+    finger_names: tuple[str, ...] = FINGER_NAMES,
 ) -> dict[str, Any]:
-    if set(finger_point_groups) != set(FINGER_NAMES):
+    if set(finger_point_groups) != set(finger_names):
         raise ValueError(
             "finger_point_groups must define thumb, index, middle, ring, pinky"
         )
     per_finger = {}
     contacts = []
     active_finger_count = 0
-    for finger in FINGER_NAMES:
+    for finger in finger_names:
         groups = finger_point_groups[finger]
         if not groups:
             raise ValueError(f"finger surface groups for {finger} must not be empty")
