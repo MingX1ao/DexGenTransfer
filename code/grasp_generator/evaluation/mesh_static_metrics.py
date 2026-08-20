@@ -84,7 +84,7 @@ class MeshStaticEvaluator:
                 inner_max_angle_deg=float(config.finger_inner_max_angle_deg),
             )
             if robot_spec.name
-            in ("right_sharpa_wave", "right_wuji_hand", "right_shadow_hand", "right_allegro_hand")
+            in ("right_sharpa_wave", "right_wuji_hand", "right_shadow_hand", "right_allegro_hand", "right_leap_hand")
             else None
         )
 

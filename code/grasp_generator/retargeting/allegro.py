@@ -20,7 +20,9 @@ _MANO_FINGER_JOINTS = {
 # landmark direction fit. The landmark optimizer then handles dimensions and
 # finger-specific joint differences around this common root orientation.
 ALLEGRO_HAND_RIGHT_MANO_ORIENT_CORRECTION = Rotation.from_rotvec(
-    np.asarray((-1.87042202, 0.96641324, 1.04613101), dtype=np.float64)
+    # The original calibration was recorded in the opposite (Allegro-to-MANO)
+    # direction.  Retargeting needs MANO-to-Allegro, i.e. the inverse offset.
+    np.asarray((1.87042202, -0.96641324, -1.04613101), dtype=np.float64)
 )
 
 
@@ -57,6 +59,11 @@ def create_allegro_hand_right_spec(*, urdf_path: Path | None = None) -> RobotHan
         active_fingers=("thumb", "index", "middle", "pinky"),
         mano_to_joint_seed=allegro_hand_right_joints_from_mano,
         mano_to_global_orient_seed=allegro_hand_right_global_orient_from_mano,
+        mano_landmark_name_map={
+            "pinky_middle": "ring_middle",
+            "pinky_distal": "ring_distal",
+            "pinky_tip": "ring_tip",
+        },
     )
 
 
@@ -70,7 +77,9 @@ def allegro_hand_right_joints_from_mano(
     seed = np.zeros((pose.shape[0], len(joint_names)), dtype=np.float32)
     indices = {name: index for index, name in enumerate(joint_names)}
     # Allegro blocks are index, middle, physical ring (semantic pinky), thumb.
-    blocks = (("index", 0), ("middle", 4), ("pinky", 8), ("thumb", 12))
+    # Allegro's third non-thumb chain is anatomically the MANO ring finger;
+    # the runtime keeps the historical ``pinky`` semantic label for it.
+    blocks = (("index", 0), ("middle", 4), ("pinky", 9), ("thumb", 12))
     for finger, start in blocks:
         bends = np.linalg.norm(mano[:, _MANO_FINGER_JOINTS[finger], :], axis=2)
         for offset, values in enumerate((np.zeros(pose.shape[0], dtype=np.float32), *bends.T)):

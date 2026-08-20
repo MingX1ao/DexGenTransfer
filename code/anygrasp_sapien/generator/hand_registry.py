@@ -20,6 +20,10 @@ from grasp_generator.retargeting.wuji import (
     wuji_hand_right_global_orient_from_mano,
 )
 from grasp_generator.retargeting.allegro import create_allegro_hand_right_spec
+from grasp_generator.retargeting.leap import (
+    create_leap_hand_right_spec,
+    leap_hand_right_global_orient_from_mano,
+)
 
 
 RobotHandSpecFactory = Callable[[Path], RobotHandSpec]
@@ -88,7 +92,19 @@ def _shadow_orient_seed(mano_orient_frame: np.ndarray) -> np.ndarray:
 
 
 def _allegro_spec(hand_assets_root: Path) -> RobotHandSpec:
-    return create_allegro_hand_right_spec()
+    return create_allegro_hand_right_spec(
+        urdf_path=Path(hand_assets_root) / "allegro_hand" / "allegro_hand_right_glb.urdf",
+    )
+
+
+def _leap_spec(hand_assets_root: Path) -> RobotHandSpec:
+    return create_leap_hand_right_spec(
+        hand_root=Path(hand_assets_root) / "leap_hand"
+    )
+
+
+def _leap_orient_seed(mano_orient_frame: np.ndarray) -> np.ndarray:
+    return leap_hand_right_global_orient_from_mano(mano_orient_frame)
 
 
 _HAND_ADAPTERS: dict[str, HandAdapter] = {
@@ -122,5 +138,13 @@ _HAND_ADAPTERS: dict[str, HandAdapter] = {
         robodex_free_hand_uid="anygrasp_allegro_hand_free",
         default_policy_camera="side_camera",
         spec_factory=_allegro_spec,
+    ),
+    "leap_hand_right": HandAdapter(
+        hand_type="leap_hand_right",
+        robodex_robot_uid="leap_hand_right",
+        robodex_free_hand_uid="anygrasp_leap_hand_free",
+        default_policy_camera="side_camera",
+        spec_factory=_leap_spec,
+        orient_seed_from_mano_frame=_leap_orient_seed,
     ),
 }

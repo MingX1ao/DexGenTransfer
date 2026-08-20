@@ -95,7 +95,11 @@ def main() -> None:
     adapter = get_hand_adapter(args.hand_type)
     robot_spec = adapter.create_spec(args.hand_assets_root)
     landmark_names = robot_spec.landmark_names
-    landmark_indices = [MANO_LANDMARK_NAMES.index(name) for name in landmark_names]
+    mano_name_map = robot_spec.mano_landmark_name_map or {}
+    mano_landmark_names = tuple(mano_name_map.get(name, name) for name in landmark_names)
+    landmark_indices = [
+        MANO_LANDMARK_NAMES.index(name) for name in mano_landmark_names
+    ]
     mano_points = mano_points[landmark_indices]
     colors = LANDMARK_COLORS[landmark_indices]
     retargeter = ManoToRobotRetargeter(
@@ -181,6 +185,7 @@ def main() -> None:
     )
     metadata = {
         "landmark_names": list(landmark_names),
+        "mano_landmark_names": list(mano_landmark_names),
         "colors_rgb_by_index": colors.tolist(),
         "mano_points_world": mano_points.tolist(),
         "fit_target_points_world": fit_target_points.tolist(),

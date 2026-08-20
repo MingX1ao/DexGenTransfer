@@ -71,11 +71,27 @@ ALLEGRO_FINGER_SEGMENT_LINKS = tuple(
     for segment, link in zip(("proximal", "middle", "distal", "fingertip"), links)
 )
 
+LEAP_FINGER_SEGMENT_LINKS = (
+    ("thumb", "proximal", "thumb_pip"),
+    ("thumb", "middle", "thumb_dip"),
+    ("thumb", "distal", "thumb_fingertip"),
+    ("index", "proximal", "pip"),
+    ("index", "middle", "dip"),
+    ("index", "distal", "fingertip"),
+    ("middle", "proximal", "pip_2"),
+    ("middle", "middle", "dip_2"),
+    ("middle", "distal", "fingertip_2"),
+    ("pinky", "proximal", "pip_3"),
+    ("pinky", "middle", "dip_3"),
+    ("pinky", "distal", "fingertip_3"),
+)
+
 FINGER_SEGMENT_LINKS_BY_HAND = {
     "right_sharpa_wave": SHARPA_FINGER_SEGMENT_LINKS,
     "right_wuji_hand": WUJI_FINGER_SEGMENT_LINKS,
     "right_shadow_hand": SHADOW_FINGER_SEGMENT_LINKS,
     "right_allegro_hand": ALLEGRO_FINGER_SEGMENT_LINKS,
+    "right_leap_hand": LEAP_FINGER_SEGMENT_LINKS,
 }
 
 

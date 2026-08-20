@@ -264,7 +264,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--contract-fraction",
         type=float,
-        default=0.2,
+        default=0.3,
         help="Move hand joints this fraction farther toward their closed (upper) limits after closing.",
     )
     parser.add_argument("--contract-steps", type=int, default=20)

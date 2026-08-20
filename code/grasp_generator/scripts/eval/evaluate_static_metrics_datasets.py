@@ -34,6 +34,8 @@ from grasp_generator.datasets.dexgraspnet import (
 )
 from grasp_generator.evaluation import MeshStaticEvaluationConfig, MeshStaticEvaluator
 from grasp_generator.retargeting.mano_model import MANO_FINGER_NAMES
+from grasp_generator.datasets.ply import write_colored_mesh_ply, write_colored_point_cloud_ply
+from grasp_generator.retargeting.robot_hand_debug_export import UrdfVisualMeshExporter
 
 
 DATASETS = ("ContactDB", "YCB", "EGAD", "DexGraspNet")
@@ -117,10 +119,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="auto")
     parser.add_argument(
+        "--objects-per-dataset",
+        type=int,
+        default=10,
+        help="Number of deterministically selected objects per dataset (default: 10).",
+    )
+    parser.add_argument(
         "--max-objects-per-dataset",
         type=int,
         default=0,
-        help="Debug-only limit; zero evaluates every object.",
+        help="Deprecated alias for --objects-per-dataset; zero keeps the configured count.",
     )
     parser.add_argument("--continue-on-error", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
@@ -180,6 +188,7 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
             surface_samples_per_geometry=args.surface_samples_per_geometry
         ),
     )
+    robot_mesh_exporter = UrdfVisualMeshExporter(robot_spec.urdf_path)
     ycb_root = _resolve_ycb_root(args.ycb_root)
     eval_ids = _dexgraspnet_eval_ids(args)
     roots = {
@@ -194,6 +203,7 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
     }
     for dataset in args.datasets:
         selected = objects[dataset]
+        export_ids = {object_id for object_id, _ in selected[: args.objects_per_dataset]}
         if args.max_objects_per_dataset:
             selected = selected[: args.max_objects_per_dataset]
         iterator = tqdm(
@@ -213,6 +223,10 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
                     runtime=runtime,
                     refiner=refiner,
                     static_evaluator=static_evaluator,
+                    robot_mesh_exporter=robot_mesh_exporter,
+                    export_dir=(output_dir / "exports" / dataset / object_id)
+                    if object_id in export_ids
+                    else None,
                 )
             except Exception as error:
                 if not args.continue_on_error:
@@ -257,6 +271,8 @@ def _evaluate_object(
     runtime: GeneratorRuntime,
     refiner: SemanticContactRefiner,
     static_evaluator: MeshStaticEvaluator,
+    robot_mesh_exporter: UrdfVisualMeshExporter,
+    export_dir: Path | None,
 ) -> dict[str, Any]:
     vertices, faces = _load_dataset_mesh(dataset, object_id, mesh_path, root)
     scale = _dataset_scale(dataset, args)
@@ -299,7 +315,18 @@ def _evaluate_object(
         robot_global_orient=refined.robot_global_orient,
         robot_joints=refined.robot_joints,
     )
-    return {
+    ply_exports = None
+    if export_dir is not None:
+        ply_exports = _export_grasp_plys(
+            export_dir=export_dir,
+            vertices=vertices,
+            faces=faces,
+            generated=generated,
+            refined=refined,
+            robot_mesh_exporter=robot_mesh_exporter,
+            contacts=contacts,
+        )
+    result = {
         "dataset": dataset,
         "object_id": object_id,
         "mesh_path": mesh_path.resolve().as_posix(),
@@ -313,6 +340,53 @@ def _evaluate_object(
         },
         "metrics": metrics,
     }
+    if ply_exports is not None:
+        result["ply_exports"] = ply_exports
+    return result
+
+
+_CONTACT_COLORS = np.asarray(
+    [[150, 150, 150], [235, 80, 70], [245, 180, 45], [65, 190, 95], [55, 150, 235], [170, 80, 210]],
+    dtype=np.uint8,
+)
+
+
+def _export_grasp_plys(
+    *,
+    export_dir: Path,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    generated: Any,
+    refined: Any,
+    robot_mesh_exporter: UrdfVisualMeshExporter,
+    contacts: dict[str, np.ndarray],
+) -> dict[str, str]:
+    export_dir.mkdir(parents=True, exist_ok=True)
+    robot_vertices, robot_faces = robot_mesh_exporter.mesh_for_pose(
+        joint_names=generated.robot_joint_names,
+        joints=refined.robot_joints,
+        trans=refined.robot_trans,
+        global_orient=refined.robot_global_orient,
+    )
+    write_colored_mesh_ply(
+        export_dir / "robot_hand.ply", robot_vertices, robot_faces,
+        np.tile(np.asarray((90, 170, 235), dtype=np.uint8), (len(robot_vertices), 1)),
+    )
+    write_colored_mesh_ply(
+        export_dir / "mano.ply", generated.mano_vertices, generated.mano_faces,
+        np.tile(np.asarray((90, 210, 170), dtype=np.uint8), (len(generated.mano_vertices), 1)),
+    )
+    write_colored_mesh_ply(
+        export_dir / "object_mesh.ply", vertices, faces,
+        np.tile(np.asarray((180, 180, 180), dtype=np.uint8), (len(vertices), 1)),
+    )
+    labels = np.asarray(contacts["labels"], dtype=np.int64)
+    scores = np.asarray(contacts["scores"], dtype=np.float32)
+    colors = _CONTACT_COLORS[np.clip(labels, 0, len(_CONTACT_COLORS) - 1)].copy()
+    active = labels > 0
+    colors[active] = (0.35 + 0.65 * np.clip(scores[active, None], 0.0, 1.0)) * colors[active] + (1.0 - np.clip(scores[active, None], 0.0, 1.0)) * 70.0
+    write_colored_point_cloud_ply(export_dir / "semantic_contact.ply", generated.object_points, colors.astype(np.uint8))
+    return {name: (export_dir / name).as_posix() for name in ("robot_hand.ply", "mano.ply", "object_mesh.ply", "semantic_contact.ply")}
 
 
 def _discover_objects(
@@ -579,6 +653,8 @@ def _dexgraspnet_eval_ids(args: argparse.Namespace) -> set[str]:
 def _validate_args(args: argparse.Namespace) -> None:
     if args.mesh_point_count <= 0 or args.surface_samples_per_geometry <= 0:
         raise ValueError("point/sample counts must be positive")
+    if args.objects_per_dataset <= 0:
+        raise ValueError("--objects-per-dataset must be positive")
     if args.max_objects_per_dataset < 0:
         raise ValueError("--max-objects-per-dataset must be non-negative")
     if args.semantic_refine_steps < 0:

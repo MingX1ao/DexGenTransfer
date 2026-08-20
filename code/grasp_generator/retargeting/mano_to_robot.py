@@ -296,7 +296,11 @@ class ManoToRobotRetargeter:
                     output["vertices"][0],
                 ).astype(np.float32)
             indices = [
-                MANO_LANDMARK_NAMES.index(name)
+                MANO_LANDMARK_NAMES.index(
+                    self._robot_model.spec.mano_landmark_name_map.get(name, name)
+                    if self._robot_model.spec.mano_landmark_name_map is not None
+                    else name
+                )
                 for name in self._robot_model.spec.landmark_names
             ]
             landmarks.append(all_landmarks[indices])

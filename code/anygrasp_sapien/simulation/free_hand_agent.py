@@ -11,6 +11,7 @@ FREE_SHARPA_ROBOT_UID = "anygrasp_sharpa_hand_free"
 FREE_SHADOW_ROBOT_UID = "anygrasp_shadow_hand_free"
 FREE_WUJI_ROBOT_UID = "anygrasp_wuji_hand_free"
 FREE_ALLEGRO_ROBOT_UID = "anygrasp_allegro_hand_free"
+FREE_LEAP_ROBOT_UID = "anygrasp_leap_hand_free"
 
 _FREE_MOUNT_URDF_TEMPLATE = """
 <mount>
@@ -133,7 +134,9 @@ def register_free_allegro_agent() -> str:
             "link_15.0_tip": "thumb",
         }
         urdf_path = _physical_free_hand_urdf(
-            Path(AllegroHandRight.urdf_path),
+            Path(__file__).resolve().parents[3]
+            / "data" / "HandsAndObejects" / "hands" / "allegro_hand"
+            / "allegro_hand_right_glb.urdf",
             source_root_link="base_link",
             output_name="allegro_hand_right_glb_physical_root.urdf",
             output_path=(
@@ -187,6 +190,115 @@ def register_free_allegro_agent() -> str:
             return []
 
     return FREE_ALLEGRO_ROBOT_UID
+
+
+def register_free_leap_agent() -> str:
+    """Register the standalone LEAP URDF with solver-visible root motion."""
+    import sapien
+
+    from mani_skill.agents.base_agent import BaseAgent, Keyframe
+    from mani_skill.agents.controllers import PDJointPosControllerConfig
+    from mani_skill.agents.registration import REGISTERED_AGENTS, register_agent
+
+    if FREE_LEAP_ROBOT_UID in REGISTERED_AGENTS:
+        return FREE_LEAP_ROBOT_UID
+
+    @register_agent()
+    class AnyGraspLeapHandFree(BaseAgent):
+        uid = FREE_LEAP_ROBOT_UID
+        urdf_config = {
+            "_materials": {
+                "tip": dict(static_friction=2.0, dynamic_friction=1.0, restitution=0.0)
+            },
+            "link": {
+                name: dict(material="tip", patch_radius=0.1, min_patch_radius=0.1)
+                for name in (
+                    "fingertip", "fingertip_2", "fingertip_3", "thumb_fingertip"
+                )
+            },
+        }
+        free_root_joint_names = [
+            "free_root_tx", "free_root_ty", "free_root_tz",
+            "free_root_rx", "free_root_ry", "free_root_rz",
+        ]
+        hand_joint_names = [str(index) for index in range(16)]
+        hand_root_link_name = "base"
+        finger_names = ("thumb", "index", "middle", "pinky")
+        finger_contact_link_map = {
+            "pip": "index", "dip": "index", "fingertip": "index",
+            "index_tip_head": "index",
+            "pip_2": "middle", "dip_2": "middle", "fingertip_2": "middle",
+            "middle_tip_head": "middle",
+            "pip_3": "pinky", "dip_3": "pinky", "fingertip_3": "pinky",
+            "ring_tip_head": "pinky",
+            "thumb_pip": "thumb", "thumb_dip": "thumb", "thumb_fingertip": "thumb",
+            "thumb_tip_head": "thumb",
+        }
+        urdf_path = _physical_free_hand_urdf(
+            Path(__file__).resolve().parents[3]
+            / "data" / "HandsAndObejects" / "hands" / "leap_hand"
+            / "leap_hand_right_glb.urdf",
+            source_root_link="base",
+            output_name="leap_hand_right_glb_physical_root.urdf",
+            output_path=(
+                Path(__file__).resolve().parents[3]
+                / "data" / "HandsAndObejects" / "hands" / "leap_hand"
+                / "leap_hand_right_glb_physical_root.urdf"
+            ),
+        )
+        fix_root_link = True
+        keyframes = {
+            "rest": Keyframe(
+                pose=sapien.Pose(),
+                qpos=np.zeros(len(free_root_joint_names) + 16, dtype=np.float32),
+            )
+        }
+
+        def __init__(self, *args, **kwargs):
+            self.joint_names = list(self.hand_joint_names)
+            self.joint_stiffness = 4e2
+            self.joint_damping = 1e1
+            self.joint_force_limit = 5e1
+            super().__init__(*args, **kwargs)
+
+        @property
+        def _controller_configs(self):
+            return {
+                "pd_joint_pos": PDJointPosControllerConfig(
+                    self.free_root_joint_names + self.hand_joint_names,
+                    lower=None,
+                    upper=None,
+                    stiffness=[1.0e4] * 3 + [5.0e3] * 3 + [self.joint_stiffness] * 16,
+                    damping=[200.0] * 3 + [100.0] * 3 + [self.joint_damping] * 16,
+                    force_limit=[1000.0] * 3 + [500.0] * 3 + [self.joint_force_limit] * 16,
+                    normalize_action=False,
+                )
+            }
+
+        def _after_init(self):
+            super()._after_init()
+            self.hand_root_link = next(
+                link for link in self.robot.get_links() if link.name == self.hand_root_link_name
+            )
+            self.tcp = self.hand_root_link
+            self.tip_links = [
+                next(link for link in self.robot.get_links() if link.name == name)
+                for name in (
+                    "thumb_tip_head", "index_tip_head", "middle_tip_head", "ring_tip_head"
+                )
+            ]
+            self.control_root_link = next(
+                link for link in self.robot.get_links() if link.name == "free_hand_mount_rz"
+            )
+
+        def is_static(self, threshold: float = 0.2):
+            return torch.max(torch.abs(self.robot.get_qvel()), dim=1).values <= threshold
+
+        @property
+        def _sensor_configs(self):
+            return []
+
+    return FREE_LEAP_ROBOT_UID
 
 
 def register_free_shadow_agent() -> str:

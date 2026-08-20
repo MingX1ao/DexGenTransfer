@@ -24,6 +24,11 @@ class RobotHandSpec:
     active_fingers: tuple[str, ...] | None = None
     mano_to_joint_seed: Callable[[np.ndarray, list[str]], np.ndarray] | None = None
     mano_to_global_orient_seed: Callable[[np.ndarray], np.ndarray] | None = None
+    # Optional source-name remapping for robots whose semantic labels differ
+    # from MANO's anatomical finger names (for example Allegro's fourth
+    # finger is physically the ring finger but is exposed as ``pinky`` by the
+    # runtime contact schema).
+    mano_landmark_name_map: dict[str, str] | None = None
 
     def __post_init__(self) -> None:
         finger_names = self.finger_names
