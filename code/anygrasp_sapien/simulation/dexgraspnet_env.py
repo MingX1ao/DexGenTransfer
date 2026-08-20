@@ -7,7 +7,18 @@ import sapien
 import sapien.physx as physx
 import torch
 
-from anygrasp_sapien.simulation.free_hand_agent import FREE_SHARPA_ROBOT_UID
+from anygrasp_sapien.simulation.free_hand_agent import (
+    FREE_SHARPA_ROBOT_UID,
+    FREE_SHADOW_ROBOT_UID,
+    FREE_WUJI_ROBOT_UID,
+)
+
+
+FREE_HAND_ROBOT_UIDS = (
+    FREE_SHARPA_ROBOT_UID,
+    FREE_SHADOW_ROBOT_UID,
+    FREE_WUJI_ROBOT_UID,
+)
 
 
 ENV_ID = "AnyGraspDexGraspNetPick-v1"
@@ -77,7 +88,7 @@ def _install_env_class() -> None:
 
         SUPPORTED_ROBOTS = [
             *grasping.DexPickSingleYCBEnv.SUPPORTED_ROBOTS,
-            FREE_SHARPA_ROBOT_UID,
+            *FREE_HAND_ROBOT_UIDS,
         ]
 
         def __init__(
@@ -263,11 +274,12 @@ def _install_env_class() -> None:
                     init_qpos = init_qpos.expand(b, -1).clone()
                     self.agent.reset(init_qpos)
                     self.agent.robot.set_root_pose(sapien.Pose([-0.615, 0, 0]))
-                elif self.robot_uids == FREE_SHARPA_ROBOT_UID:
-                    init_qpos = torch.zeros(
-                        (b, len(self.agent.keyframes["rest"].qpos)),
+                elif self.robot_uids in FREE_HAND_ROBOT_UIDS:
+                    init_qpos = torch.as_tensor(
+                        self.agent.keyframes["rest"].qpos,
+                        dtype=torch.float32,
                         device=self.device,
-                    )
+                    ).expand(b, -1).clone()
                     self.agent.reset(init_qpos)
                     # Keep the hand out of both scene cameras until generator inference
                     # finishes. The RL executor places it at the generated root pose.
@@ -276,7 +288,7 @@ def _install_env_class() -> None:
                     raise NotImplementedError(self.robot_uids)
 
         def evaluate(self):
-            if self.robot_uids != FREE_SHARPA_ROBOT_UID:
+            if self.robot_uids not in FREE_HAND_ROBOT_UIDS:
                 return super().evaluate()
             obj_to_goal_pos = self.goal_site.pose.p - self.obj.pose.p
             is_obj_placed = (

@@ -358,24 +358,31 @@ class RobotHandModel:
         for link_element in root.findall("link"):
             link_name = str(link_element.attrib["name"])
             for collision_element in link_element.findall("collision"):
-                mesh_element = collision_element.find("geometry/mesh")
-                if mesh_element is None:
+                geometry_element = collision_element.find("geometry")
+                if geometry_element is None:
                     continue
-                filename = mesh_element.attrib.get("filename")
-                if not filename:
-                    continue
-                mesh = trimesh.load_mesh(
-                    _resolve_urdf_mesh_path(self.urdf_path, filename),
-                    process=False,
-                )
-                if isinstance(mesh, trimesh.Scene):
-                    mesh = mesh.dump(concatenate=True)
-                vertices = np.asarray(mesh.vertices, dtype=np.float32)
-                scale_text = mesh_element.attrib.get("scale")
-                if scale_text:
-                    vertices = vertices * _parse_vector(
-                        scale_text, size=3
-                    ).reshape(1, 3)
+                mesh_element = geometry_element.find("mesh")
+                if mesh_element is not None:
+                    filename = mesh_element.attrib.get("filename")
+                    if not filename:
+                        continue
+                    mesh = trimesh.load_mesh(
+                        _resolve_urdf_mesh_path(self.urdf_path, filename),
+                        process=False,
+                    )
+                    if isinstance(mesh, trimesh.Scene):
+                        mesh = mesh.dump(concatenate=True)
+                    vertices = np.asarray(mesh.vertices, dtype=np.float32)
+                    scale_text = mesh_element.attrib.get("scale")
+                    if scale_text:
+                        vertices = vertices * _parse_vector(
+                            scale_text, size=3
+                        ).reshape(1, 3)
+                else:
+                    mesh = _primitive_collision_mesh(geometry_element, trimesh)
+                    if mesh is None:
+                        continue
+                    vertices = np.asarray(mesh.vertices, dtype=np.float32)
                 vertices = _transform_points(
                     _origin_matrix(collision_element.find("origin")), vertices
                 )
@@ -392,7 +399,6 @@ class RobotHandModel:
             )
         self._collision_mesh_cache = meshes
         return meshes
-
     def _load_joint_limits(self) -> RobotJointLimits:
         tree = ET.parse(self.urdf_path)
         root = tree.getroot()
@@ -419,6 +425,35 @@ class RobotHandModel:
             dtype=torch.float32,
         )
         return RobotJointLimits(joint_names=list(self.joint_names), lower=lower, upper=upper)
+
+
+def _primitive_collision_mesh(geometry_element: ET.Element, trimesh):
+    box = geometry_element.find("box")
+    if box is not None:
+        return trimesh.creation.box(
+            extents=_parse_vector(box.attrib["size"], size=3)
+        )
+    sphere = geometry_element.find("sphere")
+    if sphere is not None:
+        return trimesh.creation.icosphere(
+            subdivisions=2,
+            radius=float(sphere.attrib["radius"]),
+        )
+    cylinder = geometry_element.find("cylinder")
+    if cylinder is not None:
+        return trimesh.creation.cylinder(
+            radius=float(cylinder.attrib["radius"]),
+            height=float(cylinder.attrib["length"]),
+            sections=32,
+        )
+    capsule = geometry_element.find("capsule")
+    if capsule is not None:
+        return trimesh.creation.capsule(
+            radius=float(capsule.attrib["radius"]),
+            height=float(capsule.attrib["length"]),
+            count=[16, 16],
+        )
+    return None
 
 
 def _sample_mesh_surface(

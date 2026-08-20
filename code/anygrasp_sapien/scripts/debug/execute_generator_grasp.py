@@ -56,6 +56,21 @@ FINGER_COLORS = np.asarray(
 )
 DEFAULT_SEMANTIC_REFINEMENT = SemanticContactRefinementConfig()
 
+# YCB objects that need a non-default presentation for reliable grasp execution.
+# In the z-up world frame, clockwise yaw is negative when viewed from above.
+YCB_CLOCKWISE_90_IDS = frozenset(
+    {6, 15, 17, 21, 22, 26, 30, 31, 32, 37, 38, 43, 44}
+)
+YCB_SUSPENDED_SUPPORT_IDS = frozenset(
+    {
+        7, 8, 9, 12, 13, 14, 15, 16, 17, 18, 26, 30, 31, 32, 33, 35, 37, 38, 40, 42, 43, 44,
+        50, 53, 54, 55, 56, 57, 59, 62, 63, 73,
+    }
+)
+YCB_SUPPORT_HALF_SIZE_XY_M = (0.12, 0.12)
+YCB_FOUR_FINGER_CONTRACT_03_IDS = frozenset({15, 17, 53, 54, 55, 56, 57})
+YCB_VARIANT_COUNTS = {63: 2, 65: 10, 70: 2, 72: 5, 73: 7}
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -96,7 +111,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--camera-width", type=int, default=640)
     parser.add_argument("--camera-height", type=int, default=480)
     parser.add_argument("--generator-checkpoint", type=Path, required=True)
-    parser.add_argument("--segmentation-checkpoint", type=Path, required=True)
+    parser.add_argument(
+        "--segmentation-checkpoint",
+        type=Path,
+        default=None,
+        help=(
+            "Optional point-segmentation checkpoint. When omitted, object points "
+            "are selected directly by their world-frame z coordinate."
+        ),
+    )
     parser.add_argument("--generator-weights", choices=("ema", "model"), default="ema")
     parser.add_argument(
         "--posterior-conditioning",
@@ -208,6 +231,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--segmentation-threshold", type=float, default=0.5)
     parser.add_argument("--segmentation-point-count", type=int, default=2048)
     parser.add_argument(
+        "--world-z-segmentation-min-m",
+        type=float,
+        default=0.002,
+        help=(
+            "Minimum world-frame z for model-free object segmentation. The "
+            "default keeps points more than 2 mm above the z=0 tabletop."
+        ),
+    )
+    parser.add_argument(
         "--source-max-depth-m",
         type=float,
         default=1.0,
@@ -217,6 +249,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--lift-height-m", type=float, default=0.10)
+    parser.add_argument(
+        "--object-suspension-height-m",
+        type=float,
+        default=0.10,
+        help=(
+            "Height of the persistent invisible support, and the corresponding "
+            "world-z offset applied to supported YCB objects."
+        ),
+    )
     parser.add_argument("--preshape-fraction", type=float, default=0.5)
     parser.add_argument("--close-steps", type=int, default=40)
     parser.add_argument("--settle-steps", type=int, default=20)
@@ -243,6 +284,8 @@ def main() -> None:
         raise ValueError("point counts must be positive")
     if not 0.0 <= args.segmentation_threshold <= 1.0:
         raise ValueError("--segmentation-threshold must be between 0 and 1")
+    if args.world_z_segmentation_min_m < 0.0:
+        raise ValueError("--world-z-segmentation-min-m must be non-negative")
     if args.source_max_depth_m <= 0.0:
         raise ValueError("--source-max-depth-m must be positive")
     if min(
@@ -264,17 +307,31 @@ def main() -> None:
         raise ValueError("--contract-fraction must be between 0 and 1")
     if args.contract_steps <= 0:
         raise ValueError("--contract-steps must be positive")
+    if args.object_suspension_height_m < 0.0:
+        raise ValueError("--object-suspension-height-m must be non-negative")
     hand_adapter = get_hand_adapter(args.hand_type)
     robot_uid = hand_adapter.robodex_free_hand_uid
     policy_camera = "side_camera"
     pointcloud_cameras = ("base_camera", "side_camera")
     robodex_root = add_robodex_to_path(args.robodex_root)
     max_episode_steps = _resolve_max_episode_steps(args)
+    object_specialization = _ycb_object_specialization(args.obj_id)
+    effective_object_yaw_deg = (
+        float(args.object_yaw_deg) + object_specialization["yaw_offset_deg"]
+    )
     env = make_grasping_env(
         args.env_id,
         args.obj_id,
         robot_uids=robot_uid,
         object_spawn_center_xy=tuple(args.object_spawn_center_xy),
+        object_support_height_m=(
+            float(args.object_suspension_height_m)
+            if object_specialization["use_suspended_support"]
+            else None
+        ),
+        object_support_half_size_xy_m=object_specialization[
+            "support_half_size_xy_m"
+        ],
         enabled_scene_cameras=tuple(pointcloud_cameras),
         enable_agent_cameras=False,
         camera_width=args.camera_width,
@@ -287,8 +344,14 @@ def main() -> None:
         _set_object_planar_pose(
             env,
             xy=tuple(args.object_spawn_center_xy),
-            yaw_deg=float(args.object_yaw_deg),
+            yaw_deg=effective_object_yaw_deg,
         )
+        if object_specialization["use_suspended_support"]:
+            # The object stays dynamic on an invisible support that only collides
+            # with the object. The support remains for the entire episode.
+            _raise_object_for_suspension(
+                env, height_m=float(args.object_suspension_height_m)
+            )
         obs = env.unwrapped.get_obs()
         frames = {
             name: copy_rgbd_frame(extract_base_camera_rgbd(obs, name))
@@ -308,6 +371,7 @@ def main() -> None:
                 posterior_conditioning=args.posterior_conditioning,
                 segmentation_threshold=args.segmentation_threshold,
                 segmentation_point_count=args.segmentation_point_count,
+                world_z_segmentation_min_m=args.world_z_segmentation_min_m,
                 mano_root=args.mano_root,
                 hand_assets_root=args.hand_assets_root,
                 diffusion_steps=args.diffusion_steps,
@@ -336,6 +400,16 @@ def main() -> None:
             d_max_m=float(args.contact_d_max_m),
             binary_threshold_m=float(args.contact_binary_threshold_m),
         )
+        output_dir = args.output_dir.resolve()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        _remove_obsolete_debug_outputs(output_dir)
+        _export_generator_debug(
+            output_dir=output_dir,
+            pointcloud=pointcloud,
+            robot_spec=robot_spec,
+            generated=generated,
+            semantic_contacts=semantic_contacts,
+        )
         refiner = SemanticContactRefiner(
             robot_spec=robot_spec,
             config=SemanticContactRefinementConfig(
@@ -363,17 +437,32 @@ def main() -> None:
                 record_history=True,
             ),
         )
-        with torch.enable_grad():
-            refined = refiner.refine(
-                object_points=generated.object_points,
-                contact_scores=semantic_contacts["scores"],
-                contact_binary=semantic_contacts["binary"],
-                contact_finger_labels=semantic_contacts["labels"],
-                sdf_object_points=generated.object_points,
-                seed_trans=generated.robot_trans,
-                seed_global_orient=generated.robot_global_orient,
-                seed_joints=generated.robot_joints,
+        try:
+            with torch.enable_grad():
+                refined = refiner.refine(
+                    object_points=generated.object_points,
+                    contact_scores=semantic_contacts["scores"],
+                    contact_binary=semantic_contacts["binary"],
+                    contact_finger_labels=semantic_contacts["labels"],
+                    sdf_object_points=generated.object_points,
+                    seed_trans=generated.robot_trans,
+                    seed_global_orient=generated.robot_global_orient,
+                    seed_joints=generated.robot_joints,
+                )
+        except Exception as exc:
+            failure_summary = _generator_failure_summary(
+                args=args,
+                pointcloud=pointcloud,
+                generated=generated,
+                semantic_contacts=semantic_contacts,
+                error=exc,
             )
+            save_rgbd_images(frame, output_dir, failure_summary)
+            print(
+                f"semantic refinement failed; generator debug outputs saved to {output_dir}",
+                file=sys.stderr,
+            )
+            raise
         execution = None
         execution_error = None
         execution_traceback = None
@@ -394,21 +483,21 @@ def main() -> None:
                         lift_steps=args.lift_steps,
                     ),
                     contract_fraction=float(args.contract_fraction),
+                    four_finger_contract_fraction=(
+                        0.5
+                        if object_specialization["four_finger_contract_03"]
+                        else None
+                    ),
                     contract_steps=int(args.contract_steps),
                 )
             except Exception as exc:
                 execution_error = exc
                 execution_traceback = sys.exc_info()[2]
-        output_dir = args.output_dir.resolve()
-        output_dir.mkdir(parents=True, exist_ok=True)
-        _remove_obsolete_debug_outputs(output_dir)
-        _export_debug(
+        _export_refined_debug(
             output_dir=output_dir,
-            pointcloud=pointcloud,
             robot_spec=robot_spec,
             generated=generated,
             refined=refined,
-            semantic_contacts=semantic_contacts,
         )
         summary = {
             "status": _execution_status(execution, execution_error),
@@ -430,7 +519,14 @@ def main() -> None:
             "video_cameras": video_cameras,
             "obj_id": int(args.obj_id),
             "object_spawn_center_xy": list(args.object_spawn_center_xy),
-            "object_yaw_deg": float(args.object_yaw_deg),
+            "object_yaw_deg": effective_object_yaw_deg,
+            "requested_object_yaw_deg": float(args.object_yaw_deg),
+            "object_specialization": object_specialization,
+            "suspension_height_m": (
+                float(args.object_suspension_height_m)
+                if object_specialization["use_suspended_support"]
+                else 0.0
+            ),
             "object_spawn_range_xy": [
                 [
                     float(args.object_spawn_center_xy[0]),
@@ -506,6 +602,11 @@ def main() -> None:
                 "close_steps": int(args.close_steps),
                 "settle_steps": int(args.settle_steps),
                 "contract_fraction": float(args.contract_fraction),
+                "four_finger_contract_fraction": (
+                    0.5
+                    if object_specialization["four_finger_contract_03"]
+                    else float(args.contract_fraction)
+                ),
                 "contract_steps": int(args.contract_steps),
                 "lift_steps": int(args.lift_steps),
             },
@@ -531,13 +632,12 @@ def main() -> None:
         env.close()
 
 
-def _export_debug(
+def _export_generator_debug(
     *,
     output_dir: Path,
     pointcloud,
     robot_spec,
     generated,
-    refined,
     semantic_contacts: dict[str, np.ndarray],
 ) -> None:
     write_point_cloud_ply(
@@ -575,17 +675,27 @@ def _export_debug(
         trans=generated.robot_trans,
         global_orient=generated.robot_global_orient,
     )
-    refined_vertices, refined_faces = mesh_exporter.mesh_for_pose(
-        joint_names=generated.robot_joint_names,
-        joints=refined.robot_joints,
-        trans=refined.robot_trans,
-        global_orient=refined.robot_global_orient,
-    )
     write_colored_mesh_ply(
         output_dir / "retargeted_hand_world.ply",
         seed_vertices,
         seed_faces,
         _solid_colors(seed_vertices.shape[0], (255, 130, 80)),
+    )
+
+
+def _export_refined_debug(
+    *,
+    output_dir: Path,
+    robot_spec,
+    generated,
+    refined,
+) -> None:
+    mesh_exporter = UrdfVisualMeshExporter(robot_spec.urdf_path)
+    refined_vertices, refined_faces = mesh_exporter.mesh_for_pose(
+        joint_names=generated.robot_joint_names,
+        joints=refined.robot_joints,
+        trans=refined.robot_trans,
+        global_orient=refined.robot_global_orient,
     )
     write_colored_mesh_ply(
         output_dir / "refined_hand_world.ply",
@@ -595,9 +705,68 @@ def _export_debug(
     )
 
 
+def _generator_failure_summary(
+    *,
+    args: argparse.Namespace,
+    pointcloud,
+    generated,
+    semantic_contacts: dict[str, np.ndarray],
+    error: Exception,
+) -> dict[str, object]:
+    return {
+        "status": "semantic_refinement_error_debug_saved",
+        "error": {
+            "type": type(error).__name__,
+            "message": str(error),
+        },
+        "obj_id": int(args.obj_id),
+        "seed": int(args.seed),
+        "generator_frame": "robodex_world_z_up",
+        "pointcloud_source_frame": "robodex_world_z_up",
+        "sampled_points_by_camera": {
+            name: int(np.count_nonzero(pointcloud.source_names == name))
+            for name in np.unique(pointcloud.source_names)
+        },
+        "scene_point_stats": _pointcloud_stats(generated.scene_points),
+        "segmented_object_point_stats": _pointcloud_stats(generated.object_points),
+        "segmented_object_bbox_center_world": generated.object_center.astype(
+            float
+        ).tolist(),
+        "segmentation_score_stats": _score_stats(generated.segmentation_scores),
+        "semantic_contact_map": {
+            "active_points": int(np.count_nonzero(semantic_contacts["binary"])),
+            "counts_by_label": np.bincount(
+                semantic_contacts["labels"], minlength=6
+            ).astype(int).tolist(),
+        },
+        "runtime": generated.metadata,
+        "mano": {
+            "wrist_translation": generated.wrist_translation.astype(float).tolist(),
+            "mano_orient": generated.mano_orient.astype(float).tolist(),
+            "hand_pose": generated.mano_hand_pose.astype(float).tolist(),
+            "translation": generated.mano_translation.astype(float).tolist(),
+        },
+        "retarget_seed": {
+            "robot_trans": generated.robot_trans.astype(float).tolist(),
+            "robot_global_orient": generated.robot_global_orient.astype(float).tolist(),
+            "robot_joints": generated.robot_joints.astype(float).tolist(),
+            "robot_joint_names": generated.robot_joint_names,
+            "fit_error": generated.retarget_fit_error,
+        },
+        "debug_files": {
+            "scene_points": "scene_points_world.ply",
+            "segmented_object_points": "segmented_object_points_world.ply",
+            "semantic_contact_labels": "semantic_contact_labels_world.ply",
+            "mano_prior": "mano_prior_world.ply",
+            "retargeted_hand": "retargeted_hand_world.ply",
+        },
+    }
+
+
 def _remove_obsolete_debug_outputs(output_dir: Path) -> None:
     obsolete = [
         output_dir / "semantic_contacts.npz",
+        output_dir / "refined_hand_world.ply",
         *(
             output_dir / f"semantic_contact_{finger}_world.ply"
             for finger in MANO_FINGER_NAMES
@@ -718,6 +887,36 @@ def _set_object_planar_pose(
     base_env.obj.set_pose(Pose.create_from_pq(p=position, q=orientation))
 
 
+def _ycb_object_specialization(obj_id: int) -> dict[str, object]:
+    obj_id = int(obj_id)
+    return {
+        "clockwise_90_about_world_z": obj_id in YCB_CLOCKWISE_90_IDS,
+        "yaw_offset_deg": -90.0 if obj_id in YCB_CLOCKWISE_90_IDS else 0.0,
+        "use_suspended_support": obj_id in YCB_SUSPENDED_SUPPORT_IDS,
+        "support_persists_for_episode": obj_id in YCB_SUSPENDED_SUPPORT_IDS,
+        "support_half_size_xy_m": list(YCB_SUPPORT_HALF_SIZE_XY_M),
+        "four_finger_contract_03": obj_id in YCB_FOUR_FINGER_CONTRACT_03_IDS,
+        "variant_count": YCB_VARIANT_COUNTS.get(obj_id, 1),
+        "variant_result_policy": (
+            "representative_result_applies_to_all_variants"
+            if obj_id in YCB_VARIANT_COUNTS
+            else "single_variant"
+        ),
+    }
+
+
+def _raise_object_for_suspension(env, *, height_m: float) -> None:
+    """Move the dynamic object from the tabletop onto its suspended support."""
+    from mani_skill.utils.structs.pose import Pose
+
+    if height_m < 0.0:
+        raise ValueError("suspension height must be non-negative")
+    base_env = env.unwrapped
+    position = base_env.obj.pose.p.clone()
+    position[:, 2] += float(height_m)
+    base_env.obj.set_pose(Pose.create_from_pq(p=position, q=base_env.obj.pose.q.clone()))
+
+
 def _score_stats(scores: np.ndarray) -> dict[str, float]:
     scores = np.asarray(scores, dtype=np.float32).reshape(-1)
     return {
@@ -745,6 +944,7 @@ def _execute_refined_free_hand_grasp(
     camera_names: list[str],
     config: FreeHandExecutionConfig,
     contract_fraction: float,
+    four_finger_contract_fraction: float | None,
     contract_steps: int,
 ):
     controller = SequentialFreeHandExecutor(
@@ -762,7 +962,12 @@ def _execute_refined_free_hand_grasp(
         joint_limits[:, 0],
         joint_limits[:, 1],
     )
-    contracted_joints = target_joints + np.float32(contract_fraction) * (
+    contract_fractions = _joint_contract_fractions(
+        refined_hand_joint_names,
+        default_fraction=contract_fraction,
+        four_finger_fraction=four_finger_contract_fraction,
+    )
+    contracted_joints = target_joints + contract_fractions * (
         joint_limits[:, 1] - target_joints
     )
     controller.step_target(
@@ -773,6 +978,23 @@ def _execute_refined_free_hand_grasp(
         phase="contract_hand",
     )
     return controller.finish_with_fixed_lift()
+
+
+def _joint_contract_fractions(
+    joint_names: list[str],
+    *,
+    default_fraction: float,
+    four_finger_fraction: float | None,
+) -> np.ndarray:
+    fractions = np.full(len(joint_names), default_fraction, dtype=np.float32)
+    if four_finger_fraction is None:
+        return fractions
+    four_fingers = ("index", "middle", "ring", "pinky")
+    mask = np.asarray(
+        [any(finger in name.lower() for finger in four_fingers) for name in joint_names]
+    )
+    fractions[mask] = np.float32(four_finger_fraction)
+    return fractions
 
 
 def _resolve_max_episode_steps(args: argparse.Namespace) -> int | None:

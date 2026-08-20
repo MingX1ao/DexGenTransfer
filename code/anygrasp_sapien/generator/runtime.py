@@ -29,11 +29,12 @@ from grasp_generator.retargeting.mano_model import (
 class GeneratorRuntimeConfig:
     generator_checkpoint: Path
     contact_checkpoint: Path | None
-    segmentation_checkpoint: Path
+    segmentation_checkpoint: Path | None
     generator_weights: str = "ema"
     posterior_conditioning: str = "auto"
     segmentation_threshold: float = 0.5
     segmentation_point_count: int = 2048
+    world_z_segmentation_min_m: float = 0.002
     mano_root: Path = Path("data/HandsAndObejects/mano")
     mano_side: str = "right"
     hand_assets_root: Path = Path("data/HandsAndObejects/hands")
@@ -86,12 +87,9 @@ class GeneratorRuntime:
         torch.manual_seed(int(config.seed))
 
         generator_checkpoint = _load_checkpoint(config.generator_checkpoint, self.device)
-        segmentation_checkpoint = _load_checkpoint(config.segmentation_checkpoint, self.device)
         _require_world_contract(generator_checkpoint, "generator")
-        _require_world_contract(segmentation_checkpoint, "segmentation")
 
         self.generator_normalizer = _data_normalizer_from_checkpoint(generator_checkpoint)
-        self.segmentation_normalizer = _data_normalizer_from_checkpoint(segmentation_checkpoint)
         self.target_normalizer = _target_normalizer_from_checkpoint(generator_checkpoint)
         self.mano_flat_hand_mean = flat_hand_mean_from_contract(generator_checkpoint)
         self.generator_source = _partial_points_source(generator_checkpoint)
@@ -145,10 +143,24 @@ class GeneratorRuntime:
             self.contact_head.load_state_dict(contact_checkpoint["contact_head_state_dict"])
             self.contact_head.eval()
 
-        self.segmentation = _make_segmentation_model(segmentation_checkpoint).to(self.device)
-        self.segmentation.load_state_dict(segmentation_checkpoint["model_state_dict"])
-        self.segmentation.eval()
-        self.segmentation.requires_grad_(False)
+        self.segmentation = None
+        self.segmentation_normalizer = None
+        if config.segmentation_checkpoint is not None:
+            segmentation_checkpoint = _load_checkpoint(
+                config.segmentation_checkpoint, self.device
+            )
+            _require_world_contract(segmentation_checkpoint, "segmentation")
+            self.segmentation_normalizer = _data_normalizer_from_checkpoint(
+                segmentation_checkpoint
+            )
+            self.segmentation = _make_segmentation_model(segmentation_checkpoint).to(
+                self.device
+            )
+            self.segmentation.load_state_dict(
+                segmentation_checkpoint["model_state_dict"]
+            )
+            self.segmentation.eval()
+            self.segmentation.requires_grad_(False)
 
         self.diffusion_schedule = DDPMSchedule.create(
             num_steps=int(config.diffusion_steps), device=self.device
@@ -190,11 +202,27 @@ class GeneratorRuntime:
             "contact_query_points_source": self.contact_source,
             "contact_point_translation_normalization": self.contact_translation,
             "shared_backbone_forward": config.contact_checkpoint is not None,
-            "segmentation_checkpoint": Path(config.segmentation_checkpoint).as_posix(),
+            "segmentation_checkpoint": (
+                None
+                if config.segmentation_checkpoint is None
+                else Path(config.segmentation_checkpoint).as_posix()
+            ),
+            "segmentation_method": (
+                "world_z_positive"
+                if config.segmentation_checkpoint is None
+                else "point_segmentation_model"
+            ),
             "segmentation_threshold": float(config.segmentation_threshold),
             "segmentation_point_count": int(config.segmentation_point_count),
+            "world_z_segmentation_min_m": float(
+                config.world_z_segmentation_min_m
+            ),
             "generator_normalization": self.generator_normalizer.config(),
-            "segmentation_normalization": self.segmentation_normalizer.config(),
+            "segmentation_normalization": (
+                None
+                if self.segmentation_normalizer is None
+                else self.segmentation_normalizer.config()
+            ),
             "target_normalization": self.target_normalizer.config(),
             "mano_flat_hand_mean": self.mano_flat_hand_mean,
             "generator_posterior_conditioning": generator_conditioning,
@@ -216,23 +244,42 @@ class GeneratorRuntime:
     @torch.no_grad()
     def run(self, scene_points_world: np.ndarray) -> GeneratorRuntimeOutput:
         scene_raw = _validate_points(scene_points_world, "scene_points_world")
-        scene_segmentation = self.segmentation_normalizer.normalize_points(scene_raw)
-        scene_segmentation_t = torch.as_tensor(
-            scene_segmentation, dtype=torch.float32, device=self.device
-        ).unsqueeze(0)
-        segmentation_output = self.segmentation(scene_segmentation_t)
-        object_segmentation_t = _interpolate_object_points(
-            scene_segmentation_t,
-            segmentation_output.scores,
-            point_count=int(self.config.segmentation_point_count),
-            threshold=float(self.config.segmentation_threshold),
-        )
-        object_raw = self.segmentation_normalizer.denormalize_points(
-            object_segmentation_t[0].detach().cpu().numpy()
-        ).astype(np.float32)
-        segmentation_scores = (
-            segmentation_output.scores[0].detach().cpu().numpy().astype(np.float32)
-        )
+        if self.segmentation is None:
+            object_raw, segmentation_scores = _segment_points_above_world_z(
+                scene_raw,
+                point_count=int(self.config.segmentation_point_count),
+                min_world_z_m=float(self.config.world_z_segmentation_min_m),
+                device=self.device,
+            )
+            segmentation_selected_count = int(
+                np.count_nonzero(
+                    scene_raw[:, 2] > float(self.config.world_z_segmentation_min_m)
+                )
+            )
+        else:
+            assert self.segmentation_normalizer is not None
+            scene_segmentation = self.segmentation_normalizer.normalize_points(scene_raw)
+            scene_segmentation_t = torch.as_tensor(
+                scene_segmentation, dtype=torch.float32, device=self.device
+            ).unsqueeze(0)
+            segmentation_output = self.segmentation(scene_segmentation_t)
+            object_segmentation_t = _interpolate_object_points(
+                scene_segmentation_t,
+                segmentation_output.scores,
+                point_count=int(self.config.segmentation_point_count),
+                threshold=float(self.config.segmentation_threshold),
+            )
+            object_raw = self.segmentation_normalizer.denormalize_points(
+                object_segmentation_t[0].detach().cpu().numpy()
+            ).astype(np.float32)
+            segmentation_scores = (
+                segmentation_output.scores[0].detach().cpu().numpy().astype(np.float32)
+            )
+            segmentation_selected_count = int(
+                np.count_nonzero(
+                    segmentation_scores >= float(self.config.segmentation_threshold)
+                )
+            )
         object_center = _bbox_center(object_raw)
 
         generator_points = _prepare_backbone_points(
@@ -368,16 +415,45 @@ class GeneratorRuntime:
             metadata={
                 **self.metadata,
                 "segmentation_input_point_count": int(scene_raw.shape[0]),
-                "segmentation_selected_point_count": int(
-                    np.count_nonzero(
-                        segmentation_scores >= float(self.config.segmentation_threshold)
-                    )
-                ),
+                "segmentation_selected_point_count": segmentation_selected_count,
                 "segmentation_output_unique_point_count": int(
                     np.unique(object_raw, axis=0).shape[0]
                 ),
             },
         )
+
+
+def _segment_points_above_world_z(
+    points_world: np.ndarray,
+    *,
+    point_count: int,
+    min_world_z_m: float,
+    device: torch.device,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Select world-frame points above the tabletop with a noise margin."""
+
+    if min_world_z_m < 0.0:
+        raise ValueError("min_world_z_m must be non-negative")
+    scores = (points_world[:, 2] > min_world_z_m).astype(np.float32)
+    if not np.any(scores):
+        raise ValueError(
+            "world-z segmentation found no scene points with "
+            f"z > {min_world_z_m:g} m"
+        )
+    points_t = torch.as_tensor(
+        points_world, dtype=torch.float32, device=device
+    ).unsqueeze(0)
+    scores_t = torch.as_tensor(scores, dtype=torch.float32, device=device).unsqueeze(0)
+    object_points_t = _interpolate_object_points(
+        points_t,
+        scores_t,
+        point_count=point_count,
+        threshold=1.0,
+    )
+    return (
+        object_points_t[0].detach().cpu().numpy().astype(np.float32),
+        scores,
+    )
 
 
 def _interpolate_object_points(

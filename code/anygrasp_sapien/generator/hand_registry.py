@@ -11,6 +11,14 @@ from grasp_generator.retargeting.sharpa import (
     create_sharpa_wave_right_spec,
     sharpa_wave_right_global_orient_from_gripper_mano,
 )
+from grasp_generator.retargeting.shadow import (
+    create_shadow_hand_right_spec,
+    shadow_hand_right_global_orient_from_mano,
+)
+from grasp_generator.retargeting.wuji import (
+    create_wuji_hand_right_spec,
+    wuji_hand_right_global_orient_from_mano,
+)
 
 
 RobotHandSpecFactory = Callable[[Path], RobotHandSpec]
@@ -56,7 +64,37 @@ def _sharpa_orient_seed(mano_orient_frame: np.ndarray) -> np.ndarray:
     )
 
 
+def _wuji_spec(hand_assets_root: Path) -> RobotHandSpec:
+    hand_assets_root = Path(hand_assets_root)
+    data_root = hand_assets_root.parent.parent
+    return create_wuji_hand_right_spec(
+        robodex_root=data_root / "githubRepo" / "RoboDex",
+    )
+
+
+def _wuji_orient_seed(mano_orient_frame: np.ndarray) -> np.ndarray:
+    return wuji_hand_right_global_orient_from_mano(mano_orient_frame)
+
+
+def _shadow_spec(hand_assets_root: Path) -> RobotHandSpec:
+    return create_shadow_hand_right_spec(
+        hand_root=Path(hand_assets_root) / "shadow_hand",
+    )
+
+
+def _shadow_orient_seed(mano_orient_frame: np.ndarray) -> np.ndarray:
+    return shadow_hand_right_global_orient_from_mano(mano_orient_frame)
+
+
 _HAND_ADAPTERS: dict[str, HandAdapter] = {
+    "shadow_hand_right": HandAdapter(
+        hand_type="shadow_hand_right",
+        robodex_robot_uid="panda_shadow_hand_right",
+        robodex_free_hand_uid="anygrasp_shadow_hand_free",
+        default_policy_camera="side_camera",
+        spec_factory=_shadow_spec,
+        orient_seed_from_mano_frame=_shadow_orient_seed,
+    ),
     "sharpa_wave_right": HandAdapter(
         hand_type="sharpa_wave_right",
         robodex_robot_uid="panda_dual_sharpa_hand_trapezoid_base",
@@ -64,5 +102,13 @@ _HAND_ADAPTERS: dict[str, HandAdapter] = {
         default_policy_camera="right_wrist_camera",
         spec_factory=_sharpa_spec,
         orient_seed_from_mano_frame=_sharpa_orient_seed,
+    ),
+    "wuji_hand_right": HandAdapter(
+        hand_type="wuji_hand_right",
+        robodex_robot_uid="panda_wuji_hand_right",
+        robodex_free_hand_uid="anygrasp_wuji_hand_free",
+        default_policy_camera="side_camera",
+        spec_factory=_wuji_spec,
+        orient_seed_from_mano_frame=_wuji_orient_seed,
     ),
 }

@@ -14,6 +14,121 @@ export OMP_NUM_THREADS=12
 
 The SAPIEN/ManiSkill scripts require CUDA rendering.
 
+## RoboDex RL Pick-and-Place
+
+`train_robodex_pick_place_ppo.py` is a thin launcher around RoboDex's existing
+`train/train_ppo.py`; it does not maintain a second PPO implementation. Its
+defaults train the stock Panda two-finger gripper in
+`PickSingleYCBToGoalTable-v1`, where the policy must pick up a YCB object and
+place it on the randomized goal table. State observations, joint-position
+control, and normalized dense reward are used by default. The validated local
+configuration uses CPU PhysX and CPU PPO because GPU PhysX terminates inside
+SAPIEN on this host. CUDA rendering remains enabled.
+
+Select the rendering GPU and NVIDIA Vulkan driver once in the current shell:
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+export VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json
+```
+
+Inspect the exact forwarded RoboDex command without starting simulation:
+
+```bash
+python code/anygrasp_sapien/scripts/train/train_robodex_pick_place_ppo.py \
+  --dry-run
+```
+
+Start a short smoke run first:
+
+```bash
+python code/anygrasp_sapien/scripts/train/train_robodex_pick_place_ppo.py \
+  --num-envs 1 --num-eval-envs 1 \
+  --episode-steps 20 --total-timesteps 20 \
+  --exp-name panda_ycb_pick_place_smoke \
+  -- --num-minibatches 1 --update-epochs 1
+```
+
+Then launch the default 50-million-step run:
+
+```bash
+python code/anygrasp_sapien/scripts/train/train_robodex_pick_place_ppo.py \
+  --num-envs 1 --num-eval-envs 1 \
+  --exp-name panda_ycb_pick_place_ppo
+```
+
+ManiSkill does not support batched environments with `physx_cpu` in one
+process, so both environment counts must remain one. Values greater than one
+require Gymnasium `AsyncVectorEnv` multiprocessing, which RoboDex's current PPO
+entry point does not implement. The wrapper rejects unsupported counts before
+launching SAPIEN.
+
+The selected environment currently defaults to YCB object ID 55. RoboDex's
+PPO CLI only forwards `--obj-id` to environment names containing `Specific`,
+so changing the target-table task's object through this wrapper is not
+supported by the current upstream CLI. To train RoboDex's random 3D-goal task
+on a selected YCB object instead, override the environment and forward the
+object ID directly to RoboDex:
+
+```bash
+python code/anygrasp_sapien/scripts/train/train_robodex_pick_place_ppo.py \
+  --env-id PickSpecificSingleYCB-v1 \
+  --episode-steps 100 \
+  -- --obj-id 3
+```
+
+Arguments after `--` are appended unchanged to the RoboDex PPO command. The
+wrapper disables SwanLab tracking and video capture by default; add `--track`
+or `--capture-video` to enable them. Checkpoints and logs are written by
+RoboDex under `data/githubRepo/RoboDex/runs/`.
+
+The wrapper passes `--sim-backend physx_cpu --no-cuda` by default. Do not add
+`--cuda` on the current PPO implementation: CPU PhysX returns CPU observations,
+and the trainer does not yet transfer them to a CUDA policy. ManiSkill's YCB
+assets must also be installed or available for its normal asset downloader.
+
+### Saved policy and evaluation
+
+With `--exp-name panda_ycb_pick_place_ppo`, RoboDex writes TensorBoard logs and
+policy checkpoints to:
+
+```text
+data/githubRepo/RoboDex/runs/panda_ycb_pick_place_ppo/
+├── ckpt_1.pt
+├── ckpt_<evaluation-iteration>.pt
+└── final_ckpt.pt
+```
+
+`final_ckpt.pt` is written after the last PPO update. The checkpoint contains
+the Actor-Critic state dictionary; it does not contain the environment config,
+so evaluation must use the same environment ID, control mode, observation mode,
+and compatible episode horizon used during training.
+
+Run the final policy deterministically in the same environment and save an MP4:
+
+```bash
+python code/anygrasp_sapien/scripts/train/train_robodex_pick_place_ppo.py \
+  --evaluate \
+  --checkpoint data/githubRepo/RoboDex/runs/panda_ycb_pick_place_ppo/final_ckpt.pt \
+  --num-eval-envs 1 \
+  --capture-video \
+  --exp-name panda_ycb_pick_place_ppo_test
+```
+
+Evaluation uses the deterministic actor mean rather than sampling exploration
+noise. It prints success and return metrics, and writes the video under the
+checkpoint directory:
+
+```text
+data/githubRepo/RoboDex/runs/panda_ycb_pick_place_ppo/test_videos/0.mp4
+```
+
+If training overrides `--env-id`, `--control-mode`, `--episode-steps`, or the
+robot, repeat the same overrides in the evaluation command. Use
+`--num-eval-envs 1`; CPU PhysX cannot produce a tiled multi-environment video
+in the current trainer. The wrapper automatically sets RoboDex's auxiliary
+training-environment count to one in evaluation mode.
+
 ## AnyGrasp Demo
 
 ```bash

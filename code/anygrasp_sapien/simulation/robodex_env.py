@@ -21,6 +21,83 @@ def configure_ycb_object_spawn_center(
     env_class._anygrasp_object_spawn_center_xy = center
 
 
+def configure_ycb_object_support(
+    env_class: type,
+    *,
+    height_m: float | None,
+    center_xy: tuple[float, float] = (0.0, 0.0),
+    half_size_xy_m: float | tuple[float, float] = 0.12,
+    thickness_m: float = 0.01,
+) -> None:
+    """Configure an invisible support that collides only with the YCB object."""
+    if height_m is not None and height_m < 0.0:
+        raise ValueError("object support height must be non-negative")
+    half_size_xy = _object_support_half_size_xy(half_size_xy_m)
+    if thickness_m <= 0.0:
+        raise ValueError("object support dimensions must be positive")
+    _install_ycb_object_support(env_class)
+    env_class._anygrasp_object_support_config = {
+        "height_m": None if height_m is None else float(height_m),
+        "center_xy": tuple(float(value) for value in center_xy),
+        "half_size_xy_m": half_size_xy,
+        "thickness_m": float(thickness_m),
+    }
+
+
+def _install_ycb_object_support(env_class: type) -> None:
+    if hasattr(env_class, "_anygrasp_original_load_scene_for_support"):
+        return
+
+    original_load_scene = env_class._load_scene
+    env_class._anygrasp_original_load_scene_for_support = original_load_scene
+    env_class._anygrasp_object_support_config = {"height_m": None}
+
+    def _load_scene(self, options):
+        original_load_scene(self, options)
+        config = self._anygrasp_object_support_config
+        height_m = config["height_m"]
+        self._anygrasp_object_support = None
+        if height_m is None:
+            return
+
+        import sapien
+
+        # Collision words 0/1 use a dedicated bit. The object retains its default
+        # bit as well, so it still collides normally with the hand and table.
+        support_bit = 1 << 30
+        builder = self.scene.create_actor_builder()
+        builder.set_scene_idxs([0])
+        half_x, half_y = config["half_size_xy_m"]
+        half_z = config["thickness_m"] / 2.0
+        builder.add_box_collision(half_size=[half_x, half_y, half_z])
+        builder.collision_groups = [support_bit, support_bit, 0, 0]
+        center_xy = config["center_xy"]
+        builder.initial_pose = sapien.Pose(
+            p=[center_xy[0], center_xy[1], height_m - half_z]
+        )
+        self._anygrasp_object_support = builder.build_kinematic(
+            name="anygrasp_object_support"
+        )
+        self.obj.set_collision_group_bit(group=0, bit_idx=30, bit=1)
+        self.obj.set_collision_group_bit(group=1, bit_idx=30, bit=1)
+
+    env_class._load_scene = _load_scene
+
+
+def _object_support_half_size_xy(
+    value: float | tuple[float, float],
+) -> tuple[float, float]:
+    if isinstance(value, (int, float)):
+        half_size = (float(value), float(value))
+    else:
+        half_size = tuple(float(item) for item in value)
+        if len(half_size) != 2:
+            raise ValueError("object support half size must contain two values")
+    if any(item <= 0.0 for item in half_size):
+        raise ValueError("object support dimensions must be positive")
+    return half_size
+
+
 def _install_ycb_object_spawn_offset(env_class: type) -> None:
     if hasattr(env_class, "_anygrasp_original_initialize_episode"):
         return
@@ -69,6 +146,9 @@ def make_grasping_env(
     reconfiguration_freq: int | None = None,
     object_spawn_center_xy: tuple[float, float] = (0.0, 0.0),
     object_spawn_half_extent_xy: tuple[float, float] = (0.0, 0.0),
+    object_support_height_m: float | None = None,
+    object_support_half_size_xy_m: float | tuple[float, float] = 0.12,
+    object_support_thickness_m: float = 0.01,
     head_camera_eye: tuple[float, float, float] | None = None,
     head_camera_target: tuple[float, float, float] | None = None,
     side_camera_eye: tuple[float, float, float] = (0.30, -0.30, 0.40),
@@ -97,13 +177,22 @@ def make_grasping_env(
 
     from anygrasp_sapien.simulation.free_hand_agent import (
         FREE_SHARPA_ROBOT_UID,
+        FREE_SHADOW_ROBOT_UID,
+        FREE_WUJI_ROBOT_UID,
         register_free_sharpa_agent,
+        register_free_shadow_agent,
+        register_free_wuji_agent,
     )
 
-    if robot_uids == FREE_SHARPA_ROBOT_UID:
-        register_free_sharpa_agent()
+    free_hand_registrations = {
+        FREE_SHARPA_ROBOT_UID: register_free_sharpa_agent,
+        FREE_SHADOW_ROBOT_UID: register_free_shadow_agent,
+        FREE_WUJI_ROBOT_UID: register_free_wuji_agent,
+    }
+    if robot_uids in free_hand_registrations:
+        free_hand_registrations[robot_uids]()
         if str(env_id) != "AnyGraspDexGraspNetPick-v1":
-            _enable_free_hand_ycb_support(grasping, FREE_SHARPA_ROBOT_UID)
+            _enable_free_hand_ycb_support(grasping, robot_uids)
 
     env_kwargs = {}
     if str(env_id) == "AnyGraspDexGraspNetPick-v1":
@@ -138,6 +227,13 @@ def make_grasping_env(
         configure_ycb_object_spawn_center(
             grasping.DexPickSingleYCBEnv,
             object_spawn_center_xy,
+        )
+        configure_ycb_object_support(
+            grasping.DexPickSingleYCBEnv,
+            height_m=object_support_height_m,
+            center_xy=object_spawn_center_xy,
+            half_size_xy_m=object_support_half_size_xy_m,
+            thickness_m=object_support_thickness_m,
         )
 
     if dexhand_arm_init_qpos is not None:
@@ -269,12 +365,17 @@ def _enable_free_hand_ycb_support(grasping, free_hand_uid: str) -> None:
     import sapien
 
     env_class = grasping.DexPickSingleYCBEnv
-    if getattr(env_class, "_anygrasp_free_hand_supported", False):
+    supported_free_hands = set(
+        getattr(env_class, "_anygrasp_supported_free_hand_uids", ())
+    )
+    if free_hand_uid in supported_free_hands:
         return
-    env_class.SUPPORTED_ROBOTS = [
-        *env_class.SUPPORTED_ROBOTS,
-        free_hand_uid,
-    ]
+    if free_hand_uid not in env_class.SUPPORTED_ROBOTS:
+        env_class.SUPPORTED_ROBOTS = [*env_class.SUPPORTED_ROBOTS, free_hand_uid]
+    supported_free_hands.add(free_hand_uid)
+    env_class._anygrasp_supported_free_hand_uids = tuple(sorted(supported_free_hands))
+    if getattr(env_class, "_anygrasp_free_hand_support_installed", False):
+        return
     original_initialize_episode = env_class._initialize_episode
 
     def _initialize_episode(self, env_idx, options):
@@ -287,10 +388,11 @@ def _enable_free_hand_ycb_support(grasping, free_hand_uid: str) -> None:
         import torch
 
         batch_size = len(env_idx)
-        init_qpos = torch.zeros(
-            (batch_size, len(self.agent.keyframes["rest"].qpos)),
+        init_qpos = torch.as_tensor(
+            self.agent.keyframes["rest"].qpos,
+            dtype=torch.float32,
             device=self.device,
-        )
+        ).expand(batch_size, -1).clone()
         self.agent.reset(init_qpos)
         self.agent.robot.set_root_pose(sapien.Pose([-1.5, 0, 0.5]))
 
@@ -323,7 +425,7 @@ def _enable_free_hand_ycb_support(grasping, free_hand_uid: str) -> None:
 
     env_class._initialize_episode = _initialize_episode
     env_class.evaluate = _evaluate
-    env_class._anygrasp_free_hand_supported = True
+    env_class._anygrasp_free_hand_support_installed = True
 
 
 def anygrasp_vertical_arm_qpos() -> tuple[float, ...]:

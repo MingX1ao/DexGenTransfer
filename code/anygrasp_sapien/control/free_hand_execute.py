@@ -93,7 +93,13 @@ class SequentialFreeHandExecutor:
             self.agent.hand_joint_names,
             self.agent.controller,
         )
-        spawn_hand = np.float32(self.config.preshape_fraction) * self.generator_hand
+        open_hand = _open_hand_qpos(
+            self.agent.hand_joint_names,
+            self.agent.controller,
+        )
+        spawn_hand = open_hand + np.float32(self.config.preshape_fraction) * (
+            self.generator_hand - open_hand
+        )
         self.current_hand = self.generator_hand.copy()
         self.current_root = _pose_matrix(
             initial_hand_trans_world, initial_hand_global_orient_world
@@ -291,7 +297,7 @@ def execute_free_hand_grasp(
         agent.hand_joint_names,
         agent.controller,
     )
-    open_hand = np.zeros_like(target_hand)
+    open_hand = _open_hand_qpos(agent.hand_joint_names, agent.controller)
     preshape_hand = open_hand + np.float32(config.preshape_fraction) * (
         target_hand - open_hand
     )
@@ -788,6 +794,15 @@ def _map_and_clamp_hand_joints(joints, source_names, target_names, controller):
     ).astype(np.float32)
 
 
+def _open_hand_qpos(target_names, controller) -> np.ndarray:
+    """Return a zero-like open pose clipped into each hand joint's limits."""
+    controller_names = _controller_joint_names(controller)
+    indices = [controller_names.index(name) for name in target_names]
+    low = np.asarray(controller.single_action_space.low, dtype=np.float32)[indices]
+    high = np.asarray(controller.single_action_space.high, dtype=np.float32)[indices]
+    return np.clip(np.zeros(len(target_names), dtype=np.float32), low, high)
+
+
 def _record_frames(observation, camera_names, frames_by_camera):
     for camera_name in camera_names:
         frame = extract_base_camera_rgbd(observation, camera_name)
@@ -831,6 +846,9 @@ def _contact_stats(env, config: ContactConfig) -> dict[str, Any]:
     finger_points: list[np.ndarray] = []
     finger_normals: list[np.ndarray] = []
     finger_labels: list[str] = []
+    explicit_finger_links = getattr(
+        env.unwrapped.agent, "finger_contact_link_map", {}
+    )
     for contact in contacts:
         actors = (contact.bodies[0].entity, contact.bodies[1].entity)
         if obj not in actors:
@@ -841,8 +859,14 @@ def _contact_stats(env, config: ContactConfig) -> dict[str, Any]:
         impulse = sum(
             float(np.linalg.norm(point.impulse)) for point in contact.points
         )
+        explicit_finger = explicit_finger_links.get(hand.name)
         for finger_name in ("thumb", "index", "middle", "ring", "pinky"):
-            if finger_name in label:
+            matches_finger = (
+                explicit_finger == finger_name
+                if explicit_finger is not None
+                else finger_name in label
+            )
+            if matches_finger:
                 finger_impulses[finger_name] = (
                     finger_impulses.get(finger_name, 0.0) + impulse
                 )
@@ -1013,7 +1037,10 @@ def _object_height(env) -> float:
 
 
 def _current_root_world(agent) -> np.ndarray:
-    return to_numpy(agent.hand_root_link.pose.to_transformation_matrix())[0].astype(
+    root_link = getattr(agent, "control_root_link", None)
+    if root_link is None:
+        root_link = agent.hand_root_link
+    return to_numpy(root_link.pose.to_transformation_matrix())[0].astype(
         np.float32
     )
 

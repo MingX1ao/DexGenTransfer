@@ -9,7 +9,7 @@ from scipy.spatial import ConvexHull, QhullError
 import torch
 
 from anygrasp_sapien.rl.contact_surface_regions import (
-    build_sharpa_finger_surface_regions,
+    build_finger_surface_regions,
     pose_finger_surface_regions,
 )
 
@@ -70,14 +70,15 @@ class MeshStaticEvaluator:
         self.hand_model = RobotHandModel(robot_spec)
         self._adjacent_links = _adjacent_links(robot_spec)
         self._finger_surface_regions = (
-            build_sharpa_finger_surface_regions(
+            build_finger_surface_regions(
                 self.hand_model,
                 samples_per_geometry=int(
                     config.finger_inner_surface_samples_per_geometry
                 ),
                 inner_max_angle_deg=float(config.finger_inner_max_angle_deg),
             )
-            if robot_spec.name == "right_sharpa_wave"
+            if robot_spec.name
+            in ("right_sharpa_wave", "right_wuji_hand", "right_shadow_hand")
             else None
         )
 

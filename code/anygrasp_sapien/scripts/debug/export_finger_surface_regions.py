@@ -15,7 +15,7 @@ if str(PACKAGE_PARENT) not in sys.path:
 from anygrasp_sapien.generator.hand_registry import get_hand_adapter
 from anygrasp_sapien.rl.contact_surface_regions import (
     FingerSurfaceRegions,
-    build_sharpa_finger_surface_regions,
+    build_finger_surface_regions,
 )
 from grasp_generator.datasets.ply import write_colored_point_cloud_ply
 from grasp_generator.retargeting.robot_hand_model import RobotHandModel
@@ -34,7 +34,7 @@ SEGMENT_COLORS = {
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Export Sharpa finger inner/outer surface annotations as PLY point clouds."
+        description="Export robot-hand inner/outer surface annotations as PLY point clouds."
     )
     parser.add_argument("--hand-type", default="sharpa_wave_right")
     parser.add_argument(
@@ -57,7 +57,7 @@ def main() -> None:
     args = parse_args()
     adapter = get_hand_adapter(args.hand_type)
     model = RobotHandModel(adapter.create_spec(args.hand_assets_root))
-    regions = build_sharpa_finger_surface_regions(
+    regions = build_finger_surface_regions(
         model,
         samples_per_geometry=args.samples_per_geometry,
         reference_flexion=args.reference_flexion,

@@ -3,7 +3,18 @@ from __future__ import annotations
 import sapien
 import torch
 
-from anygrasp_sapien.simulation.free_hand_agent import FREE_SHARPA_ROBOT_UID
+from anygrasp_sapien.simulation.free_hand_agent import (
+    FREE_SHARPA_ROBOT_UID,
+    FREE_SHADOW_ROBOT_UID,
+    FREE_WUJI_ROBOT_UID,
+)
+
+
+FREE_HAND_ROBOT_UIDS = (
+    FREE_SHARPA_ROBOT_UID,
+    FREE_SHADOW_ROBOT_UID,
+    FREE_WUJI_ROBOT_UID,
+)
 
 
 ENV_ID = "AnyGraspYCBPick-v1"
@@ -34,7 +45,7 @@ def _make_ycb_env_class():
     class AnyGraspYCBPickEnv(grasping.DexPickSingleYCBEnv):
         SUPPORTED_ROBOTS = [
             *grasping.DexPickSingleYCBEnv.SUPPORTED_ROBOTS,
-            FREE_SHARPA_ROBOT_UID,
+            *FREE_HAND_ROBOT_UIDS,
         ]
 
         def _initialize_episode(self, env_idx: torch.Tensor, options: dict):
@@ -47,10 +58,11 @@ def _make_ycb_env_class():
             finally:
                 self.robot_uids = robot_uid
             batch_size = len(env_idx)
-            init_qpos = torch.zeros(
-                (batch_size, len(self.agent.keyframes["rest"].qpos)),
+            init_qpos = torch.as_tensor(
+                self.agent.keyframes["rest"].qpos,
+                dtype=torch.float32,
                 device=self.device,
-            )
+            ).expand(batch_size, -1).clone()
             self.agent.reset(init_qpos)
             self.agent.robot.set_root_pose(sapien.Pose([-1.5, 0, 0.5]))
 

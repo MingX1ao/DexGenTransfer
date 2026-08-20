@@ -465,6 +465,72 @@ lower is better. Their weighted sum is `static_cost`; `static_valid` separately
 requires enough contacts, force closure, and all penetration/joint-limit hard
 thresholds. Results are written under `<sweep-dir>/mesh_static_evaluation`.
 
+### End-to-end static evaluation on all object datasets
+
+The stage-1 evaluator generates one grasp for each object directly from its mesh.
+It runs the generator backbone, MANO decoding, `ours + Sharpa Wave` retargeting,
+geometric semantic-contact refinement, and the triangle-mesh static evaluator in
+one process. It does not read pre-exported JSON poses, and it does not run a
+simulator. The statistical sample is one object, with exactly one generated grasp
+per object.
+
+Run the full evaluation with the generator checkpoint:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.eval.evaluate_static_metrics_datasets \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260813_094216/best.pt \
+  --output-dir outputs/grasp_generator/static_metrics_ours_sharpa \
+  --device auto \
+  --continue-on-error
+```
+
+The default object sets are:
+
+- ContactDB: 50 objects from `data/HandsAndObejects/object/contactdb`.
+- YCB: 78 ManiSkill mesh model IDs from
+  `~/.maniskill/data/assets/mani_skill2_ycb/models`. Each model is loaded from
+  `textured.obj`, with the scale in `info_pick_v0.json` applied. Override this
+  location with `--ycb-root` if the ManiSkill asset cache is elsewhere.
+- EGAD: 49 OBJ meshes from `data/HandsAndObejects/object/egad_eval_set`. The
+  default OBJ-to-metre conversion is `--egad-scale 1e-3`.
+- DexGraspNet: 536 object codes in the generator packed dataset's object-level
+  validation split. The split is derived from
+  `/mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts`
+  using its `metadata.jsonl` and per-shard `split_id.npy` files. The source mesh
+  is axis-aligned using the DexGraspNet coordinate contract and scaled by
+  `--dexgraspnet-scale 0.1`.
+
+The DexGraspNet validation source can be changed explicitly with
+`--dexgraspnet-eval-list path/to/object_codes.txt`; otherwise use
+`--dexgraspnet-packed-root path/to/packed_dataset` to derive the object-level
+validation split from another packed dataset. The RL list
+`configs/grasp_generator_rl/test_objects.txt` is not used by default because it
+is a separate eight-object RL baseline list, not the generator validation set.
+
+For a fast smoke test, limit the datasets and object count:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.eval.evaluate_static_metrics_datasets \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260813_094216/best.pt \
+  --output-dir /tmp/static_metrics_smoke \
+  --datasets EGAD \
+  --max-objects-per-dataset 1 \
+  --mesh-point-count 2048 \
+  --diffusion-steps 100 \
+  --retarget-landmark-fit-steps 75 \
+  --semantic-refine-steps 1 \
+  --device cpu \
+  --overwrite
+```
+
+Each output directory contains `report.json` and one JSON record per object under
+`objects/<dataset>/`. The report includes mean and t-based 95% confidence
+intervals for `static_cost`, raw metrics, penalties, validity rates, and the
+number of generation/refinement errors. Failed objects are recorded and excluded
+from metric means when `--continue-on-error` is enabled.
+
 Calibrate the continuous penalty scales on GT MANO meshes from the training
 split:
 

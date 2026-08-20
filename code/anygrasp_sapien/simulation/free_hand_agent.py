@@ -8,8 +8,10 @@ import torch
 
 
 FREE_SHARPA_ROBOT_UID = "anygrasp_sharpa_hand_free"
+FREE_SHADOW_ROBOT_UID = "anygrasp_shadow_hand_free"
+FREE_WUJI_ROBOT_UID = "anygrasp_wuji_hand_free"
 
-_FREE_MOUNT_URDF = """
+_FREE_MOUNT_URDF_TEMPLATE = """
 <mount>
   <link name="free_hand_mount_root" />
   <link name="free_hand_mount_tx"><inertial><mass value="0.001"/><inertia ixx="1e-6" iyy="1e-6" izz="1e-6" ixy="0" ixz="0" iyz="0"/></inertial></link>
@@ -24,31 +26,171 @@ _FREE_MOUNT_URDF = """
   <joint name="free_root_ry" type="revolute"><parent link="free_hand_mount_rx"/><child link="free_hand_mount_ry"/><axis xyz="0 1 0"/><limit lower="-6.283185307" upper="6.283185307" effort="500" velocity="10"/></joint>
   <link name="free_hand_mount_rz"><inertial><mass value="0.001"/><inertia ixx="1e-6" iyy="1e-6" izz="1e-6" ixy="0" ixz="0" iyz="0"/></inertial></link>
   <joint name="free_root_rz" type="revolute"><parent link="free_hand_mount_ry"/><child link="free_hand_mount_rz"/><axis xyz="0 0 1"/><limit lower="-6.283185307" upper="6.283185307" effort="500" velocity="10"/></joint>
-  <joint name="free_hand_mount_to_wrist" type="fixed"><parent link="free_hand_mount_rz"/><child link="right_hand_wrist"/></joint>
+  <joint name="free_hand_mount_to_hand" type="fixed"><parent link="free_hand_mount_rz"/><child link="{source_root_link}"/></joint>
 </mount>
 """
 
 
-def _physical_free_hand_urdf(source: Path) -> str:
+def _physical_free_hand_urdf(
+    source: Path,
+    *,
+    source_root_link: str,
+    output_name: str,
+    remove_root_link: str | None = None,
+) -> str:
     """Generate a hand-only URDF whose root motion is solver-visible."""
     tree = ET.parse(source)
     robot = tree.getroot()
+    removed_root_origin = None
+    if remove_root_link is not None:
+        root_links = [
+            element
+            for element in robot.findall("link")
+            if element.get("name") == remove_root_link
+        ]
+        if len(root_links) != 1:
+            raise ValueError(
+                f"expected one {remove_root_link!r} link in {source}, "
+                f"found {len(root_links)}"
+            )
+        robot.remove(root_links[0])
+        root_joints = [
+            element
+            for element in robot.findall("joint")
+            if element.find("parent") is not None
+            and element.find("parent").get("link") == remove_root_link
+        ]
+        if len(root_joints) != 1:
+            raise ValueError(
+                f"expected one joint from {remove_root_link!r} in {source}, "
+                f"found {len(root_joints)}"
+            )
+        removed_root_origin = root_joints[0].find("origin")
+        robot.remove(root_joints[0])
     wrist_index = next(
         index
         for index, element in enumerate(robot)
-        if element.tag == "link" and element.get("name") == "right_hand_wrist"
+        if element.tag == "link" and element.get("name") == source_root_link
     )
-    mount = ET.fromstring(_FREE_MOUNT_URDF)
+    mount = ET.fromstring(
+        _FREE_MOUNT_URDF_TEMPLATE.format(source_root_link=source_root_link)
+    )
+    if removed_root_origin is not None:
+        fixed_mount = mount.find("joint[@name='free_hand_mount_to_hand']")
+        if fixed_mount is None:
+            raise RuntimeError("free-hand mount template is missing its fixed joint")
+        fixed_mount.append(ET.fromstring(ET.tostring(removed_root_origin)))
     for offset, element in enumerate(list(mount)):
         robot.insert(wrist_index + offset, element)
 
-    output = source.with_name("panda_sharpa_hand_right_handonly_physical_root.urdf")
+    output = source.with_name(output_name)
     payload = b"<?xml version='1.0' encoding='utf-8'?>\n" + ET.tostring(
         robot, encoding="utf-8"
     )
     if not output.exists() or output.read_bytes() != payload:
         output.write_bytes(payload)
     return str(output.resolve())
+
+
+def register_free_shadow_agent() -> str:
+    """Register the standalone Shadow URDF with solver-visible root joints."""
+    import sapien
+
+    from mani_skill.agents.base_agent import Keyframe
+    from mani_skill.agents.controllers import PDJointPosControllerConfig
+    from mani_skill.agents.registration import REGISTERED_AGENTS, register_agent
+    from task.robots.panda_shadow_hand_right import PandaShadowHandRight
+
+    if FREE_SHADOW_ROBOT_UID in REGISTERED_AGENTS:
+        return FREE_SHADOW_ROBOT_UID
+
+    @register_agent()
+    class AnyGraspShadowHandFree(PandaShadowHandRight):
+        uid = FREE_SHADOW_ROBOT_UID
+        free_root_joint_names = [
+            "free_root_tx",
+            "free_root_ty",
+            "free_root_tz",
+            "free_root_rx",
+            "free_root_ry",
+            "free_root_rz",
+        ]
+        hand_root_link_name = "forearm"
+        finger_contact_link_map = {
+            f"{prefix}{suffix}": finger
+            for finger, prefix in (
+                ("thumb", "th"),
+                ("index", "ff"),
+                ("middle", "mf"),
+                ("ring", "rf"),
+                ("pinky", "lf"),
+            )
+            for suffix in ("proximal", "middle", "distal", "tip")
+        }
+        _standalone_urdf = (
+            Path(__file__).resolve().parents[3]
+            / "data"
+            / "HandsAndObejects"
+            / "hands"
+            / "shadow_hand"
+            / "shadow_hand_right.urdf"
+        )
+        urdf_path = _physical_free_hand_urdf(
+            _standalone_urdf,
+            source_root_link="forearm",
+            output_name="shadow_hand_right_physical_root.urdf",
+            remove_root_link="world",
+        )
+        fix_root_link = True
+        keyframes = {
+            "rest": Keyframe(
+                pose=sapien.Pose(),
+                qpos=np.zeros(
+                    len(free_root_joint_names)
+                    + len(PandaShadowHandRight.hand_joint_names),
+                    dtype=np.float32,
+                ),
+            )
+        }
+
+        @property
+        def _controller_configs(self):
+            root_stiffness = [1.0e4] * 3 + [5.0e3] * 3
+            root_damping = [200.0] * 3 + [100.0] * 3
+            root_force_limit = [1000.0] * 3 + [500.0] * 3
+            root_and_hand = PDJointPosControllerConfig(
+                self.free_root_joint_names + self.hand_joint_names,
+                lower=None,
+                upper=None,
+                stiffness=root_stiffness + self.hand_stiffness,
+                damping=root_damping + self.hand_damping,
+                force_limit=root_force_limit + self.hand_force_limit,
+                normalize_action=False,
+            )
+            return {"pd_joint_pos": root_and_hand}
+
+        def _after_init(self):
+            super()._after_init()
+            self.hand_root_link = next(
+                link
+                for link in self.robot.get_links()
+                if link.name == self.hand_root_link_name
+            )
+            self.control_root_link = next(
+                link for link in self.robot.get_links() if link.name == "free_hand_mount_rz"
+            )
+
+        def is_static(self, threshold: float = 0.2):
+            return (
+                torch.max(torch.abs(self.robot.get_qvel()), dim=1).values
+                <= threshold
+            )
+
+        @property
+        def _sensor_configs(self):
+            return []
+
+    return FREE_SHADOW_ROBOT_UID
 
 
 def register_free_sharpa_agent() -> str:
@@ -75,10 +217,22 @@ def register_free_sharpa_agent() -> str:
             "free_root_rz",
         ]
         hand_root_link_name = "right_hand_wrist"
+        finger_contact_link_map = {
+            name: finger
+            for finger in ("thumb", "index", "middle", "ring", "pinky")
+            for name in (
+                f"right_{finger}_MP",
+                f"right_{finger}_DP",
+                f"right_{finger}_fingertip",
+                f"right_{finger}_elastomer",
+            )
+        }
         urdf_path = _physical_free_hand_urdf(
             Path(PandaSharpaHandRight.urdf_path).with_name(
                 "panda_sharpa_hand_right_handonly.urdf"
-            )
+            ),
+            source_root_link="right_hand_wrist",
+            output_name="panda_sharpa_hand_right_handonly_physical_root.urdf",
         )
         fix_root_link = True
         keyframes = {
@@ -114,6 +268,9 @@ def register_free_sharpa_agent() -> str:
                 for link in self.robot.get_links()
                 if link.name == self.hand_root_link_name
             )
+            self.control_root_link = next(
+                link for link in self.robot.get_links() if link.name == "free_hand_mount_rz"
+            )
 
         def is_static(self, threshold: float = 0.2):
             return torch.max(torch.abs(self.robot.get_qvel()), dim=1).values <= threshold
@@ -124,3 +281,103 @@ def register_free_sharpa_agent() -> str:
             return []
 
     return FREE_SHARPA_ROBOT_UID
+
+
+def register_free_wuji_agent() -> str:
+    """Register the RoboDex Wuji hand-only URDF as a free-root agent."""
+    import sapien
+
+    from mani_skill.agents.controllers import PDJointPosControllerConfig
+    from mani_skill.agents.registration import REGISTERED_AGENTS, register_agent
+    from mani_skill.agents.base_agent import Keyframe
+    from task.robots.panda_wuji_hand_right import PandaWujiHandRight
+
+    if FREE_WUJI_ROBOT_UID in REGISTERED_AGENTS:
+        return FREE_WUJI_ROBOT_UID
+
+    @register_agent()
+    class AnyGraspWujiHandFree(PandaWujiHandRight):
+        uid = FREE_WUJI_ROBOT_UID
+        free_root_joint_names = [
+            "free_root_tx",
+            "free_root_ty",
+            "free_root_tz",
+            "free_root_rx",
+            "free_root_ry",
+            "free_root_rz",
+        ]
+        hand_root_link_name = "right_palm_link"
+        finger_contact_link_map = {
+            f"right_finger{number}_{suffix}": finger
+            for number, finger in enumerate(
+                ("thumb", "index", "middle", "ring", "pinky"), start=1
+            )
+            for suffix in (
+                "link1",
+                "link2",
+                "link3",
+                "link4",
+                "tip_link",
+            )
+        }
+        urdf_path = _physical_free_hand_urdf(
+            Path(PandaWujiHandRight.urdf_path).with_name(
+                "panda_wuji_hand_right_handonly.urdf"
+            ),
+            source_root_link="hand_docking_link",
+            output_name="panda_wuji_hand_right_handonly_physical_root.urdf",
+        )
+        fix_root_link = True
+        keyframes = {
+            "rest": Keyframe(
+                pose=sapien.Pose(),
+                qpos=np.concatenate(
+                    (
+                        np.zeros(len(free_root_joint_names)),
+                        np.asarray(
+                            [
+                                0.0475,
+                                *([0.0] * 19),
+                            ],
+                            dtype=np.float32,
+                        ),
+                    )
+                ),
+            )
+        }
+
+        @property
+        def _controller_configs(self):
+            root_stiffness = [1.0e4] * 3 + [5.0e3] * 3
+            root_damping = [200.0] * 3 + [100.0] * 3
+            root_force_limit = [1000.0] * 3 + [500.0] * 3
+            root_and_hand = PDJointPosControllerConfig(
+                self.free_root_joint_names + self.hand_joint_names,
+                lower=None,
+                upper=None,
+                stiffness=root_stiffness + self.hand_stiffness,
+                damping=root_damping + self.hand_damping,
+                force_limit=root_force_limit + self.hand_force_limit,
+                normalize_action=False,
+            )
+            return {"pd_joint_pos": root_and_hand}
+
+        def _after_init(self):
+            super()._after_init()
+            self.hand_root_link = next(
+                link
+                for link in self.robot.get_links()
+                if link.name == self.hand_root_link_name
+            )
+            self.control_root_link = next(
+                link for link in self.robot.get_links() if link.name == "free_hand_mount_rz"
+            )
+
+        def is_static(self, threshold: float = 0.2):
+            return torch.max(torch.abs(self.robot.get_qvel()), dim=1).values <= threshold
+
+        @property
+        def _sensor_configs(self):
+            return []
+
+    return FREE_WUJI_ROBOT_UID

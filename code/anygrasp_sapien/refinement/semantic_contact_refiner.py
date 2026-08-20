@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from anygrasp_sapien.rl.contact_surface_regions import (
-    build_sharpa_finger_surface_regions,
+    build_finger_surface_regions,
     pose_finger_surface_regions,
 )
 from anygrasp_sapien.refinement.contact_refiner import (
@@ -79,7 +79,7 @@ class SemanticContactRefiner:
             dtype=torch.float32,
         )
         self.surface_regions = (
-            build_sharpa_finger_surface_regions(
+            build_finger_surface_regions(
                 self.hand_model,
                 samples_per_geometry=int(
                     config.collision_surface_samples_per_geometry
@@ -88,7 +88,8 @@ class SemanticContactRefiner:
                 inner_max_angle_deg=float(config.surface_inner_max_angle_deg),
             )
             if config.use_inner_finger_surfaces
-            and robot_spec.name == "right_sharpa_wave"
+            and robot_spec.name
+            in ("right_sharpa_wave", "right_wuji_hand", "right_shadow_hand")
             else None
         )
 

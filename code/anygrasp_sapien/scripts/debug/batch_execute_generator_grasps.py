@@ -8,6 +8,9 @@ import sys
 import time
 
 
+YCB_VARIANT_COUNTS = {63: 2, 65: 10, 70: 2, 72: 5, 73: 7}
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -54,6 +57,7 @@ def main() -> None:
             records.append(
                 {
                     "obj_id": obj_id,
+                    "variant_count": _variant_count(obj_id),
                     "status": "skipped",
                     "execute_script": str(execute_script),
                     "output_dir": str(output_dir),
@@ -80,6 +84,7 @@ def main() -> None:
             records.append(
                 {
                     "obj_id": obj_id,
+                    "variant_count": _variant_count(obj_id),
                     "status": "dry_run",
                     "execute_script": str(execute_script),
                     "output_dir": str(output_dir),
@@ -94,6 +99,7 @@ def main() -> None:
             elapsed_s = time.time() - start
             record = {
                 "obj_id": obj_id,
+                "variant_count": _variant_count(obj_id),
                 "status": "interrupted",
                 "execute_script": str(execute_script),
                 "elapsed_s": elapsed_s,
@@ -115,6 +121,7 @@ def main() -> None:
         status = _batch_status_from_result(result.returncode, task_status)
         record = {
             "obj_id": obj_id,
+            "variant_count": _variant_count(obj_id),
             "status": status,
             "task_status": task_status,
             "execute_script": str(execute_script),
@@ -149,7 +156,9 @@ def main() -> None:
     print(
         f"batch complete: {len(task_successes)} task successes, "
         f"{len(task_failures)} task failures, {len(skipped_or_dry)} skipped/dry-run, "
-        f"{len(failures)} process failures",
+        f"{len(failures)} process failures; weighted variants: "
+        f"{_weighted_count(task_successes)} successes, "
+        f"{_weighted_count(task_failures)} failures",
         flush=True,
     )
     if failures:
@@ -205,6 +214,21 @@ def _write_batch_summary(output_root: Path, records: list[dict]) -> None:
         "failure_count": sum(
             record["status"] in {"failed", "interrupted"} for record in records
         ),
+        "variant_success_count": _weighted_count(
+            record for record in records if record["status"] == "task_success"
+        ),
+        "variant_task_failure_count": _weighted_count(
+            record for record in records if record["status"] == "task_failed_grasp"
+        ),
+        "variant_process_failure_count": _weighted_count(
+            record
+            for record in records
+            if record["status"] in {"failed", "interrupted"}
+        ),
+        "variant_result_policy": (
+            "For YCB IDs 63, 65, 70, 72, and 73, the representative execution "
+            "result is applied to every variant of that ID."
+        ),
     }
     (output_root / "batch_summary.json").write_text(
         json.dumps(payload, indent=2) + "\n",
@@ -237,6 +261,14 @@ def _batch_status_from_result(returncode: int, task_status: str | None) -> str:
     if task_status == "failed_grasp":
         return "task_failed_grasp"
     return "ok"
+
+
+def _variant_count(obj_id: int) -> int:
+    return YCB_VARIANT_COUNTS.get(int(obj_id), 1)
+
+
+def _weighted_count(records) -> int:
+    return sum(int(record.get("variant_count", 1)) for record in records)
 
 
 def _write_object_failure_summary(

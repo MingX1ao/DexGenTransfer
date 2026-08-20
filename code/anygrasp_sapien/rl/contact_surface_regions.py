@@ -31,6 +31,41 @@ SHARPA_FINGER_SEGMENT_LINKS: tuple[tuple[str, str, str], ...] = (
     ("pinky", "fingertip", "right_pinky_elastomer"),
 )
 
+WUJI_FINGER_SEGMENT_LINKS: tuple[tuple[str, str, str], ...] = tuple(
+    (finger, segment, f"right_finger{number}_{suffix}")
+    for number, finger in enumerate(
+        ("thumb", "index", "middle", "ring", "pinky"), start=1
+    )
+    for segment, suffix in (
+        ("proximal", "link2"),
+        ("middle", "link3"),
+        ("distal", "link4"),
+        ("fingertip", "tip_link"),
+    )
+)
+
+SHADOW_FINGER_SEGMENT_LINKS: tuple[tuple[str, str, str], ...] = tuple(
+    (finger, segment, f"{prefix}{suffix}")
+    for finger, prefix in (
+        ("thumb", "th"),
+        ("index", "ff"),
+        ("middle", "mf"),
+        ("ring", "rf"),
+        ("pinky", "lf"),
+    )
+    for segment, suffix in (
+        ("proximal", "proximal"),
+        ("middle", "middle"),
+        ("distal", "distal"),
+    )
+)
+
+FINGER_SEGMENT_LINKS_BY_HAND = {
+    "right_sharpa_wave": SHARPA_FINGER_SEGMENT_LINKS,
+    "right_wuji_hand": WUJI_FINGER_SEGMENT_LINKS,
+    "right_shadow_hand": SHADOW_FINGER_SEGMENT_LINKS,
+}
+
 
 @dataclass(frozen=True)
 class FingerSurfacePatch:
@@ -90,24 +125,25 @@ def pose_finger_surface_regions(
     return posed
 
 
-def build_sharpa_finger_surface_regions(
+def build_finger_surface_regions(
     robot_model,
     *,
     samples_per_geometry: int = 2048,
     reference_flexion: float = 0.55,
     inner_max_angle_deg: float = 60.0,
 ) -> FingerSurfaceRegions:
-    """Classify Sharpa finger surfaces in a deterministic reference grasp pose.
+    """Classify finger inner surfaces in a deterministic reference grasp pose.
 
     Each link's inward direction is calibrated toward the reference grasp cavity,
     then stored in link-local coordinates so the same semantic patch can later be
     transformed to arbitrary hand poses.
     """
 
-    if robot_model.spec.name != "right_sharpa_wave":
+    segment_links = FINGER_SEGMENT_LINKS_BY_HAND.get(robot_model.spec.name)
+    if segment_links is None:
         raise ValueError(
-            "finger surface semantics are currently defined only for "
-            f"right_sharpa_wave, got {robot_model.spec.name!r}"
+            "finger surface semantics are not configured for "
+            f"{robot_model.spec.name!r}"
         )
     if samples_per_geometry <= 0:
         raise ValueError("samples_per_geometry must be positive")
@@ -131,7 +167,7 @@ def build_sharpa_finger_surface_regions(
     cosine_threshold = math.cos(math.radians(inner_max_angle_deg))
     patches = []
 
-    for finger, segment, link_name in SHARPA_FINGER_SEGMENT_LINKS:
+    for finger, segment, link_name in segment_links:
         points_t, normals_t = robot_model.collision_surface_samples(
             trans=zeros,
             global_orient=zeros,
@@ -184,10 +220,24 @@ def build_sharpa_finger_surface_regions(
     )
 
 
+def build_sharpa_finger_surface_regions(
+    robot_model,
+    **kwargs,
+) -> FingerSurfaceRegions:
+    """Backward-compatible alias for the former Sharpa-only builder."""
+    return build_finger_surface_regions(robot_model, **kwargs)
+
+
 def _reference_joints(robot_model, flexion: float) -> np.ndarray:
     lower = robot_model.joint_limits.lower.detach().cpu().numpy()
     upper = robot_model.joint_limits.upper.detach().cpu().numpy()
     joints = lower + float(flexion) * (upper - lower)
+    if robot_model.spec.name == "right_wuji_hand":
+        for index, name in enumerate(robot_model.joint_names):
+            joint_number = int(name.rsplit("joint", 1)[1])
+            if joint_number == 2:
+                joints[index] = np.clip(0.0, lower[index], upper[index])
+        return joints.astype(np.float32)
     for index, name in enumerate(robot_model.joint_names):
         if name.endswith("_AA"):
             joints[index] = np.clip(0.0, lower[index], upper[index])

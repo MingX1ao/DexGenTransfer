@@ -20,6 +20,8 @@ from .robot_hand_debug_export import (
     supported_robot_hand_debug_types,
 )
 from .sharpa import create_sharpa_wave_right_spec
+from .shadow import create_shadow_hand_right_spec
+from .wuji import create_wuji_hand_right_spec
 
 __all__ = [
     "ManoToRobotRetargetConfig",
@@ -35,5 +37,7 @@ __all__ = [
     "RobotHandSpec",
     "create_robot_hand_debug_exporter",
     "create_sharpa_wave_right_spec",
+    "create_shadow_hand_right_spec",
+    "create_wuji_hand_right_spec",
     "supported_robot_hand_debug_types",
 ]
