@@ -81,8 +81,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Canonical DexGraspNet object scale used for policy conditioning.",
     )
     parser.add_argument("--mesh-point-count", type=int, default=2048)
-    parser.add_argument("--egad-scale", type=float, default=1.0)
-    parser.add_argument("--dexgraspnet-scale", type=float, default=1.0)
+    parser.add_argument(
+        "--egad-scale", type=float, default=1e-3,
+        help="Convert EGAD source OBJ millimetres to metres.",
+    )
+    parser.add_argument(
+        "--dexgraspnet-scale", type=float, default=0.1,
+        help="Match the DexGraspNet metric mesh scale contract.",
+    )
     parser.add_argument("--surface-samples-per-geometry", type=int, default=256)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--continue-on-error", action="store_true")
@@ -162,7 +168,12 @@ def _evaluate_object(*, args, dataset, object_id, mesh_path, root, spec,
                      evaluator, exporter, export, output_dir):
     joint_names = evaluator.hand_model.joint_names
     vertices, faces = _load_dataset_mesh(dataset, object_id, mesh_path, root)
-    vertices = vertices * _dataset_scale(dataset, args)
+    dataset_scale = float(_dataset_scale(dataset, args))
+    if dataset_scale <= 0.0:
+        raise ValueError(f"{dataset} scale must be positive, got {dataset_scale}")
+    # EGAD source OBJs are millimetres; all policy and evaluator geometry is
+    # metres. DexGraspNet uses its established 0.1 metric mesh scale.
+    vertices = vertices * dataset_scale
     # DexDiffuser's training data is bbox-centered, normalized to a unit sphere,
     # then multiplied by one of the five canonical object scales. Keep the
     # physical/tabletop mesh for metrics, but condition the policy on this
@@ -203,6 +214,7 @@ def _evaluate_object(*, args, dataset, object_id, mesh_path, root, spec,
         robot_joints=pose["robot_joints"],
     )
     row = {"dataset": dataset, "object_id": object_id, "policy": "DexDiffuser",
+           "dataset_mesh_scale": dataset_scale,
            "policy_object_scale": float(args.dexdiffuser_object_scale),
            "canonical_mesh_radius_m": canonical_radius,
            "policy_metric_scale": policy_metric_scale,

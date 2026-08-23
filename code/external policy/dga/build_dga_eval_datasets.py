@@ -89,6 +89,7 @@ def _discover(args: argparse.Namespace) -> dict[str, list[tuple[str, Path, float
             scale = float(info.get(p.parent.name, {}).get("scales", [1.0])[0])
         ycb_items.append((p.parent.name, p, scale))
     ycb_items.sort()
+    # EGAD evaluation OBJs are millimetres; DGA operates in metres.
     egad = sorted((p.stem, p, float(args.egad_scale)) for p in args.egad_root.glob("*.obj"))
     eval_ids = set(args.dexgraspnet_ids or _ids_from_packed(args.dexgraspnet_packed_root))
     dgn = sorted((x, args.dexgraspnet_root / x / "coacd" / "decomposed.obj", float(args.dexgraspnet_scale)) for x in eval_ids)
@@ -134,7 +135,8 @@ def main() -> None:
     p.add_argument("--dexgraspnet-root", type=Path, default=Path("data/githubRepo/DexGraspNet/meshdata"))
     p.add_argument("--dexgraspnet-packed-root", type=Path, default=Path("/mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts"))
     p.add_argument("--dexgraspnet-ids", nargs="*", default=None)
-    p.add_argument("--egad-scale", type=float, default=1e-3)
+    p.add_argument("--egad-scale", type=float, default=1e-3,
+                   help="Convert EGAD source OBJ millimetres to metres.")
     p.add_argument("--dexgraspnet-scale", type=float, default=0.1)
     p.add_argument("--point-count", type=int, default=10240)
     p.add_argument("--overwrite", action="store_true")

@@ -49,6 +49,8 @@ def main() -> None:
     p.add_argument("--dga-repo", type=Path, default=Path("data/githubRepo/DexGrasp-Anything"))
     p.add_argument("--dga-checkpoint-dir", type=Path, default=Path("data/githubRepo/DexGrasp-Anything/ckpt"))
     p.add_argument("--dga-python", type=Path, default=Path("/data/home/wjh/miniforge3/envs/dga/bin/python"))
+    p.add_argument("--dga-gpu", type=int, default=0,
+                   help="CUDA device index used by the DGA inference worker.")
     p.add_argument("--dga-output-dir", type=Path, default=Path("outputs/external_policy/dga/inference"))
     p.add_argument("--dga-dataset", default="DexGraspNet")
     p.add_argument("--dga-dataset-root", type=Path, default=Path("data/DGA_eval_datasets/YCB"),
@@ -131,7 +133,7 @@ def main() -> None:
         q = infer_direct(points_with_normals=policy_input,
             repo=args.dga_repo, checkpoint=args.dga_checkpoint_dir / "model.pth",
             python=args.dga_python, output=args.output_dir / "dga_pose.npy",
-            seed=args.seed)
+            seed=args.seed, gpu=args.dga_gpu)
         pose = shadow_pose_from_q(
             q,
             object_translation_world=object_translation_world,

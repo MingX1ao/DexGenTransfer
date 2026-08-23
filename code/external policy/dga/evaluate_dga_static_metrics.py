@@ -30,6 +30,8 @@ def main() -> None:
     p.add_argument("--dga-repo", type=Path, default=Path("data/githubRepo/DexGrasp-Anything"))
     p.add_argument("--dga-checkpoint-dir", type=Path, default=Path("data/githubRepo/DexGrasp-Anything/ckpt"))
     p.add_argument("--dga-python", type=Path, default=Path("/data/home/wjh/miniforge3/envs/dga/bin/python"))
+    p.add_argument("--dga-gpu", type=int, default=0,
+                   help="CUDA device index used by the DGA inference worker.")
     p.add_argument("--dga-output-dir", type=Path, default=Path("outputs/external_policy/dga/inference"))
     p.add_argument("--dga-dataset", default="DexGraspNet")
     p.add_argument("--dga-dataset-root", type=Path, default=Path("data/DGA_eval_datasets"),
@@ -40,7 +42,11 @@ def main() -> None:
     p.add_argument("--contactdb-root", type=Path, default=DEFAULT_ROOTS["ContactDB"])
     p.add_argument("--ycb-root", type=Path, default=None)
     p.add_argument("--egad-root", type=Path, default=DEFAULT_ROOTS["EGAD"])
+    p.add_argument("--egad-scale", type=float, default=1e-3,
+                   help="Convert EGAD source OBJ millimetres to metres.")
     p.add_argument("--dexgraspnet-mesh-root", type=Path, default=DEFAULT_ROOTS["DexGraspNet"])
+    p.add_argument("--dexgraspnet-scale", type=float, default=0.1,
+                   help="Match the DGA DexGraspNet mesh scale contract.")
     p.add_argument("--objects-per-dataset", type=int, default=0,
                    help="Objects to export/score; 0 scores every discovered object.")
     p.add_argument("--export-ply-count", type=int, default=10,
@@ -67,7 +73,8 @@ def main() -> None:
         if not pcd_path.is_file():
             raise FileNotFoundError(f"missing official DGA point cloud: {pcd_path}")
         with pcd_path.open("rb") as handle:
-            policy_objects = set(pickle.load(handle))
+            policy_data = pickle.load(handle)
+        policy_objects = set(policy_data)
         selected = [(object_id, mesh_path) for object_id, mesh_path in objects[dataset]
                     if object_id in policy_objects]
         if not selected:
@@ -87,10 +94,27 @@ def main() -> None:
                 vertices = table_vertices
                 policy_input = load_policy_object_points(policy_root, object_id,
                                                          seed=0, num_points=2048)
+                # Catch unit mismatches before inference. The generated DGA
+                # pkl and evaluation mesh must represent the same metric
+                # object, up to sampling noise.
+                policy_extent = np.ptp(np.asarray(policy_data[object_id])[:, :3], axis=0)
+                mesh_extent = np.ptp(vertices, axis=0)
+                extent_ratio = np.divide(mesh_extent, policy_extent,
+                                         out=np.ones(3, dtype=np.float32),
+                                         where=policy_extent > 1e-8)
+                if not np.all(np.isfinite(extent_ratio)) or not np.allclose(
+                    extent_ratio, 1.0, rtol=0.03, atol=0.0
+                ):
+                    raise ValueError(
+                        f"{dataset}/{object_id} mesh/policy scale mismatch: "
+                        f"mesh_extent={mesh_extent.tolist()} "
+                        f"policy_extent={policy_extent.tolist()} "
+                        f"ratio={extent_ratio.tolist()}"
+                    )
                 q = infer_direct(points_with_normals=policy_input,
                     repo=args.dga_repo, checkpoint=args.dga_checkpoint_dir / "model.pth",
                     python=args.dga_python, output=out / "inference" / f"{dataset}_{object_id}.npy",
-                    seed=args.sample)
+                    seed=args.sample, gpu=args.dga_gpu)
                 pose = shadow_pose_from_q(
                     q,
                     object_translation_world=object_translation_world,
