@@ -34,6 +34,10 @@ def main() -> None:
     p.add_argument("--steps", type=int, default=100)
     p.add_argument("--gpu", type=int, default=0)
     args = p.parse_args()
+    args.repo = args.repo.expanduser().resolve()
+    args.checkpoint = args.checkpoint.expanduser().resolve()
+    args.input = args.input.expanduser().resolve()
+    args.output = args.output.expanduser().resolve()
     sys.path.insert(0, str(args.repo))
     from utils.misc import compute_model_dim
     from models.base import create_model

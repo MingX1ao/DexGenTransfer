@@ -19,10 +19,33 @@ def load_results(path: Path) -> dict[str, Any]:
     return result
 
 
+def load_policy_object_points(dataset_root: Path, object_name: str, *,
+                              seed: int = 0, num_points: int = 2048) -> np.ndarray:
+    """Load an official DGA ``object_pcds_nors.pkl`` object and subsample it."""
+    dataset_root = Path(dataset_root).expanduser().resolve()
+    with (dataset_root / "object_pcds_nors.pkl").open("rb") as handle:
+        objects = pickle.load(handle)
+    if object_name not in objects:
+        available = sorted(str(k) for k in objects)[:8]
+        raise KeyError(f"{object_name!r} is absent from {dataset_root}; examples={available}")
+    points = np.asarray(objects[object_name], dtype=np.float32)
+    if points.ndim != 2 or points.shape[1] != 6 or len(points) < num_points:
+        raise ValueError(f"invalid DGA point cloud for {object_name}: {points.shape}")
+    # Match the official Dataset: test uses seed 0, permutation, first 2048.
+    rng = np.random.RandomState(seed)
+    indices = rng.permutation(len(points))[:num_points]
+    return points[indices]
+
+
 def infer_direct(*, points_with_normals: np.ndarray, repo: Path,
                  checkpoint: Path, python: Path, output: Path,
                  gpu: int = 0) -> np.ndarray:
     """Run one object directly, without DGA dataset-container files."""
+    repo = Path(repo).expanduser().resolve()
+    checkpoint = Path(checkpoint).expanduser().resolve()
+    python = Path(python).expanduser().resolve()
+    output = Path(output).expanduser().resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
     input_path = output.with_suffix(".input.npy")
     np.save(input_path, np.asarray(points_with_normals, dtype=np.float32))
     worker = Path(__file__).with_name("dga_direct_worker.py")
@@ -33,7 +56,10 @@ def infer_direct(*, points_with_normals: np.ndarray, repo: Path,
     return np.asarray(np.load(output), dtype=np.float32).reshape(-1)
 
 
-def shadow_pose_from_q(q: np.ndarray) -> dict[str, Any]:
+def shadow_pose_from_q(q: np.ndarray, *, object_translation_world: np.ndarray | None = None,
+                       object_rotation_world: np.ndarray | None = None,
+                       translation_scale: float = 1.0,
+                       object_local_offset: np.ndarray | None = None) -> dict[str, Any]:
     q = np.asarray(q, dtype=np.float32).reshape(-1)
     if q.size != 33:
         raise ValueError(f"DGA qpos must contain 33 values, got {q.size}")
@@ -47,7 +73,25 @@ def shadow_pose_from_q(q: np.ndarray) -> dict[str, Any]:
     else:
         rotation[:, 1] /= np.linalg.norm(rotation[:, 1])
     rotation[:, 2] = np.cross(rotation[:, 0], rotation[:, 1])
-    return {"robot_trans": q[:3], "robot_global_orient": Rotation.from_matrix(rotation).as_rotvec().astype(np.float32), "robot_joints": q[9:], "robot_joint_names": None, "source": "DexGrasp-Anything"}
+    local_rotation = Rotation.from_matrix(rotation)
+    local_trans = q[:3].astype(np.float32) * float(translation_scale)
+    if object_local_offset is not None:
+        local_trans = local_trans + np.asarray(object_local_offset, dtype=np.float32).reshape(3)
+    if object_translation_world is None:
+        trans = local_trans
+        world_rotation = local_rotation
+    else:
+        if object_rotation_world is None:
+            raise ValueError("object_rotation_world is required with object_translation_world")
+        object_translation_world = np.asarray(object_translation_world, dtype=np.float32).reshape(3)
+        object_rotation_world = np.asarray(object_rotation_world, dtype=np.float32).reshape(3, 3)
+        trans = object_rotation_world @ local_trans + object_translation_world
+        world_rotation = Rotation.from_matrix(object_rotation_world) * local_rotation
+    return {"robot_trans": trans.astype(np.float32),
+            "robot_global_orient": world_rotation.as_rotvec().astype(np.float32),
+            "robot_joints": q[9:], "robot_joint_names": None,
+            "local_trans": local_trans, "local_global_orient": local_rotation.as_rotvec().astype(np.float32),
+            "source": "DexGrasp-Anything"}
 
 
 def _array(value: Any) -> np.ndarray:
