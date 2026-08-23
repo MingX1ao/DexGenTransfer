@@ -164,6 +164,70 @@ Common execution options:
 The Stage 2 summary is written to `summary.json`. `task_success` is `null` when
 `--execute` is omitted; otherwise it records the lift result.
 
+## DexGraspNet 2.0 (LEAP Hand)
+
+The official README expects the downloaded Hugging Face bundle under the
+policy repository's `data/` directory (`scenes/`, `meshdata/`, graspness and
+grasp pose data). The checked-in checkpoint is
+`data/githubRepo/DexGraspNet2/ckpt/ckpt/ckpt_50000.pth`; its configuration uses
+the `leap_hand` model, 40,000 scene points, 5 mm voxels, and returns a native
+pose `(rotation[3,3], translation[3], joints[16])`. The adapter samples a local
+mesh to the same point-cloud contract and runs the official model in the
+dedicated environment:
+
+```text
+/data/home/wjh/miniforge3/envs/dgn2/bin/python
+```
+
+Stage 1 (static metrics, with a short debug subset):
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  "code/external policy/dexgraspnet2/evaluate_dexgraspnet2_static_metrics.py" \
+  --output-dir outputs/external_policy/dexgraspnet2/static \
+  --datasets YCB --objects-per-dataset 5 --continue-on-error
+```
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  "code/external policy/dexgraspnet2/evaluate_dexgraspnet2_static_metrics.py" \
+  --output-dir outputs/external_policy/dexgraspnet2/static_all \
+  --datasets ContactDB YCB EGAD DexGraspNet \
+  --objects-per-dataset 0 \
+  --continue-on-error
+```
+
+Stage 2 (plan one LEAP grasp; add `--execute` for close/settle/lift):
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  "code/external policy/dexgraspnet2/execute_dexgraspnet2_grasp.py" \
+  --obj-id 2 --output-dir outputs/external_policy/dexgraspnet2/execute_obj2
+```
+
+Stage 2 uses the same fused base/side partial observation as Stage 1 and
+writes `summary.json`, `policy_input_camera.ply`, `robot_hand.ply`,
+`object_mesh.ply`, RGB-D camera folders, and execution videos when
+`--execute` is enabled.
+
+The adapter intentionally reports native LEAP results first. Retargeting to
+another hand is outside this policy's checkpoint contract and should be
+reported separately.
+
+The official checkpoint pose is rooted at its simplified-URDF
+`hand_base_link`. The adapter converts that pose through RoboDex's fixed
+`base -> palm_lower` transform before static export or Stage 2 execution.
+
+DexGraspNet2 is trained on 40,000-point, single-view depth clouds in camera
+coordinates, with object segmentation and an image-derived edge mask. Stage 1
+therefore defaults to a partial visible-surface observation using the RoboDex
+head-camera preset (`eye=[-0.5,-0.15,0.6]`, `target=[-0.15,-0.15,0.10]`). Use
+`--observation complete` only as an explicit ablation; it is not the official
+input contract. Base and side RoboDex camera views are fused in the base-camera
+frame before inference. The side view uses RoboDex's preset
+`eye=[0.30,-0.30,0.40]`, `target=[0,0,0]`. The first ten static exports also save
+`policy_input_camera.ply` so the exact fused observation can be inspected.
+
 Stage 2 uses the YCB asset loaded by RoboDex/ManiSkill so that the rendered
 object, camera point cloud, and execution mesh are identical. The optional
 `--ycb-root` override is only for legacy/local mesh testing and is not needed
