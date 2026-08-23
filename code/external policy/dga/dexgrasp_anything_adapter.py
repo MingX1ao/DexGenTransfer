@@ -11,6 +11,13 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 
+# DGA's Shadow URDF is rooted directly at ``forearm``. The standalone Shadow
+# URDF used by this project has an additional world -> forearm fixed joint with
+# +90 degrees about z. Cancel that local-frame rotation before applying a DGA
+# global pose, otherwise the whole hand is rotated twice around its root.
+_DGA_TO_LOCAL_SHADOW_ROTATION = Rotation.from_euler("z", -np.pi / 2.0)
+
+
 def load_results(path: Path) -> dict[str, Any]:
     with Path(path).open("rb") as handle:
         result = pickle.load(handle)
@@ -39,7 +46,7 @@ def load_policy_object_points(dataset_root: Path, object_name: str, *,
 
 def infer_direct(*, points_with_normals: np.ndarray, repo: Path,
                  checkpoint: Path, python: Path, output: Path,
-                 gpu: int = 0) -> np.ndarray:
+                 gpu: int = 0, seed: int = 0) -> np.ndarray:
     """Run one object directly, without DGA dataset-container files."""
     repo = Path(repo).expanduser().resolve()
     checkpoint = Path(checkpoint).expanduser().resolve()
@@ -51,7 +58,8 @@ def infer_direct(*, points_with_normals: np.ndarray, repo: Path,
     worker = Path(__file__).with_name("dga_direct_worker.py")
     subprocess.run([str(python), str(worker), "--repo", str(repo),
                     "--checkpoint", str(checkpoint), "--input", str(input_path),
-                    "--output", str(output), "--gpu", str(gpu)], check=True)
+                    "--output", str(output), "--gpu", str(gpu),
+                    "--seed", str(seed)], check=True)
     input_path.unlink(missing_ok=True)
     return np.asarray(np.load(output), dtype=np.float32).reshape(-1)
 
@@ -73,7 +81,9 @@ def shadow_pose_from_q(q: np.ndarray, *, object_translation_world: np.ndarray | 
     else:
         rotation[:, 1] /= np.linalg.norm(rotation[:, 1])
     rotation[:, 2] = np.cross(rotation[:, 0], rotation[:, 1])
-    local_rotation = Rotation.from_matrix(rotation)
+    local_rotation = (
+        Rotation.from_matrix(rotation) * _DGA_TO_LOCAL_SHADOW_ROTATION
+    )
     local_trans = q[:3].astype(np.float32) * float(translation_scale)
     if object_local_offset is not None:
         local_trans = local_trans + np.asarray(object_local_offset, dtype=np.float32).reshape(3)
@@ -134,9 +144,12 @@ def shadow_pose(results: dict[str, Any], object_id: str, *, sample: int = 0,
     else:
         rotation[:, 1] /= second_norm
     rotation[:, 2] = np.cross(rotation[:, 0], rotation[:, 1])
+    local_rotation = (
+        Rotation.from_matrix(rotation) * _DGA_TO_LOCAL_SHADOW_ROTATION
+    )
     return {
         "robot_trans": (q[:3] * float(translation_scale)).astype(np.float32),
-        "robot_global_orient": Rotation.from_matrix(rotation).as_rotvec().astype(np.float32),
+        "robot_global_orient": local_rotation.as_rotvec().astype(np.float32),
         "robot_joints": q[9:].astype(np.float32),
         "robot_joint_names": None,
         "source": "DexGrasp-Anything",

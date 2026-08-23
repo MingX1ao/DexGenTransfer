@@ -130,7 +130,8 @@ def main() -> None:
         print("[dga] running native inference", flush=True)
         q = infer_direct(points_with_normals=policy_input,
             repo=args.dga_repo, checkpoint=args.dga_checkpoint_dir / "model.pth",
-            python=args.dga_python, output=args.output_dir / "dga_pose.npy")
+            python=args.dga_python, output=args.output_dir / "dga_pose.npy",
+            seed=args.seed)
         pose = shadow_pose_from_q(
             q,
             object_translation_world=object_translation_world,

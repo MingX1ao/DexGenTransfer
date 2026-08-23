@@ -142,6 +142,12 @@ def make_grasping_env(
     dexgraspnet_object_code: str | None = None,
     direct_object_mesh_path: str | Path | None = None,
     direct_object_id: str | None = None,
+    direct_object_mesh_scale: float = 1.0,
+    direct_object_dynamic: bool = False,
+    object_static_friction: float = 0.6,
+    object_dynamic_friction: float = 0.6,
+    object_restitution: float = 0.0,
+    object_density: float = 1000.0,
     robot_init_qpos_noise: float | None = None,
     reconfiguration_freq: int | None = None,
     object_spawn_center_xy: tuple[float, float] = (0.0, 0.0),
@@ -220,6 +226,17 @@ def make_grasping_env(
             env_kwargs["direct_object_mesh_path"] = str(direct_object_mesh_path)
         if direct_object_id is not None:
             env_kwargs["direct_object_id"] = str(direct_object_id)
+        env_kwargs["direct_object_mesh_scale"] = float(direct_object_mesh_scale)
+        env_kwargs["direct_object_dynamic"] = bool(direct_object_dynamic)
+        env_kwargs["object_static_friction"] = float(object_static_friction)
+        env_kwargs["object_dynamic_friction"] = float(object_dynamic_friction)
+        env_kwargs["object_restitution"] = float(object_restitution)
+        env_kwargs["object_density"] = float(object_density)
+        env_kwargs["object_support_height_m"] = (
+            None if object_support_height_m is None else float(object_support_height_m)
+        )
+        env_kwargs["object_support_half_size_xy_m"] = object_support_half_size_xy_m
+        env_kwargs["object_support_thickness_m"] = float(object_support_thickness_m)
         if robot_init_qpos_noise is not None:
             env_kwargs["robot_init_qpos_noise"] = float(robot_init_qpos_noise)
         if reconfiguration_freq is not None:

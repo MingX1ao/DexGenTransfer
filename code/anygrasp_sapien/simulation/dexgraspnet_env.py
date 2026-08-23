@@ -110,6 +110,15 @@ def _install_env_class() -> None:
             dexgraspnet_object_code=None,
             direct_object_mesh_path=None,
             direct_object_id=None,
+            direct_object_mesh_scale=1.0,
+            direct_object_dynamic=False,
+            object_static_friction=0.6,
+            object_dynamic_friction=0.6,
+            object_restitution=0.0,
+            object_density=1000.0,
+            object_support_height_m=None,
+            object_support_half_size_xy_m=(0.12, 0.12),
+            object_support_thickness_m=0.01,
             **kwargs,
         ):
             self.direct_object_mesh_path = (
@@ -122,6 +131,43 @@ def _install_env_class() -> None:
             )
             self.dexgraspnet_mesh_root = Path(dexgraspnet_mesh_root).expanduser().resolve()
             self.dexgraspnet_mesh_scale = float(dexgraspnet_mesh_scale)
+            self.direct_object_mesh_scale = float(direct_object_mesh_scale)
+            self.direct_object_dynamic = bool(direct_object_dynamic)
+            self.object_static_friction = float(object_static_friction)
+            self.object_dynamic_friction = float(object_dynamic_friction)
+            self.object_restitution = float(object_restitution)
+            self.object_density = float(object_density)
+            self.object_support_height_m = (
+                None
+                if object_support_height_m is None
+                else float(object_support_height_m)
+            )
+            if isinstance(object_support_half_size_xy_m, (int, float)):
+                self.object_support_half_size_xy_m = (
+                    float(object_support_half_size_xy_m),
+                    float(object_support_half_size_xy_m),
+                )
+            else:
+                self.object_support_half_size_xy_m = tuple(
+                    float(value) for value in object_support_half_size_xy_m
+                )
+            self.object_support_thickness_m = float(object_support_thickness_m)
+            if self.direct_object_mesh_scale <= 0.0:
+                raise ValueError("direct_object_mesh_scale must be positive")
+            if min(self.object_static_friction, self.object_dynamic_friction) < 0.0:
+                raise ValueError("object friction coefficients must be non-negative")
+            if self.object_restitution < 0.0:
+                raise ValueError("object_restitution must be non-negative")
+            if self.object_density <= 0.0:
+                raise ValueError("object_density must be positive")
+            if self.object_support_height_m is not None and self.object_support_height_m < 0.0:
+                raise ValueError("object_support_height_m must be non-negative")
+            if (
+                len(self.object_support_half_size_xy_m) != 2
+                or min(self.object_support_half_size_xy_m) <= 0.0
+                or self.object_support_thickness_m <= 0.0
+            ):
+                raise ValueError("object support dimensions must be positive")
             self.robot_init_qpos_noise = robot_init_qpos_noise
             self.object_spawn_center_xy = torch.tensor(
                 object_spawn_center_xy, dtype=torch.float32
@@ -193,21 +239,58 @@ def _install_env_class() -> None:
                         builder,
                         model_dir=model_dir,
                         scale=self.dexgraspnet_mesh_scale,
+                        static_friction=self.object_static_friction,
+                        dynamic_friction=self.object_dynamic_friction,
+                        restitution=self.object_restitution,
+                        density=self.object_density,
                     )
                 else:
-                    builder.add_visual_from_file(str(self.direct_object_mesh_path))
+                    if self.direct_object_dynamic:
+                        _add_direct_object_mesh(
+                            builder,
+                            mesh_path=self.direct_object_mesh_path,
+                            scale=self.direct_object_mesh_scale,
+                            static_friction=self.object_static_friction,
+                            dynamic_friction=self.object_dynamic_friction,
+                            restitution=self.object_restitution,
+                            density=self.object_density,
+                        )
+                    else:
+                        builder.add_visual_from_file(str(self.direct_object_mesh_path))
                 builder.initial_pose = sapien.Pose(p=[0, 0, 0])
                 builder.set_scene_idxs([i])
-                if self.direct_object_mesh_path is None:
-                    actor = builder.build(name=f"{model_id}-{i}")
-                else:
-                    # GRAB rollouts only render static views, so collision geometry
-                    # and dynamic simulation are deliberately unnecessary here.
+                if self.direct_object_mesh_path is not None and not self.direct_object_dynamic:
                     actor = builder.build_kinematic(name=f"{model_id}-{i}")
+                else:
+                    actor = builder.build(name=f"{model_id}-{i}")
                 self._objs.append(actor)
                 self.remove_from_state_dict_registry(self._objs[-1])
             self.obj = Actor.merge(self._objs, name="dexgraspnet_object")
             self.add_to_state_dict_registry(self.obj)
+
+            self._object_support = None
+            if self.object_support_height_m is not None:
+                support_bit = 1 << 30
+                support_builder = self.scene.create_actor_builder()
+                support_builder.set_scene_idxs([0])
+                half_x, half_y = self.object_support_half_size_xy_m
+                half_z = self.object_support_thickness_m / 2.0
+                support_builder.add_box_collision(
+                    half_size=[half_x, half_y, half_z]
+                )
+                support_builder.collision_groups = [support_bit, support_bit, 0, 0]
+                support_builder.initial_pose = sapien.Pose(
+                    p=[
+                        float(self.object_spawn_center_xy[0]),
+                        float(self.object_spawn_center_xy[1]),
+                        self.object_support_height_m - half_z,
+                    ]
+                )
+                self._object_support = support_builder.build_kinematic(
+                    name="anygrasp_object_support"
+                )
+                self.obj.set_collision_group_bit(group=0, bit_idx=30, bit=1)
+                self.obj.set_collision_group_bit(group=1, bit_idx=30, bit=1)
 
             self.goal_site = actors.build_sphere(
                 self.scene,
@@ -221,7 +304,7 @@ def _install_env_class() -> None:
             self._hidden_objects.append(self.goal_site)
 
         def _after_reconfigure(self, options: dict):
-            if self.direct_object_mesh_path is not None:
+            if self.direct_object_mesh_path is not None and not self.direct_object_dynamic:
                 self.object_zs = [0.0 for _ in self._objs]
                 self.object_zs = common.to_tensor(self.object_zs, device=self.device)
                 return
@@ -244,6 +327,8 @@ def _install_env_class() -> None:
                     self.device
                 )
                 xyz[:, 2] = self.object_zs[env_idx]
+                if self.object_support_height_m is not None:
+                    xyz[:, 2] += self.object_support_height_m
                 qs = torch.zeros((b, 4))
                 qs[:, 0] = 1.0
                 self.obj.set_pose(Pose.create_from_pq(p=xyz, q=qs))
@@ -321,16 +406,25 @@ def _install_env_class() -> None:
     DexGraspNetPickEnv = _DexGraspNetPickEnv
 
 
-def _add_dexgraspnet_meshes(builder, model_dir: Path, scale: float) -> None:
+def _add_dexgraspnet_meshes(
+    builder,
+    model_dir: Path,
+    scale: float,
+    *,
+    static_friction: float = 0.6,
+    dynamic_friction: float = 0.6,
+    restitution: float = 0.0,
+    density: float = 1000.0,
+) -> None:
     coacd_dir = _coacd_dir(model_dir)
     visual_mesh = coacd_dir / "decomposed.obj"
     if not visual_mesh.is_file():
         raise FileNotFoundError(f"DexGraspNet visual mesh not found: {visual_mesh}")
     mesh_scale = (float(scale), float(scale), float(scale))
     object_material = physx.PhysxMaterial(
-        static_friction=0.6,
-        dynamic_friction=0.6,
-        restitution=0.0,
+        static_friction=float(static_friction),
+        dynamic_friction=float(dynamic_friction),
+        restitution=float(restitution),
     )
     builder.add_visual_from_file(str(visual_mesh), scale=mesh_scale)
     convex_pieces = sorted(coacd_dir.glob("coacd_convex_piece_*.obj"))
@@ -340,15 +434,40 @@ def _add_dexgraspnet_meshes(builder, model_dir: Path, scale: float) -> None:
                 str(piece),
                 scale=mesh_scale,
                 material=object_material,
-                density=1000,
+                density=float(density),
             )
     else:
         builder.add_multiple_convex_collisions_from_file(
             str(visual_mesh),
             scale=mesh_scale,
             material=object_material,
-            density=1000,
+            density=float(density),
         )
+
+
+def _add_direct_object_mesh(
+    builder,
+    mesh_path: Path,
+    scale: float,
+    *,
+    static_friction: float,
+    dynamic_friction: float,
+    restitution: float,
+    density: float,
+) -> None:
+    mesh_scale = (float(scale),) * 3
+    object_material = physx.PhysxMaterial(
+        static_friction=float(static_friction),
+        dynamic_friction=float(dynamic_friction),
+        restitution=float(restitution),
+    )
+    builder.add_visual_from_file(str(mesh_path), scale=mesh_scale)
+    builder.add_multiple_convex_collisions_from_file(
+        str(mesh_path),
+        scale=mesh_scale,
+        material=object_material,
+        density=float(density),
+    )
 
 
 def _coacd_dir(model_dir: Path) -> Path:

@@ -33,11 +33,16 @@ def main() -> None:
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--steps", type=int, default=100)
     p.add_argument("--gpu", type=int, default=0)
+    p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
     args.repo = args.repo.expanduser().resolve()
     args.checkpoint = args.checkpoint.expanduser().resolve()
     args.input = args.input.expanduser().resolve()
     args.output = args.output.expanduser().resolve()
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
     sys.path.insert(0, str(args.repo))
     from utils.misc import compute_model_dim
     from models.base import create_model
@@ -65,10 +70,21 @@ def main() -> None:
         indices = np.linspace(0, len(pcd) - 1, cfg.task.dataset.num_points).astype(int)
     pcd = pcd[indices]
     n = pcd.shape[0]
-    xyz = torch.from_numpy(pcd[:, :3]).to(device=device, dtype=torch.float32)
-    normal = torch.from_numpy(pcd[:, 3:]).to(device=device, dtype=torch.float32)
+    # Match GraspGenURVisualizer: global hand orientation is represented by
+    # rotating the object before inference and mapping the pose back afterward.
+    rng = np.random.RandomState(args.seed)
+    theta_x, theta_y, theta_z = rng.random_sample(3) * np.pi * 2.0
+    rx = np.array([[1, 0, 0], [0, np.cos(theta_x), -np.sin(theta_x)],
+                   [0, np.sin(theta_x), np.cos(theta_x)]], dtype=np.float32)
+    ry = np.array([[np.cos(theta_y), 0, np.sin(theta_y)], [0, 1, 0],
+                   [-np.sin(theta_y), 0, np.cos(theta_y)]], dtype=np.float32)
+    rz = np.array([[np.cos(theta_z), -np.sin(theta_z), 0],
+                   [np.sin(theta_z), np.cos(theta_z), 0], [0, 0, 1]], dtype=np.float32)
+    scene_rotation = torch.from_numpy(rx @ ry @ rz).to(device=device)
+    xyz = torch.from_numpy(pcd[:, :3]).to(device=device, dtype=torch.float32) @ scene_rotation.T
+    normal = torch.from_numpy(pcd[:, 3:]).to(device=device, dtype=torch.float32) @ scene_rotation.T
     data = {"x": torch.randn(1, 27, device=device), "pos": xyz,
-            "normal": normal, "feat": normal, "scene_rot_mat": torch.eye(3, device=device).unsqueeze(0),
+            "normal": normal, "feat": normal, "scene_rot_mat": scene_rotation.unsqueeze(0),
             "scene_id": ["object"], "cam_trans": [None], "text": None, "sentence_cnt": None,
             "offset": torch.tensor([n], device=device, dtype=torch.int32)}
     with torch.no_grad():
@@ -79,8 +95,11 @@ def main() -> None:
     upper_q = torch.tensor([0.17453292, 0.61086524, 0.43633232, 1.5707964, 1.5707964, 1.5707964, 0.43633232, 1.5707964, 1.5707964, 1.5707964, 0.43633232, 1.5707964, 1.5707964, 1.5707964, 0.6981317, 0.43633232, 1.5707964, 1.5707964, 1.5707964, 1.047, 1.309, 0.2618, 0.5237, 1.], device=device)
     trans = (out[:, :3] + 1) / 2 * (upper_t - lower_t) + lower_t
     joints = (out[:, 3:] + 1) / 2 * (upper_q - lower_q) + lower_q
+    inverse_rotation = scene_rotation.to(dtype=torch.float64).T.unsqueeze(0)
+    trans = torch.bmm(inverse_rotation, trans.unsqueeze(-1)).squeeze(-1)
     identity = torch.tensor([1., 0., 0., 0., 1., 0.], device=device, dtype=torch.float64).view(1, 6)
-    rot6 = rot_to_orthod6d(torch.bmm(torch.eye(3, device=device, dtype=torch.float64).unsqueeze(0), robust_compute_rotation_matrix_from_ortho6d(identity)))
+    rot6 = rot_to_orthod6d(torch.bmm(
+        inverse_rotation, robust_compute_rotation_matrix_from_ortho6d(identity)))
     result = torch.cat((trans, rot6, joints), dim=1).cpu().numpy().astype(np.float32)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     np.save(args.output, result)
