@@ -69,6 +69,30 @@ def parse_args() -> argparse.Namespace:
         help="Optional legacy YCB root. By default use the ManiSkill asset selected by the environment.",
     )
     parser.add_argument(
+        "--object-mesh-path",
+        type=Path,
+        default=None,
+        help=(
+            "Exact object mesh used to compute DexDiffuser's canonical scale. "
+            "This is primarily used by the multi-dataset Stage-2 driver."
+        ),
+    )
+    parser.add_argument(
+        "--object-mesh-scale",
+        type=float,
+        default=1.0,
+        help="Metric scale applied to --object-mesh-path (default: 1).",
+    )
+    parser.add_argument(
+        "--object-pose-origin",
+        choices=("canonical-center", "mesh-origin"),
+        default="canonical-center",
+        help=(
+            "Meaning of the simulated actor pose. YCB actors use canonical-center; "
+            "direct dataset meshes use mesh-origin."
+        ),
+    )
+    parser.add_argument(
         "--dexdiffuser-python", type=Path, default=DEFAULT_DEXDIFFUSER_PYTHON
     )
     parser.add_argument(
@@ -89,6 +113,12 @@ def parse_args() -> argparse.Namespace:
         "--object-spawn-center-xy", type=float, nargs=2, default=(0.0, 0.0)
     )
     parser.add_argument("--object-yaw-deg", type=float, default=0.0)
+    parser.add_argument(
+        "--object-suspension-height-m",
+        type=float,
+        default=0.10,
+        help="Height of the persistent object-only support used by Stage 2.",
+    )
     parser.add_argument("--lift-height-m", type=float, default=0.10)
     parser.add_argument("--close-steps", type=int, default=40)
     parser.add_argument("--settle-steps", type=int, default=20)
@@ -101,6 +131,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.object_mesh_scale <= 0.0:
+        raise ValueError("--object-mesh-scale must be positive")
+    if args.object_suspension_height_m < 0.0:
+        raise ValueError("--object-suspension-height-m must be non-negative")
     hand_adapter = get_hand_adapter("allegro_hand_right")
     hand_spec = hand_adapter.create_spec(args.hand_assets_root)
     hand_model = RobotHandModel(hand_spec)
@@ -113,7 +147,9 @@ def main() -> None:
         robot_uids=hand_adapter.robodex_free_hand_uid,
         object_spawn_center_xy=tuple(args.object_spawn_center_xy),
         object_support_height_m=(
-            0.10 if object_specialization["use_suspended_support"] else None
+            args.object_suspension_height_m
+            if object_specialization["use_suspended_support"]
+            else None
         ),
         object_support_half_size_xy_m=object_specialization[
             "support_half_size_xy_m"
@@ -174,7 +210,9 @@ def _infer_pose(args: argparse.Namespace, env, joint_names):
         yaw_deg=args.object_yaw_deg + object_specialization["yaw_offset_deg"],
     )
     if object_specialization["use_suspended_support"]:
-        _raise_object_for_suspension(env, height_m=0.10)
+        _raise_object_for_suspension(
+            env, height_m=args.object_suspension_height_m
+        )
 
     obs = env.unwrapped.get_obs()
     # Cameras are retained for execution diagnostics and provide the partial
@@ -187,13 +225,34 @@ def _infer_pose(args: argparse.Namespace, env, joint_names):
     # DexGraspNet normalizes every mesh to a bbox-centered unit sphere and
     # trains on one of five metric object scales. Reproduce that convention
     # for YCB geometry, then undo the scale on the predicted wrist translation.
-    mesh_path = _find_ycb_mesh(args.ycb_root, args.obj_id) if args.ycb_root else _find_maniskill_ycb_mesh(args.obj_id)
+    mesh_path = (
+        args.object_mesh_path.expanduser().resolve()
+        if args.object_mesh_path is not None
+        else (
+            _find_ycb_mesh(args.ycb_root, args.obj_id)
+            if args.ycb_root
+            else _find_maniskill_ycb_mesh(args.obj_id)
+        )
+    )
+    if not mesh_path.is_file():
+        raise FileNotFoundError(f"object mesh not found: {mesh_path}")
     mesh = trimesh.load(mesh_path, force="mesh", process=False)
-    mesh_center_local = ((mesh.bounds[0] + mesh.bounds[1]) * 0.5).astype(np.float32)
+    mesh_vertices_metric = (
+        np.asarray(mesh.vertices, dtype=np.float32) * float(args.object_mesh_scale)
+    )
+    mesh_center_local = (
+        (mesh_vertices_metric.min(0) + mesh_vertices_metric.max(0)) * 0.5
+    ).astype(np.float32)
     # RoboDex loads YCB assets with ``override_com=True``; the actor pose is
     # therefore already the mesh/canonical center in the rendered world.
     object_translation_world = object_translation_world.astype(np.float32)
-    mesh_vertices_centered = np.asarray(mesh.vertices, dtype=np.float32) - mesh_center_local
+    if args.object_pose_origin == "mesh-origin":
+        canonical_origin_world = (
+            object_translation_world + object_rotation_world @ mesh_center_local
+        ).astype(np.float32)
+    else:
+        canonical_origin_world = object_translation_world
+    mesh_vertices_centered = mesh_vertices_metric - mesh_center_local
     canonical_radius = float(np.linalg.norm(mesh_vertices_centered, axis=1).max() * 1.03)
     policy_metric_scale = float(args.dexdiffuser_object_scale) / max(canonical_radius, 1e-8)
     # Match the stable generator path: fuse the two camera views at the
@@ -215,7 +274,7 @@ def _infer_pose(args: argparse.Namespace, env, joint_names):
             f"({len(visible_object_points)}); check camera depth and mesh scale"
         )
     object_points_local_metric = (
-        (visible_object_points - object_translation_world) @ object_rotation_world
+        (visible_object_points - canonical_origin_world) @ object_rotation_world
     ).astype(np.float32)
     object_points_local, _, _ = sample_or_interpolate_points(
         object_points_local_metric * policy_metric_scale,
@@ -225,7 +284,7 @@ def _infer_pose(args: argparse.Namespace, env, joint_names):
     )
     policy_points_world = (
         (object_points_local / policy_metric_scale) @ object_rotation_world.T
-        + object_translation_world
+        + canonical_origin_world
     ).astype(np.float32)
     _save_policy_input(
         args.output_dir,
@@ -239,6 +298,10 @@ def _infer_pose(args: argparse.Namespace, env, joint_names):
         "local_min_m": object_points_local.min(0).astype(float).tolist(),
         "local_max_m": object_points_local.max(0).astype(float).tolist(),
         "object_origin_world_m": object_translation_world.astype(float).tolist(),
+        "canonical_origin_world_m": canonical_origin_world.astype(float).tolist(),
+        "object_mesh_path": mesh_path.as_posix(),
+        "object_mesh_scale": float(args.object_mesh_scale),
+        "object_pose_origin": args.object_pose_origin,
         "canonical_mesh_radius_m": canonical_radius,
         "policy_object_scale": float(args.dexdiffuser_object_scale),
         "policy_metric_scale": policy_metric_scale,
@@ -257,7 +320,7 @@ def _infer_pose(args: argparse.Namespace, env, joint_names):
         native_qpos,
         object_points_local,
         joint_names,
-        object_translation_world=object_translation_world,
+        object_translation_world=canonical_origin_world,
         object_rotation_world=object_rotation_world,
         local_translation_scale=policy_metric_scale,
     )

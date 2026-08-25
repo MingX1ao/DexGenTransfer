@@ -164,6 +164,23 @@ Common execution options:
 The Stage 2 summary is written to `summary.json`. `task_success` is `null` when
 `--execute` is omitted; otherwise it records the lift result.
 
+Run Stage 2 over the same ContactDB, YCB, EGAD, and held-out DexGraspNet object
+sets as the local policy evaluator:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  "code/external policy/dexdiffuser/evaluate_dexdiffuser_grasp_datasets.py" \
+  --output-dir outputs/external_policy/dexdiffuser/stage2 \
+  --datasets ContactDB YCB EGAD DexGraspNet \
+  --continue-on-error
+```
+
+Use `--max-objects-per-dataset 1 --dry-run` to verify dataset discovery without
+starting inference or simulation. `--skip-existing` resumes from per-object
+`summary.json` files. Extra single-sample execution options can be appended
+after `--`, for example `-- --lift-steps 60`. The aggregate success rates and
+process-error counts are updated incrementally in `report.json`.
+
 ## DexGraspNet 2.0 (LEAP Hand)
 
 The official README expects the downloaded Hugging Face bundle under the
