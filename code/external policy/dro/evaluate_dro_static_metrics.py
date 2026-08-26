@@ -9,6 +9,7 @@ import sys
 
 import numpy as np
 import trimesh
+from tqdm import tqdm
 
 CODE_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(CODE_ROOT))
@@ -23,7 +24,8 @@ from grasp_generator.retargeting.allegro import create_allegro_hand_left_spec
 from grasp_generator.retargeting.robot_hand_debug_export import UrdfVisualMeshExporter
 from evaluate_static_metrics_datasets import (
     DATASETS, DEFAULT_ROOTS, _dataset_scale, _discover_objects, _load_dataset_mesh,
-    _place_mesh_on_table, _resolve_ycb_root, _summarize, _write_json,
+    _dexgraspnet_eval_ids, _place_mesh_on_table, _resolve_ycb_root, _summarize,
+    _write_json,
 )
 
 
@@ -40,6 +42,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--egad-root", type=Path, default=DEFAULT_ROOTS["EGAD"])
     p.add_argument("--egad-scale", type=float, default=1e-3)
     p.add_argument("--dexgraspnet-mesh-root", type=Path, default=DEFAULT_ROOTS["DexGraspNet"])
+    p.add_argument("--dexgraspnet-eval-list", type=Path, default=None,
+                   help="Held-out DexGraspNet object list; if omitted, derive validation objects from the packed dataset.")
+    p.add_argument("--dexgraspnet-packed-root", type=Path, default=Path(
+        "/mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts"),
+        help="Packed DexGraspNet dataset used to derive split_id==1 validation objects.")
     p.add_argument("--dexgraspnet-scale", type=float, default=0.1)
     p.add_argument("--objects-per-dataset", type=int, default=0)
     p.add_argument("--num-proposals", type=int, default=1)
@@ -59,7 +66,7 @@ def main() -> None:
         validate_dro_runtime(args.dro_repo, args.dro_python, hand)
     roots = {"ContactDB": args.contactdb_root, "YCB": _resolve_ycb_root(args.ycb_root),
              "EGAD": args.egad_root, "DexGraspNet": args.dexgraspnet_mesh_root}
-    dgn_ids = {path.name for path in roots["DexGraspNet"].iterdir() if path.is_dir()}
+    dgn_ids = _dexgraspnet_eval_ids(args) if "DexGraspNet" in args.datasets else set()
     objects = _discover_objects(args, roots, dgn_ids)
     output = args.output_dir.resolve(); output.mkdir(parents=True, exist_ok=True)
     summaries = {}
@@ -75,7 +82,8 @@ def main() -> None:
         records = {dataset: [] for dataset in args.datasets}
         for dataset in args.datasets:
             selected = objects[dataset][:args.objects_per_dataset or None]
-            for index, (object_id, mesh_path) in enumerate(selected):
+            progress = tqdm(selected, desc=f"DRO-{hand} {dataset}", unit="object")
+            for index, (object_id, mesh_path) in enumerate(progress):
                 try:
                     row = evaluate_object(args, hand, dataset, object_id, mesh_path,
                                           roots[dataset], evaluator, exporter,

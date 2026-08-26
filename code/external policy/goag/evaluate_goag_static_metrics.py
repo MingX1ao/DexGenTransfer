@@ -9,6 +9,7 @@ import sys
 
 import numpy as np
 import trimesh
+from tqdm import tqdm
 
 CODE_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(CODE_ROOT))
@@ -25,7 +26,8 @@ from grasp_generator.evaluation import MeshStaticEvaluationConfig, MeshStaticEva
 from grasp_generator.retargeting.robot_hand_debug_export import UrdfVisualMeshExporter
 from evaluate_static_metrics_datasets import (
     DATASETS, DEFAULT_ROOTS, _dataset_scale, _discover_objects, _load_dataset_mesh,
-    _place_mesh_on_table, _resolve_ycb_root, _summarize, _write_json,
+    _dexgraspnet_eval_ids, _place_mesh_on_table, _resolve_ycb_root, _summarize,
+    _write_json,
 )
 
 
@@ -43,6 +45,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--egad-root", type=Path, default=DEFAULT_ROOTS["EGAD"])
     parser.add_argument("--egad-scale", type=float, default=1e-3)
     parser.add_argument("--dexgraspnet-mesh-root", type=Path, default=DEFAULT_ROOTS["DexGraspNet"])
+    parser.add_argument("--dexgraspnet-eval-list", type=Path, default=None,
+                        help="Held-out DexGraspNet object list; if omitted, derive validation objects from the packed dataset.")
+    parser.add_argument("--dexgraspnet-packed-root", type=Path, default=Path(
+        "/mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts"),
+                        help="Packed DexGraspNet dataset used to derive split_id==1 validation objects.")
     parser.add_argument("--dexgraspnet-scale", type=float, default=0.1)
     parser.add_argument("--objects-per-dataset", type=int, default=0)
     parser.add_argument("--mesh-point-count", type=int, default=2048)
@@ -68,7 +75,7 @@ def main() -> None:
                               args.hand_assets_root)
     roots = {"ContactDB": args.contactdb_root, "YCB": _resolve_ycb_root(args.ycb_root),
              "EGAD": args.egad_root, "DexGraspNet": args.dexgraspnet_mesh_root}
-    dgn_ids = {path.name for path in roots["DexGraspNet"].iterdir() if path.is_dir()}
+    dgn_ids = _dexgraspnet_eval_ids(args) if "DexGraspNet" in args.datasets else set()
     objects = _discover_objects(args, roots, dgn_ids)
     output = args.output_dir.resolve(); output.mkdir(parents=True, exist_ok=True)
     reports = {}
@@ -83,7 +90,8 @@ def main() -> None:
             selected = objects[dataset]
             if args.objects_per_dataset > 0:
                 selected = selected[:args.objects_per_dataset]
-            for index, (object_id, mesh_path) in enumerate(selected):
+            progress = tqdm(selected, desc=f"GOAG-{hand} {dataset}", unit="object")
+            for index, (object_id, mesh_path) in enumerate(progress):
                 record_path = output / hand / "objects" / dataset / f"{object_id}.json"
                 if args.skip_existing and record_path.is_file():
                     row = json.loads(record_path.read_text(encoding="utf-8"))
