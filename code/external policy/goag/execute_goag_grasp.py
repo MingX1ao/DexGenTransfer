@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-import subprocess
 import sys
 
 import numpy as np
@@ -31,7 +30,10 @@ from anygrasp_sapien.scripts.debug.execute_generator_grasp import (
     _set_object_planar_pose, _ycb_object_specialization,
 )
 from execute_dga_grasp import _find_maniskill_ycb_mesh, _find_ycb_mesh, _object_world_pose
-from goag_adapter import DEFAULT_DATA_ROOT, DEFAULT_PYTHON, goag_pose_to_robot, run_goag
+from goag_adapter import (
+    DEFAULT_DATA_ROOT, DEFAULT_PYTHON, GoagPolicyFailure, goag_pose_to_robot,
+    run_goag,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -113,9 +115,7 @@ def main() -> None:
                 num_samples=args.num_proposals, radius=args.radius,
                 max_iterations=args.max_iterations, max_contact_tries=args.max_contact_tries,
                 min_palm_height_above_bottom=args.min_palm_height_above_bottom)
-        except subprocess.CalledProcessError as exc:
-            if exc.returncode != 20:
-                raise
+        except GoagPolicyFailure:
             summary = {"status": "failed_grasp", "source": "GOAG",
                        "hand": hand_type, "obj_id": args.obj_id,
                        "execute": args.execute, "task_success": False,

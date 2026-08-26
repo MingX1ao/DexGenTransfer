@@ -18,6 +18,10 @@ DEFAULT_DATA_ROOT = ROOT / "data/githubRepo/GOAG_DATA"
 DEFAULT_HAND_ASSETS_ROOT = ROOT / "data/HandsAndObejects/hands"
 
 
+class GoagPolicyFailure(RuntimeError):
+    """GOAG exhausted its proposal budget without producing a usable grasp."""
+
+
 def validate_goag_runtime(repo: Path, data_root: Path, hand: str,
                           hand_assets_root: Path = DEFAULT_HAND_ASSETS_ROOT) -> None:
     repo, data_root = Path(repo), Path(data_root)
@@ -75,7 +79,14 @@ def run_goag(points_with_normals: np.ndarray, *, hand: str,
         env["PYTHON_HOME_PATH"] = str(repo.parent) + os.sep
         env["PYTHON_DATA_PATH"] = str(data_root.parent) + os.sep
         env["PYTHONPATH"] = str(repo) + os.pathsep + env.get("PYTHONPATH", "")
-        subprocess.run(command, cwd=repo, env=env, check=True)
+        try:
+            subprocess.run(command, cwd=repo, env=env, check=True)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode == 20:
+                raise GoagPolicyFailure(
+                    "GOAG found no force-closure proposal within its sampling budget"
+                ) from None
+            raise
         result = np.asarray(np.load(output_path), dtype=np.float32)
     expected = 22 if hand == "allegro" else 28
     if result.ndim == 1:

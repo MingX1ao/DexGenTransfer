@@ -16,7 +16,10 @@ EVAL_ROOT = CODE_ROOT / "grasp_generator/scripts/eval"
 sys.path.insert(0, str(EVAL_ROOT))
 
 from anygrasp_sapien.generator.hand_registry import get_hand_adapter
-from goag_adapter import DEFAULT_DATA_ROOT, DEFAULT_PYTHON, goag_pose_to_robot, run_goag, validate_goag_runtime
+from goag_adapter import (
+    DEFAULT_DATA_ROOT, DEFAULT_PYTHON, GoagPolicyFailure, goag_pose_to_robot,
+    run_goag, validate_goag_runtime,
+)
 from grasp_generator.datasets.ply import write_colored_mesh_ply, write_colored_point_cloud_ply
 from grasp_generator.evaluation import MeshStaticEvaluationConfig, MeshStaticEvaluator
 from grasp_generator.retargeting.robot_hand_debug_export import UrdfVisualMeshExporter
@@ -51,6 +54,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--surface-samples-per-geometry", type=int, default=256)
     parser.add_argument("--export-ply-count", type=int, default=10)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--skip-existing", action="store_true",
+                        help="reuse existing per-object JSON records and resume missing objects")
     parser.add_argument("--continue-on-error", action="store_true")
     return parser.parse_args()
 
@@ -79,6 +84,12 @@ def main() -> None:
             if args.objects_per_dataset > 0:
                 selected = selected[:args.objects_per_dataset]
             for index, (object_id, mesh_path) in enumerate(selected):
+                record_path = output / hand / "objects" / dataset / f"{object_id}.json"
+                if args.skip_existing and record_path.is_file():
+                    row = json.loads(record_path.read_text(encoding="utf-8"))
+                    if "error" not in row:
+                        records[dataset].append(row)
+                        continue
                 try:
                     row = evaluate_object(args, hand, dataset, object_id, mesh_path,
                                           roots[dataset], evaluator, exporter,
@@ -89,7 +100,7 @@ def main() -> None:
                     row = {"dataset": dataset, "object_id": object_id,
                            "error": f"{type(exc).__name__}: {exc}"}
                 records[dataset].append(row)
-                _write_json(output / hand / "objects" / dataset / f"{object_id}.json", row)
+                _write_json(record_path, row)
         report = {"method": "GOAG", "hand": hand_type,
                   "checkpoint_pair": _checkpoint_paths(args.goag_repo, hand),
                   "hand_geometry": str(spec.urdf_path.resolve()),
@@ -120,13 +131,20 @@ def evaluate_object(args, hand, dataset, object_id, mesh_path, root, evaluator,
         np.random.set_state(state)
     normals = mesh.face_normals[face_indices]
     policy_input = np.concatenate((points, normals), axis=1).astype(np.float32)
-    native = run_goag(policy_input, hand=hand, data_root=args.goag_data_root,
-                      hand_assets_root=args.hand_assets_root,
-                      python=args.goag_python, repo=args.goag_repo, seed=seed,
-                      num_samples=args.num_proposals, radius=args.radius,
-                      max_iterations=args.max_iterations,
-                      max_contact_tries=args.max_contact_tries,
-                      min_palm_height_above_bottom=-1e6)
+    try:
+        native = run_goag(policy_input, hand=hand, data_root=args.goag_data_root,
+                          hand_assets_root=args.hand_assets_root,
+                          python=args.goag_python, repo=args.goag_repo, seed=seed,
+                          num_samples=args.num_proposals, radius=args.radius,
+                          max_iterations=args.max_iterations,
+                          max_contact_tries=args.max_contact_tries,
+                          min_palm_height_above_bottom=-1e6)
+    except GoagPolicyFailure:
+        return {"dataset": dataset, "object_id": object_id, "policy": "GOAG",
+                "hand": hand, "seed": seed, "proposal_count": 0,
+                "native_qpos": None, "policy_failure": True,
+                "failure_reason": "no_force_closure_proposal",
+                "metrics": _failed_policy_metrics()}
     table_vertices = _place_mesh_on_table(vertices)
     object_translation = (table_vertices[0] - vertices[0]).astype(np.float32)
     proposals = []
@@ -157,6 +175,33 @@ def evaluate_object(args, hand, dataset, object_id, mesh_path, root, evaluator,
             np.tile(np.asarray((70, 150, 235), np.uint8), (len(points), 1)))
         row["visualization"] = str(directory)
     return row
+
+
+def _failed_policy_metrics():
+    """Represent a policy-level miss as a worst-case Stage-1 metric sample."""
+    raw_names = (
+        "contact_distance_m", "force_closure_epsilon", "object_penetration_m",
+        "object_max_penetration_m", "object_raw_penetration_m",
+        "object_raw_max_penetration_m", "self_penetration_m",
+        "joint_limit_violation",
+    )
+    metric_names = (
+        "contact_distance", "force_closure", "object_penetration",
+        "self_penetration", "joint_limits",
+    )
+    validity_names = (
+        "contact_feasible", "force_closure", "object_penetration",
+        "self_penetration", "joint_limits",
+    )
+    return {
+        "static_cost": 1.0,
+        "static_valid": False,
+        "raw": {name: 1.0 for name in raw_names},
+        "penalties": {name: 1.0 for name in metric_names},
+        "validity": {name: False for name in validity_names},
+        "policy_failure": True,
+        "failure_reason": "no_force_closure_proposal",
+    }
 
 
 def _checkpoint_paths(repo: Path, hand: str) -> list[str]:
