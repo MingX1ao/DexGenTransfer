@@ -231,6 +231,109 @@ The adapter intentionally reports native LEAP results first. Retargeting to
 another hand is outside this policy's checkpoint contract and should be
 reported separately.
 
+## GOAG (Shadow Hand and Allegro Hand)
+
+GOAG synthesis runs directly with the existing interpreter:
+
+```text
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python
+```
+
+The minimal inference dependencies are recorded in
+`code/external policy/goag/requirements-inference.txt`. `lightning`, Isaac Gym,
+training/data-generation packages, and visualization packages are not needed.
+The worker supplies a small `LightningModule -> torch.nn.Module` compatibility
+shim because the released network classes inherit Lightning but inference only
+uses ordinary PyTorch module behavior.
+
+The checkpoints are already under `data/githubRepo/GOAG/logs`. The official
+`GOAG_DATA` archive is also required because inference depends on each hand's
+learned 8192-point workspace and Shadow handprint data. Robot geometry comes
+from this project's `data/HandsAndObejects/hands`, and official object assets
+are not used. Extract the required archive content to `data/githubRepo/GOAG_DATA`
+(or pass `--goag-data-root PATH`). A missing or incomplete
+archive is reported before model inference with the exact missing paths.
+
+GOAG's official input contract is a metric object surface with normals. Stage 1
+uses 2048 complete-mesh `(x, y, z, nx, ny, nz)` samples. For the common Stage 2
+comparison, GOAG uses the same partial observation setting as DexDiffuser:
+base/side RGB-D views are fused at 8192 points, points at world `z <= 2 mm` are
+removed, and the remaining visible cloud is resized to 2048 points. Normals are
+estimated from 30-neighbour local PCA on that partial cloud; the complete mesh
+is not consulted for Stage 2 policy input.
+
+Stage 2 oversamples GOAG root-pose candidates and rejects palms below
+`observed_bottom + 5 mm`. Override this with
+`--min-palm-height-above-bottom METERS` only for an explicit accessibility
+ablation. The exact local/world partial clouds are saved as
+`policy_input_partial_points_{local,world}.{npy,ply}`.
+
+For each selected root pose, GOAG is limited to five latent contact proposals
+by default (`--max-contact-tries 5`). Exhausting that fixed budget is counted as
+a failed grasp, not a process error. Stage 2 dataset evaluation records both
+policy failures and genuine process errors in `report.json` and always proceeds
+to the next object; `--continue-on-error` remains accepted only for compatibility.
+
+The released networks and 8192-point workspaces are retained, while final joint
+optimization uses the project's right-hand URDFs. Shadow's local URDF adds a
+forearm and two wrist joints around GOAG's palm-root 22-DOF model; the worker
+uses a temporary palm-root view of the same local mesh and exports neutral
+WRJ2/WRJ1 values with the exact fixed root transform. Reports record this as
+`hand_geometry_adaptation`; it is not an unreported native-hand result.
+
+Stage 1, both released hands and all four datasets:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  "code/external policy/goag/evaluate_goag_static_metrics.py" \
+  --hand all --goag-data-root data/githubRepo/GOAG_DATA \
+  --output-dir outputs/external_policy/goag/static
+```
+
+Short diagnostic evaluation:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  "code/external policy/goag/evaluate_goag_static_metrics.py" \
+  --hand allegro --datasets YCB --objects-per-dataset 1 \
+  --max-iterations 5 --goag-data-root data/githubRepo/GOAG_DATA \
+  --output-dir outputs/external_policy/goag/smoke
+```
+
+Stage 2 planning and execution:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  "code/external policy/goag/execute_goag_grasp.py" \
+  --hand shadowhand --obj-id 2 --goag-data-root data/githubRepo/GOAG_DATA \
+  --output-dir outputs/external_policy/goag/execute_shadow_obj2
+
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  "code/external policy/goag/execute_goag_grasp.py" \
+  --hand allegro --obj-id 2 --goag-data-root data/githubRepo/GOAG_DATA \
+  --output-dir outputs/external_policy/goag/execute_allegro_obj2 --execute
+```
+
+Stage 1 writes one report per hand under `<output-dir>/<hand>/report.json`.
+Stage 2 writes `summary.json`; `task_success` is `null` for planning and a
+boolean after `--execute`. Results use the explicitly reported local-hand
+geometry adaptation described above.
+
+Run Stage 2 over the four Section 6.2 datasets for one hand:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  "code/external policy/goag/evaluate_goag_grasp_datasets.py" \
+  --hand allegro --datasets ContactDB YCB EGAD DexGraspNet \
+  --output-dir outputs/external_policy/goag/stage2_allegro
+```
+
+Use `--max-objects-per-dataset 1 --dry-run` for discovery only and
+`--skip-existing` to resume. Arguments after `--` are forwarded to every
+single-object execution, for example `-- --max-iterations 50 --lift-steps 60`.
+
+### Additional DexGraspNet 2.0 conventions
+
 The official checkpoint pose is rooted at its simplified-URDF
 `hand_base_link`. The adapter converts that pose through RoboDex's fixed
 `base -> palm_lower` transform before static export or Stage 2 execution.
