@@ -175,7 +175,7 @@ def write_report(output, args, objects, records):
               "hand": "allegro_hand_right" if args.hand == "allegro" else "shadow_hand_right",
               "one_grasp_per_object": True,
               "policy_input": "base_side_camera_partial_2048_with_estimated_normals",
-              "default_max_contact_tries": 5,
+              "default_max_contact_tries": 20,
               "tabletop_accessibility": "palm >= observed_bottom + 0.005m by default",
               "summary": summary, "records": records}
     write_json(output / "report.json", report); return report

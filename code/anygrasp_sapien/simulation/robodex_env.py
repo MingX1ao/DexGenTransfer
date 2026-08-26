@@ -183,11 +183,13 @@ def make_grasping_env(
 
     from anygrasp_sapien.simulation.free_hand_agent import (
         FREE_ALLEGRO_ROBOT_UID,
+        FREE_ALLEGRO_LEFT_ROBOT_UID,
         FREE_LEAP_ROBOT_UID,
         FREE_SHARPA_ROBOT_UID,
         FREE_SHADOW_ROBOT_UID,
         FREE_WUJI_ROBOT_UID,
         register_free_allegro_agent,
+        register_free_allegro_left_agent,
         register_free_leap_agent,
         register_free_sharpa_agent,
         register_free_shadow_agent,
@@ -196,6 +198,7 @@ def make_grasping_env(
 
     free_hand_registrations = {
         FREE_ALLEGRO_ROBOT_UID: register_free_allegro_agent,
+        FREE_ALLEGRO_LEFT_ROBOT_UID: register_free_allegro_left_agent,
         FREE_LEAP_ROBOT_UID: register_free_leap_agent,
         FREE_SHARPA_ROBOT_UID: register_free_sharpa_agent,
         FREE_SHADOW_ROBOT_UID: register_free_shadow_agent,

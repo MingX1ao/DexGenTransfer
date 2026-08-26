@@ -41,7 +41,7 @@ def main() -> None:
     parser.add_argument("--num-samples", type=int, default=1)
     parser.add_argument("--radius", type=float, default=0.01)
     parser.add_argument("--max-iterations", type=int, default=150)
-    parser.add_argument("--max-contact-tries", type=int, default=5)
+    parser.add_argument("--max-contact-tries", type=int, default=20)
     parser.add_argument("--min-palm-height-above-bottom", type=float, default=0.005)
     args = parser.parse_args()
     os.chdir(args.repo)

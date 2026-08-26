@@ -46,8 +46,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-proposals", type=int, default=1)
     parser.add_argument("--radius", type=float, default=0.01)
     parser.add_argument("--max-iterations", type=int, default=150)
-    parser.add_argument("--max-contact-tries", type=int, default=5,
-                        help="maximum latent contact proposals per root pose (default: 5)")
+    parser.add_argument("--max-contact-tries", type=int, default=20,
+                        help="maximum latent contact proposals per root pose (default: 20)")
     parser.add_argument("--surface-samples-per-geometry", type=int, default=256)
     parser.add_argument("--export-ply-count", type=int, default=10)
     parser.add_argument("--seed", type=int, default=0)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from dataclasses import replace
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -64,6 +65,16 @@ def create_allegro_hand_right_spec(*, urdf_path: Path | None = None) -> RobotHan
             "pinky_distal": "ring_distal",
             "pinky_tip": "ring_tip",
         },
+    )
+
+
+def create_allegro_hand_left_spec(*, urdf_path: Path) -> RobotHandSpec:
+    """Build a geometry-only spec for policies trained on the official left hand."""
+    return replace(
+        create_allegro_hand_right_spec(urdf_path=urdf_path),
+        name="left_allegro_hand",
+        mano_to_joint_seed=None,
+        mano_to_global_orient_seed=None,
     )
 
 

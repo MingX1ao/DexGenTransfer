@@ -45,7 +45,7 @@ def run_goag(points_with_normals: np.ndarray, *, hand: str,
              hand_assets_root: Path = DEFAULT_HAND_ASSETS_ROOT,
              python: Path = DEFAULT_PYTHON, repo: Path = DEFAULT_REPO,
              seed: int = 0, num_samples: int = 1, radius: float = 0.01,
-             max_iterations: int = 150, max_contact_tries: int = 5,
+             max_iterations: int = 150, max_contact_tries: int = 20,
              min_palm_height_above_bottom: float = 0.005) -> np.ndarray:
     """Return native GOAG rows: translation(3), XYZ Euler(3), hand joints."""
     if hand not in {"allegro", "shadowhand"}:

@@ -11,6 +11,7 @@ FREE_SHARPA_ROBOT_UID = "anygrasp_sharpa_hand_free"
 FREE_SHADOW_ROBOT_UID = "anygrasp_shadow_hand_free"
 FREE_WUJI_ROBOT_UID = "anygrasp_wuji_hand_free"
 FREE_ALLEGRO_ROBOT_UID = "anygrasp_allegro_hand_free"
+FREE_ALLEGRO_LEFT_ROBOT_UID = "anygrasp_allegro_hand_left_free"
 FREE_LEAP_ROBOT_UID = "anygrasp_leap_hand_free"
 
 _FREE_MOUNT_URDF_TEMPLATE = """
@@ -190,6 +191,91 @@ def register_free_allegro_agent() -> str:
             return []
 
     return FREE_ALLEGRO_ROBOT_UID
+
+
+def register_free_allegro_left_agent() -> str:
+    """Register the native left Allegro used by DRO-Grasp checkpoints."""
+    import sapien
+
+    from mani_skill.agents.base_agent import Keyframe
+    from mani_skill.agents.controllers import PDJointPosControllerConfig
+    from mani_skill.agents.registration import REGISTERED_AGENTS, register_agent
+    from mani_skill.agents.robots.allegro_hand.allegro import AllegroHandLeft
+
+    if FREE_ALLEGRO_LEFT_ROBOT_UID in REGISTERED_AGENTS:
+        return FREE_ALLEGRO_LEFT_ROBOT_UID
+
+    @register_agent()
+    class AnyGraspAllegroHandLeftFree(AllegroHandLeft):
+        uid = FREE_ALLEGRO_LEFT_ROBOT_UID
+        free_root_joint_names = [
+            "free_root_tx", "free_root_ty", "free_root_tz",
+            "free_root_rx", "free_root_ry", "free_root_rz",
+        ]
+        hand_joint_names = [f"joint_{index}.0" for index in range(16)]
+        hand_root_link_name = "base_link"
+        finger_names = ("thumb", "index", "middle", "pinky")
+        finger_contact_link_map = {
+            **{f"link_{index}.0": "index" for index in range(4)},
+            "link_3.0_tip": "index",
+            **{f"link_{index}.0": "middle" for index in range(4, 8)},
+            "link_7.0_tip": "middle",
+            **{f"link_{index}.0": "pinky" for index in range(8, 12)},
+            "link_11.0_tip": "pinky",
+            **{f"link_{index}.0": "thumb" for index in range(12, 16)},
+            "link_15.0_tip": "thumb",
+        }
+        urdf_path = _physical_free_hand_urdf(
+            Path(__file__).resolve().parents[3]
+            / "data" / "HandsAndObejects" / "hands" / "allegro_hand"
+            / "allegro_hand_left_glb.urdf",
+            source_root_link="base_link",
+            output_name="allegro_hand_left_glb_physical_root.urdf",
+            output_path=(
+                Path(__file__).resolve().parents[3]
+                / "data" / "HandsAndObejects" / "hands" / "allegro_hand"
+                / "allegro_hand_left_glb_physical_root.urdf"
+            ),
+        )
+        fix_root_link = True
+        keyframes = {
+            "rest": Keyframe(
+                pose=sapien.Pose(),
+                qpos=np.zeros(len(free_root_joint_names) + 16, dtype=np.float32),
+            )
+        }
+
+        @property
+        def _controller_configs(self):
+            return {
+                "pd_joint_pos": PDJointPosControllerConfig(
+                    self.free_root_joint_names + self.hand_joint_names,
+                    lower=None, upper=None,
+                    stiffness=[1.0e4] * 3 + [5.0e3] * 3 + [self.joint_stiffness] * 16,
+                    damping=[200.0] * 3 + [100.0] * 3 + [self.joint_damping] * 16,
+                    force_limit=[1000.0] * 3 + [500.0] * 3 + [self.joint_force_limit] * 16,
+                    normalize_action=False,
+                )
+            }
+
+        def _after_init(self):
+            super()._after_init()
+            self.hand_root_link = next(
+                link for link in self.robot.get_links() if link.name == self.hand_root_link_name
+            )
+            self.tcp = self.hand_root_link
+            self.control_root_link = next(
+                link for link in self.robot.get_links() if link.name == "free_hand_mount_rz"
+            )
+
+        def is_static(self, threshold: float = 0.2):
+            return torch.max(torch.abs(self.robot.get_qvel()), dim=1).values <= threshold
+
+        @property
+        def _sensor_configs(self):
+            return []
+
+    return FREE_ALLEGRO_LEFT_ROBOT_UID
 
 
 def register_free_leap_agent() -> str:

@@ -16,6 +16,85 @@ files (`grasp.json`, `.pt`, or `object_pcds_nors.pkl`). The DGA worker uses its 
 cd /data/home/wjh/Gripper-Hand-Adapter
 ```
 
+## DRO-Grasp (Shadow Hand and Allegro Hand)
+
+DRO-Grasp inference runs in the existing environment:
+
+```text
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/python
+```
+
+Only two additional inference packages are required; training, W&B, Isaac Gym,
+and visualization dependencies are not used:
+
+```bash
+/data/home/wjh/miniforge3/envs/grasp-generator/bin/pip install \
+  -r "code/external policy/dro/requirements-inference.txt"
+```
+
+Stage 1 uses the hand-specific checkpoints `ckpt/model/model_shadowhand.pth`
+and `ckpt/model/model_allegro.pth` with exactly 512 complete object-surface
+points in metric, object-local coordinates. For meshes from the common
+datasets, the adapter subtracts the bounding-box center before inference and
+transforms the predicted pose back through that center afterward. Stage 2 uses
+the official multi-hand partial checkpoint and 512 points from simulated RGB-D,
+so its metric size follows the actor geometry after dataset scaling. The worker follows the official
+inference path: D(R,O) prediction, multilateration, per-link SE(3) fitting, and
+64-step constrained joint optimization. It does not import validation or Isaac
+Gym code.
+
+The released Allegro model and URDF are for an **Allegro left hand**. Results are
+therefore reported and simulated as `allegro_hand_left`; they are not silently
+relabelled as right-hand results. Shadow uses the released right hand.
+
+Stage 1 static metrics for both hands:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  "code/external policy/dro/evaluate_dro_static_metrics.py" \
+  --output-dir outputs/external_policy/dro/static
+```
+
+Short Stage 1 check:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  "code/external policy/dro/evaluate_dro_static_metrics.py" \
+  --hand shadowhand --datasets YCB --objects-per-dataset 1 \
+  --output-dir outputs/external_policy/dro/static_smoke
+```
+
+Stage 2 uses the official `model_3robots_partial.pth` checkpoint and a fused
+base/side RGB-D partial cloud reduced to 512 object-local points. The complete
+mesh is not sampled for policy input. Single-object planning (add `--execute`
+for grasp and lift):
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  "code/external policy/dro/execute_dro_grasp.py" \
+  --hand allegro --obj-id 2 \
+  --output-dir outputs/external_policy/dro/allegro_obj2
+```
+
+Stage 2 over the four evaluation datasets is run once per native hand:
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  "code/external policy/dro/evaluate_dro_grasp_datasets.py" \
+  --hand shadowhand --output-dir outputs/external_policy/dro/stage2_shadow \
+  --datasets ContactDB YCB EGAD DexGraspNet
+
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  "code/external policy/dro/evaluate_dro_grasp_datasets.py" \
+  --hand allegro --output-dir outputs/external_policy/dro/stage2_allegro \
+  --datasets ContactDB YCB EGAD DexGraspNet
+```
+
+Use `--max-objects-per-dataset 1 --dry-run` to check dataset discovery. Both
+stages accept `--num-proposals`; Stage 1 chooses the lowest common static cost,
+while Stage 2 executes the first deterministic proposal so that success remains
+one attempt per object.
+
 ## DexGrasp-Anything
 
 The default checkpoint is `data/githubRepo/DexGrasp-Anything/ckpt/model.pth`.
@@ -268,8 +347,8 @@ Stage 2 oversamples GOAG root-pose candidates and rejects palms below
 ablation. The exact local/world partial clouds are saved as
 `policy_input_partial_points_{local,world}.{npy,ply}`.
 
-For each selected root pose, GOAG is limited to five latent contact proposals
-by default (`--max-contact-tries 5`). Exhausting that fixed budget is counted as
+For each selected root pose, GOAG is limited to 20 latent contact proposals by
+default (`--max-contact-tries 20`). Exhausting that fixed budget is counted as
 a failed grasp, not a process error. Stage 2 dataset evaluation records both
 policy failures and genuine process errors in `report.json` and always proceeds
 to the next object; `--continue-on-error` remains accepted only for compatibility.
