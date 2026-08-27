@@ -23,6 +23,7 @@ import torch
 import mani_skill.envs  # noqa: F401
 import gripper2dex.task  # noqa: F401
 from gripper2dex.algo.ppo import ActorCritic
+from gripper2dex.task.grasping import DexPickSingleYCBEnv
 from gripper2dex.utils.maniskill_patches import patch_maniskill_gpu_ik
 from mani_skill.agents.controllers.utils.kinematics import Kinematics
 from mani_skill.envs.utils.observations import parse_obs_mode_to_struct
@@ -45,12 +46,14 @@ from anygrasp_sapien.refinement.semantic_contact_refiner import (
     SemanticContactRefinementConfig,
     SemanticContactRefiner,
 )
+from anygrasp_sapien.simulation.robodex_env import configure_ycb_object_support
 from anygrasp_sapien.scripts.debug.execute_generator_grasp import (
     _export_generator_debug,
     _export_refined_debug,
     _geometric_semantic_contacts,
 )
 from mani_skill.utils.structs import Pose
+from mani_skill import ASSET_DIR
 from scipy.spatial.transform import Rotation
 from grasp_generator.datasets.ply import write_point_cloud_ply
 
@@ -59,7 +62,17 @@ def _args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--env-id", default="PickSpecificSingleYCB-v1")
-    p.add_argument("--obj-id", type=int, default=3)
+    p.add_argument(
+        "--obj-id",
+        "--ids",
+        dest="obj_id",
+        type=int,
+        default=3,
+        help=(
+            "Numeric YCB object ID to place in the scene (default: 3). "
+            "--ids is an alias for compatibility with YCB test commands."
+        ),
+    )
     p.add_argument("--robot-uids", default="panda_sharpa_hand_right_angled")
     p.add_argument("--generator-checkpoint", type=Path, required=True)
     p.add_argument(
@@ -96,8 +109,17 @@ def _args():
     p.add_argument(
         "--steps",
         type=int,
-        default=300,
+        default=600,
         help="Number of gripper-policy steps; dex-hand steps are additional.",
+    )
+    p.add_argument(
+        "--ppo-arm-action-scale",
+        type=float,
+        default=0.5,
+        help=(
+            "Scale applied to the PPO expert's seven arm-joint deltas. "
+            "Values below 1 slow PPO-controlled arm motion (default: 0.5)."
+        ),
     )
     p.add_argument(
         "--handoff-distance-m",
@@ -140,6 +162,43 @@ def _output_dir(args) -> Path:
     if args.output:
         return Path(args.output).expanduser().resolve().parent
     return Path("outputs/gripper2dex/eval_hybrid_sharpa").resolve()
+
+
+def _ycb_bbox_height_m(obj_id: int) -> float:
+    info_path = ASSET_DIR / "assets/mani_skill2_ycb/info_pick_v0.json"
+    info = json.loads(info_path.read_text())
+    prefix = f"{int(obj_id):03d}"
+    matches = [
+        value
+        for key, value in info.items()
+        if key == prefix or key.startswith(f"{prefix}_") or key.startswith(f"{prefix}-")
+    ]
+    if not matches:
+        raise ValueError(f"YCB object id {obj_id} is absent from {info_path}")
+    bbox = matches[0]["bbox"]
+    return float(bbox["max"][2] - bbox["min"][2])
+
+
+def _configure_top_aligned_object_support(obj_id: int) -> dict:
+    """Raise short YCB objects so their top matches tabletop YCB 003."""
+    reference_height_m = _ycb_bbox_height_m(3)
+    object_height_m = _ycb_bbox_height_m(obj_id)
+    required_height_m = reference_height_m - object_height_m
+    support_height_m = max(0.0, required_height_m)
+    configure_ycb_object_support(
+        DexPickSingleYCBEnv,
+        height_m=support_height_m if support_height_m > 0.0 else None,
+        center_xy=(0.0, 0.0),
+        half_size_xy_m=(0.12, 0.12),
+    )
+    return {
+        "reference_obj_id": 3,
+        "reference_bbox_height_m": reference_height_m,
+        "object_bbox_height_m": object_height_m,
+        "required_support_height_m": required_height_m,
+        "applied_support_height_m": support_height_m,
+        "top_alignment_achieved": required_height_m >= 0.0,
+    }
 
 
 class _VideoWriters:
@@ -200,9 +259,23 @@ def _restore_robot_visual_visibility(changed) -> None:
         render_body.visibility = visibility
 
 
+def _set_actor_visual_visibility(actor, visibility: float):
+    """Set an actor's render visibility without changing its physical pose."""
+    changed = []
+    for entity in actor._objs:
+        render_body = entity.find_component_by_type(sapien.render.RenderBodyComponent)
+        if render_body is None:
+            continue
+        previous = float(render_body.visibility)
+        render_body.visibility = float(visibility)
+        changed.append((render_body, previous))
+    return changed
+
+
 def _capture_robot_free_planning_frames(raw_env, camera_names) -> dict:
-    """Capture fixed-camera RGB-D with robot meshes excluded from depth."""
-    changed = _set_robot_visual_visibility(raw_env, 0.0)
+    """Capture planning RGB-D without robot meshes or the visual goal marker."""
+    changed_robot = _set_robot_visual_visibility(raw_env, 0.0)
+    changed_goal = _set_actor_visual_visibility(raw_env.goal_site, 0.0)
     try:
         planning_obs = {
             "sensor_data": raw_env._get_obs_sensor_data(),
@@ -215,7 +288,8 @@ def _capture_robot_free_planning_frames(raw_env, camera_names) -> dict:
             for name in camera_names
         }
     finally:
-        _restore_robot_visual_visibility(changed)
+        _restore_robot_visual_visibility(changed_goal)
+        _restore_robot_visual_visibility(changed_robot)
 
 
 def _point_stats(points: np.ndarray) -> dict:
@@ -516,6 +590,8 @@ def _validate_args(args) -> None:
         raise ValueError("--source-max-depth-m must be positive")
     if args.handoff_distance_m <= 0.0:
         raise ValueError("--handoff-distance-m must be positive")
+    if not 0.0 < args.ppo_arm_action_scale <= 1.0:
+        raise ValueError("--ppo-arm-action-scale must be in (0, 1]")
     if not 0.0 <= args.tcp_center_lower_m <= 0.15:
         raise ValueError("--tcp-center-lower-m must be between 0 and 0.15 m")
     for name in ("ik_steps", "close_steps", "settle_steps", "contract_steps"):
@@ -573,7 +649,13 @@ def _panda_gripper_tcp(root_pose, arm_qpos):
     return torch.cat([positions, quaternions], dim=-1)
 
 
-def _policy_obs(state, virtual_gripper_qpos, virtual_tcp_pose):
+def _policy_obs(
+    state,
+    virtual_gripper_qpos,
+    virtual_tcp_pose,
+    *,
+    force_is_grasped: bool = False,
+):
     agent = state["agent"]
     extra = state["extra"]
     qpos = agent["qpos"]
@@ -586,6 +668,8 @@ def _policy_obs(state, virtual_gripper_qpos, virtual_tcp_pose):
     is_grasped = extra["is_grasped"]
     if is_grasped.ndim == 1:
         is_grasped = is_grasped.unsqueeze(-1)
+    if force_is_grasped:
+        is_grasped = torch.ones_like(is_grasped)
     tcp_pos = virtual_tcp_pose[..., :3]
     return torch.cat(
         [arm_qpos, virtual_gripper_qpos, arm_qvel, zeros,
@@ -614,6 +698,7 @@ def _make_env(args):
         online_grasp_planning=True,
         planning_camera_width=640,
         planning_camera_height=480,
+        visible_goal_site=True,
     )
     if isinstance(env.action_space, gym.spaces.Dict):
         env = FlattenActionSpaceWrapper(env)
@@ -726,17 +811,47 @@ def _lock_hand_state(raw_env, hand_indices, target_hand) -> None:
         raw_env.scene._gpu_fetch_all()
 
 
+def _set_object_world_origin_xy_yaw_zero(
+    raw_env, *, support_height_m: float
+) -> None:
+    """Fix object x/y/yaw and place it on the configured support plane."""
+    object_pose = raw_env.obj.pose
+    position = object_pose.p.clone()
+    position[..., :2] = 0.0
+    position[..., 2] += float(support_height_m)
+    identity_q = torch.zeros_like(object_pose.q)
+    identity_q[..., 0] = 1.0
+    raw_env.obj.set_pose(Pose.create_from_pq(p=position, q=identity_q))
+    # Preserve the environment's original goal-height distribution relative to
+    # the object after raising it onto the support.
+    goal_pose = raw_env.goal_site.pose
+    goal_position = goal_pose.p.clone()
+    goal_position[..., 2] += float(support_height_m)
+    raw_env.goal_site.set_pose(
+        Pose.create_from_pq(p=goal_position, q=goal_pose.q.clone())
+    )
+
+
 def main():
     args = _args()
     _validate_args(args)
     output_dir = _output_dir(args)
     output_dir.mkdir(parents=True, exist_ok=True)
     patch_maniskill_gpu_ik()
+    object_support_info = _configure_top_aligned_object_support(args.obj_id)
     env = _make_env(args)
     raw_env = env.unwrapped
     obs, _ = env.reset(seed=args.seed)
     if not isinstance(obs, dict):
         raise RuntimeError("hybrid evaluation requires dictionary RGB-D observations")
+    # The task normally randomizes object world x/y and world-z rotation. Fix
+    # them before capturing any planning or video images. Short objects are
+    # raised onto an invisible support so their top matches tabletop YCB 003.
+    _set_object_world_origin_xy_yaw_zero(
+        raw_env,
+        support_height_m=object_support_info["applied_support_height_m"],
+    )
+    obs = raw_env.get_obs()
     planning_start = time.perf_counter()
     print(
         json.dumps({"phase": "OBSERVE_AND_PLAN", "cameras": ["base_camera", "side_camera"]}),
@@ -831,10 +946,18 @@ def main():
                     raw_env.agent.robot.pose.to_transformation_matrix(),
                     state["agent"]["qpos"][..., :7],
                 )
-                po = _policy_obs(state, virtual, virtual_tcp)
+                po = _policy_obs(
+                    state,
+                    virtual,
+                    virtual_tcp,
+                    force_is_grasped=handoff_done,
+                )
                 raw_action = policy.get_action(po, deterministic=True)[0].numpy()
             policy_steps += 1
-            arm_target = raw_action[:7] + state["agent"]["qpos"][0, :7].numpy()
+            arm_target = (
+                np.float32(args.ppo_arm_action_scale) * raw_action[:7]
+                + state["agent"]["qpos"][0, :7].numpy()
+            )
             arm_target = np.clip(
                 arm_target,
                 contract.arm.single_action_space.low,
@@ -973,6 +1096,8 @@ def main():
             break
     evaluation = raw_env.evaluate()
     result = {"checkpoint": args.checkpoint,
+              "obj_id": int(args.obj_id),
+              "object_support": object_support_info,
               "hand_type": "sharpa_wave_right",
               "robot_uids": args.robot_uids,
               "generator_checkpoint": str(args.generator_checkpoint),
@@ -998,8 +1123,10 @@ def main():
                   },
               },
               "steps": step + 1, "policy_steps": policy_steps,
+              "ppo_arm_action_scale": float(args.ppo_arm_action_scale),
               "handoff_triggered": handoff_done or phase != "GRIPPER_POLICY",
               "handoff_completed": handoff_done,
+              "policy_is_grasped_forced_after_contract": True,
               "final_phase": phase, "phase_events": phases,
               "jaw_action_range": [jaw_action_min, jaw_action_max],
               "minimum_decoded_finger_target_m": jaw_target_min,

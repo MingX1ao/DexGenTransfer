@@ -107,13 +107,14 @@ case "${MODE}" in
   eval-hybrid-sharpa-box)
     exec "${PYTHON_BIN}" -u -m gripper2dex.scripts.eval_hybrid_sharpa \
       --checkpoint "${CKPT:-${PACKAGE_ROOT}/checkpoints/ckpt_676.pt}" \
-      --env-id PickSpecificSingleYCB-v1 --obj-id 3 \
+      --env-id PickSpecificSingleYCB-v1 --ids "${IDS:-3}" \
       --robot-uids panda_sharpa_hand_right_angled \
       --handoff-distance-m "${HYBRID_HANDOFF_DISTANCE_M:-0.12}" \
       --tcp-center-lower-m "${HYBRID_TCP_CENTER_LOWER_M:-0.04}" \
+      --ppo-arm-action-scale "${HYBRID_PPO_ARM_ACTION_SCALE:-0.2}" \
       --generator-checkpoint "${GENERATOR_CKPT:-${CODE_ROOT}/../outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt}" \
       "${segmentation_args[@]}" \
-      --steps "${HYBRID_STEPS:-300}" --seed "${HYBRID_SEED:-7}" \
+      --steps "${HYBRID_STEPS:-600}" --seed "${HYBRID_SEED:-10}" \
       --output "${HYBRID_OUTPUT:-${PACKAGE_ROOT}/runs/eval_hybrid_sharpa_box/result.json}"
     ;;
   *)

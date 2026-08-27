@@ -79,6 +79,30 @@ code/gripper2dex/scripts/ppo.sh eval-hybrid-sharpa-box
 code/gripper2dex/scripts/ppo.sh eval-hybrid-sharpa-strawberry
 ```
 
+`eval-hybrid-sharpa-box` 默认使用 YCB 003。可通过 `IDS` 选择本次场景中的
+单个 YCB 物体，例如：
+
+```bash
+IDS=5 code/gripper2dex/scripts/ppo.sh eval-hybrid-sharpa-box
+```
+
+也可直接调用 Python 入口并传入等价的 `--ids 5`（原有 `--obj-id 5` 仍兼容）。
+夹爪 PPO checkpoint 是在 YCB 003 上训练的，因此其他 ID 属于零样本泛化测试。
+
+Hybrid 部署默认将 PPO 的 7 维机械臂关节增量缩放为 `0.5`，并提供 600 个
+PPO 步，使 PPO 控制阶段约以原先一半的速度运动。可分别覆盖缩放和步数：
+
+```bash
+HYBRID_PPO_ARM_ACTION_SCALE=0.25 HYBRID_STEPS=1200 \
+  code/gripper2dex/scripts/ppo.sh eval-hybrid-sharpa-box
+```
+
+该缩放只影响 PPO 控制阶段，不影响 Sharpa 的 IK、预成形、闭合和 contract 阶段。
+Hybrid box 会按 YCB 元数据中的包围盒高度，为比 YCB 003 矮的物体自动添加只与
+物体碰撞的隐形支撑平面，使物体顶部与桌面上的 YCB 003 对齐。目标点仍使用环境
+原始的随机规则：世界 `x/y` 在 `[-0.1, 0.1]`，`z` 比物体中心高
+`0.15--0.30 m`。物体被支撑面抬高时，目标点会同步抬高以保留这一相对范围。
+
 默认 generator 为 `20260802_121404/best.pt`，分割使用上述 world-z 阈值；如需改用
 学习式分割，可通过 `SEGMENTATION_CKPT=/path/to/best.pt` 启用。contract 强度默认
 `0.3`，也可用 `--contract-fraction` 显式覆盖。Sharpa 使用带 90 度 L 型接口的
