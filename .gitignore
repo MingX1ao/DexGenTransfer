@@ -48,3 +48,6 @@ docs/
 bps_torch/
 real_exp_plan.md
 related works/
+
+# asserts
+code/gripper2dex/task/assets
