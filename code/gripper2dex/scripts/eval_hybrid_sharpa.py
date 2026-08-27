@@ -48,6 +48,7 @@ from anygrasp_sapien.refinement.semantic_contact_refiner import (
 )
 from anygrasp_sapien.simulation.robodex_env import configure_ycb_object_support
 from anygrasp_sapien.scripts.debug.execute_generator_grasp import (
+    YCB_CLOCKWISE_90_IDS,
     _export_generator_debug,
     _export_refined_debug,
     _geometric_semantic_contacts,
@@ -811,17 +812,18 @@ def _lock_hand_state(raw_env, hand_indices, target_hand) -> None:
         raw_env.scene._gpu_fetch_all()
 
 
-def _set_object_world_origin_xy_yaw_zero(
-    raw_env, *, support_height_m: float
-) -> None:
-    """Fix object x/y/yaw and place it on the configured support plane."""
+def _set_paired_ycb_scene(raw_env, *, obj_id: int, support_height_m: float) -> dict:
+    """Apply the shared pose/support protocol used by paired YCB evaluation."""
     object_pose = raw_env.obj.pose
     position = object_pose.p.clone()
     position[..., :2] = 0.0
     position[..., 2] += float(support_height_m)
-    identity_q = torch.zeros_like(object_pose.q)
-    identity_q[..., 0] = 1.0
-    raw_env.obj.set_pose(Pose.create_from_pq(p=position, q=identity_q))
+    yaw_deg = -90.0 if int(obj_id) in YCB_CLOCKWISE_90_IDS else 0.0
+    yaw_rad = np.deg2rad(yaw_deg)
+    orientation = torch.zeros_like(object_pose.q)
+    orientation[..., 0] = np.cos(yaw_rad / 2.0)
+    orientation[..., 3] = np.sin(yaw_rad / 2.0)
+    raw_env.obj.set_pose(Pose.create_from_pq(p=position, q=orientation))
     # Preserve the environment's original goal-height distribution relative to
     # the object after raising it onto the support.
     goal_pose = raw_env.goal_site.pose
@@ -830,6 +832,11 @@ def _set_object_world_origin_xy_yaw_zero(
     raw_env.goal_site.set_pose(
         Pose.create_from_pq(p=goal_position, q=goal_pose.q.clone())
     )
+    return {
+        "object_yaw_deg": yaw_deg,
+        "object_pose_world": raw_env.obj.pose.raw_pose[0].detach().cpu().tolist(),
+        "goal_pose_world": raw_env.goal_site.pose.raw_pose[0].detach().cpu().tolist(),
+    }
 
 
 def main():
@@ -847,8 +854,9 @@ def main():
     # The task normally randomizes object world x/y and world-z rotation. Fix
     # them before capturing any planning or video images. Short objects are
     # raised onto an invisible support so their top matches tabletop YCB 003.
-    _set_object_world_origin_xy_yaw_zero(
+    paired_scene = _set_paired_ycb_scene(
         raw_env,
+        obj_id=args.obj_id,
         support_height_m=object_support_info["applied_support_height_m"],
     )
     obs = raw_env.get_obs()
@@ -924,6 +932,7 @@ def main():
     pre_handoff_hand_drift_max = 0.0
     pre_handoff_hand_lock_error_max = 0.0
     policy_steps = 0
+    task_success_once = False
     max_total_steps = args.steps + _phase_budget(args)
 
     def enter(next_phase: str, step: int):
@@ -1067,6 +1076,9 @@ def main():
         else:
             raise RuntimeError(phase)
         obs, _, terminated, truncated, _ = env.step(action)
+        task_success_once = task_success_once or bool(
+            raw_env.evaluate()["success"][0].item()
+        )
         if lock_pre_handoff_hand:
             hand_after_step = (
                 raw_env.agent.robot.get_qpos()[0, hand_indices]
@@ -1095,9 +1107,12 @@ def main():
         if policy_steps >= args.steps and phase == "GRIPPER_POLICY":
             break
     evaluation = raw_env.evaluate()
-    result = {"checkpoint": args.checkpoint,
+    result = {"method": "hybrid_sharpa",
+              "checkpoint": args.checkpoint,
               "obj_id": int(args.obj_id),
+              "seed": int(args.seed),
               "object_support": object_support_info,
+              "paired_scene": paired_scene,
               "hand_type": "sharpa_wave_right",
               "robot_uids": args.robot_uids,
               "generator_checkpoint": str(args.generator_checkpoint),
@@ -1123,6 +1138,7 @@ def main():
                   },
               },
               "steps": step + 1, "policy_steps": policy_steps,
+              "policy_step_budget": int(args.steps),
               "ppo_arm_action_scale": float(args.ppo_arm_action_scale),
               "handoff_triggered": handoff_done or phase != "GRIPPER_POLICY",
               "handoff_completed": handoff_done,
@@ -1142,7 +1158,8 @@ def main():
               "contract_fraction": contract_fraction,
               "tcp_center_lower_m": float(args.tcp_center_lower_m),
               "is_grasped": bool(evaluation["is_grasped"][0].item()),
-              "task_success": bool(evaluation["success"][0].item()),
+              "task_success": bool(task_success_once),
+              "final_task_success": bool(evaluation["success"][0].item()),
               "object_to_goal_distance_m": float(
                   torch.linalg.norm(evaluation["obj_to_goal_pos"], dim=-1)[0].item()
               )}

@@ -102,6 +102,25 @@ Hybrid box 会按 YCB 元数据中的包围盒高度，为比 YCB 003 矮的物�
 物体碰撞的隐形支撑平面，使物体顶部与桌面上的 YCB 003 对齐。目标点仍使用环境
 原始的随机规则：世界 `x/y` 在 `[-0.1, 0.1]`，`z` 比物体中心高
 `0.15--0.30 m`。物体被支撑面抬高时，目标点会同步抬高以保留这一相对范围。
+物体朝向沿用 generator 执行基准的 YCB 特化规则：ID 6、15、17、21、22、26、
+30、31、32、37、38、43、44 使用世界 z 轴 `-90°`，其余使用 `0°`。
+
+可对同一批物体和 seed 成对比较原始 Panda 二指夹爪 PPO 与 Sharpa hybrid：
+
+```bash
+python -m gripper2dex.scripts.batch_eval_ycb_ppo_vs_sharpa \
+  --obj-id-start 0 --obj-id-end 21 --seeds 7 8 9 \
+  --checkpoint code/gripper2dex/checkpoints/ckpt_676.pt \
+  --generator-checkpoint outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt \
+  --output-root code/gripper2dex/runs/ycb_ppo_vs_sharpa \
+  --continue-on-error
+```
+
+批量脚本对每个 `(obj_id, seed)` 分别启动纯 PPO 与 hybrid，使用相同的物体
+`x/y`、ID 特化 yaw、顶部对齐支撑、目标点、PPO 步数和动作缩放，并校验两份
+结果中的 setting。`batch_summary.json` 汇总两种方法的成功率、绝对提升，以及
+`hybrid-only` / `PPO-only` 的成对结果。可用 `--skip-existing` 断点续跑；额外的
+hybrid 参数放在命令末尾的 `--` 之后。
 
 默认 generator 为 `20260802_121404/best.pt`，分割使用上述 world-z 阈值；如需改用
 学习式分割，可通过 `SEGMENTATION_CKPT=/path/to/best.pt` 启用。contract 强度默认
