@@ -187,13 +187,11 @@ def make_grasping_env(
         FREE_LEAP_ROBOT_UID,
         FREE_SHARPA_ROBOT_UID,
         FREE_SHADOW_ROBOT_UID,
-        FREE_WUJI_ROBOT_UID,
         register_free_allegro_agent,
         register_free_allegro_left_agent,
         register_free_leap_agent,
         register_free_sharpa_agent,
         register_free_shadow_agent,
-        register_free_wuji_agent,
     )
 
     free_hand_registrations = {
@@ -202,7 +200,6 @@ def make_grasping_env(
         FREE_LEAP_ROBOT_UID: register_free_leap_agent,
         FREE_SHARPA_ROBOT_UID: register_free_sharpa_agent,
         FREE_SHADOW_ROBOT_UID: register_free_shadow_agent,
-        FREE_WUJI_ROBOT_UID: register_free_wuji_agent,
     }
     if robot_uids in free_hand_registrations:
         free_hand_registrations[robot_uids]()
@@ -499,14 +496,12 @@ def _dexhand_robot_classes() -> dict[str, object]:
     from task.robots.panda_sharpa_hand_right import PandaSharpaHandRight
     from task.robots.panda_soft_hand_right import PandaSoftHandRight
     from task.robots.panda_soft_hand_right_reduced import PandaSoftHandRightReduced
-    from task.robots.panda_wuji_hand_right import PandaWujiHandRight
 
     return {
         "panda_shadow_hand_right": PandaShadowHandRight,
         "panda_soft_hand_right": PandaSoftHandRight,
         "panda_soft_hand_right_reduced": PandaSoftHandRightReduced,
         "panda_sharpa_hand_right": PandaSharpaHandRight,
-        "panda_wuji_hand_right": PandaWujiHandRight,
         "panda_dual_shadow_hand_trapezoid_base": PandaDualShadowHandTrapezoidBase,
         "panda_dual_sharpa_hand_trapezoid_base": PandaDualSharpaHandTrapezoidBase,
     }

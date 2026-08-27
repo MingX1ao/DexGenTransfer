@@ -5,6 +5,9 @@ import sapien
 import torch
 from gripper2dex.task.robots.panda_gripper_mobile_base import PandaGripperMobileBase
 from gripper2dex.task.robots.panda_impedance import PandaImpedanceDefault
+from gripper2dex.task.robots.panda_sharpa_hand_right_angled import (
+    PandaSharpaHandRightAngled,
+)
 
 from mani_skill import ASSET_DIR
 from mani_skill.agents.registration import REGISTERED_AGENTS
@@ -33,6 +36,8 @@ MOBILE_BASE_GRIPPER_ROBOT_UID = "panda_gripper_mobile_base"
 MOBILE_BASE_ROBOT_UIDS = {
     MOBILE_BASE_GRIPPER_ROBOT_UID,
 }
+SHARPA_ROBOT_UIDS = {"panda_sharpa_hand_right_angled"}
+DEX_HAND_ROBOT_UIDS = SHARPA_ROBOT_UIDS
 FIXED_BASE_ROOT_POSE = sapien.Pose(p=[-0.615, 0.0, 0.0])
 COMPACT_TROLLEY_BASE_POSE = sapien.Pose(p=[-0.76, 0.0, 0.0])
 FULL_TROLLEY_BASE_POSE = sapien.Pose(p=[-0.87, 0.0, 0.0])
@@ -116,8 +121,16 @@ class DexPickSingleYCBEnv(BaseEnv):
 
     _sample_video_link = "https://github.com/haosulab/ManiSkill/raw/main/figures/environment_demos/PickSingleYCB-v1_rt.mp4"
 
-    SUPPORTED_ROBOTS = ["panda", MOBILE_BASE_GRIPPER_ROBOT_UID]
-    agent: Union[Panda, PandaGripperMobileBase]
+    SUPPORTED_ROBOTS = [
+        "panda",
+        MOBILE_BASE_GRIPPER_ROBOT_UID,
+        "panda_sharpa_hand_right_angled",
+    ]
+    agent: Union[
+        Panda,
+        PandaGripperMobileBase,
+        PandaSharpaHandRightAngled,
+    ]
     goal_thresh = 0.025
     hand_init_height = 0.3
 
@@ -138,6 +151,10 @@ class DexPickSingleYCBEnv(BaseEnv):
     MOBILE_BASE_HEAD_CAMERA_TARGET = [-0.20, -0.11, 0.10]
     MOBILE_BASE_EXTERNAL_CAMERA_EYE = [-0.45, 0.30, 0.55]
     MOBILE_BASE_EXTERNAL_CAMERA_TARGET = [-0.22, -0.11, 0.10]
+    HYBRID_OVERVIEW_CAMERA_EYE = [-0.90, 0.95, 1.30]
+    HYBRID_OVERVIEW_CAMERA_TARGET = [-0.10, 0.0, 0.22]
+    MOBILE_BASE_HYBRID_OVERVIEW_CAMERA_EYE = [-1.15, 1.00, 1.40]
+    MOBILE_BASE_HYBRID_OVERVIEW_CAMERA_TARGET = [-0.30, -0.05, 0.22]
 
     def __init__(
         self,
@@ -151,6 +168,11 @@ class DexPickSingleYCBEnv(BaseEnv):
         goal_site_visual_radius=None,
         head_camera_eye=None,
         head_camera_target=None,
+        online_grasp_planning=False,
+        planning_camera_width=640,
+        planning_camera_height=480,
+        planning_side_camera_eye=(0.30, -0.30, 0.40),
+        planning_side_camera_target=(0.0, 0.0, 0.0),
         **kwargs,
     ):
         # Re-aim the third-person cameras for the trolley layout before any
@@ -170,6 +192,11 @@ class DexPickSingleYCBEnv(BaseEnv):
             self.head_camera_eye = list(head_camera_eye)
         if head_camera_target is not None:
             self.head_camera_target = list(head_camera_target)
+        self.online_grasp_planning = bool(online_grasp_planning)
+        self.planning_camera_width = int(planning_camera_width)
+        self.planning_camera_height = int(planning_camera_height)
+        self.planning_side_camera_eye = list(planning_side_camera_eye)
+        self.planning_side_camera_target = list(planning_side_camera_target)
         # Visual size of the goal marker, decoupled from `goal_thresh` (which stays
         # the success tolerance). At the stock radius the marker projects to ~26 px
         # across in a 320x240 front view and the arm occludes most of it, so a
@@ -238,6 +265,47 @@ class DexPickSingleYCBEnv(BaseEnv):
         #   - external_camera ~ RoboTwin observer_camera: high 3/4 (side-back) overview so
         #                       the whole arm + table + object are in frame.
         base_pose = sapien_utils.look_at(eye=self.head_camera_eye, target=self.head_camera_target)
+        if self.online_grasp_planning:
+            # Match execute_generator_grasp.py exactly: two complementary fixed
+            # third-person RGB-D cameras, 640x480 and 40 degree vertical FOV.
+            # Keeping both cameras off the wrist ensures the observation is
+            # captured before any robot motion and is not invalidated by it.
+            side_pose = sapien_utils.look_at(
+                eye=self.planning_side_camera_eye,
+                target=self.planning_side_camera_target,
+            )
+            overview_pose = sapien_utils.look_at(
+                eye=(
+                    self.MOBILE_BASE_HYBRID_OVERVIEW_CAMERA_EYE
+                    if self._is_mobile_base
+                    else self.HYBRID_OVERVIEW_CAMERA_EYE
+                ),
+                target=(
+                    self.MOBILE_BASE_HYBRID_OVERVIEW_CAMERA_TARGET
+                    if self._is_mobile_base
+                    else self.HYBRID_OVERVIEW_CAMERA_TARGET
+                ),
+            )
+            return [
+                CameraConfig(
+                    "base_camera", base_pose,
+                    self.planning_camera_width, self.planning_camera_height,
+                    np.deg2rad(40), 0.01, 100,
+                ),
+                CameraConfig(
+                    "side_camera", side_pose,
+                    self.planning_camera_width, self.planning_camera_height,
+                    np.deg2rad(40), 0.01, 100,
+                ),
+                # Recording only. The hybrid planner explicitly selects the
+                # two cameras above, while this wider high view shows the
+                # complete arm, dexterous hand and workspace in one frame.
+                CameraConfig(
+                    "overview_camera", overview_pose,
+                    self.planning_camera_width, self.planning_camera_height,
+                    np.deg2rad(65), 0.01, 100,
+                ),
+            ]
         external_pose = sapien_utils.look_at(
             eye=getattr(self, "external_camera_eye", [-0.4, 0.35, 0.7]),
             target=getattr(self, "external_camera_target", [0.0, 0.0, 0.05]),
@@ -391,6 +459,22 @@ class DexPickSingleYCBEnv(BaseEnv):
                 )
                 self.agent.reset(qpos)
                 self.agent.robot.set_root_pose(self._robot_base_pose)
+            elif self.robot_uids in DEX_HAND_ROBOT_UIDS:
+                arm_qpos = np.array(
+                    [0.0, 0, 0, -np.pi * 2 / 3, 0, np.pi * 2 / 3, np.pi / 4]
+                )
+                arm_qpos += self._episode_rng.normal(
+                    0, self.robot_init_qpos_noise, len(arm_qpos)
+                )
+                qpos = np.concatenate([arm_qpos, np.zeros(len(self.agent.hand_joint_names))])
+                # Use the zero-like open pose, clipped for joints whose limits
+                # Exclude zero for joints whose limits do not include it.
+                # Resetting outside the URDF limits makes PhysX move the hand
+                # as soon as the first arm-only policy action is simulated.
+                qlimits = self.agent.robot.get_qlimits()[0].cpu().numpy()
+                qpos = np.clip(qpos, qlimits[:, 0], qlimits[:, 1])
+                self.agent.reset(qpos)
+                self.agent.robot.set_root_pose(self._robot_base_pose)
             else:
                 raise NotImplementedError(self.robot_uids)
 
@@ -399,7 +483,15 @@ class DexPickSingleYCBEnv(BaseEnv):
         is_obj_placed = torch.linalg.norm(obj_to_goal_pos, axis=1) <= self.goal_thresh
         is_robot_static = self.agent.is_static(0.2)
 
-        is_grasped = self.agent.is_grasping(self.obj)
+        if self.robot_uids in DEX_HAND_ROBOT_UIDS:
+            tip_positions = torch.stack([link.pose.p for link in self.agent.tip_links], dim=1)
+            tip_distances = torch.linalg.norm(tip_positions - self.obj.pose.p[:, None, :], dim=-1)
+            is_grasped = torch.logical_and(
+                (tip_distances < 0.07).sum(dim=1) >= 2,
+                tip_distances.mean(dim=1) < 0.09,
+            )
+        else:
+            is_grasped = self.agent.is_grasping(self.obj)
         return dict(
             is_grasped=is_grasped,
             obj_to_goal_pos=obj_to_goal_pos,
@@ -431,13 +523,16 @@ class DexPickSingleYCBEnv(BaseEnv):
         reward = reaching_reward.clone()
         reward_terms = {"reaching_reward": reaching_reward}
 
-        gripper_qpos = self.agent.robot.get_qpos()[:, -2:]
-        init_gripper_qpos = torch.tensor(
-            [0.04, 0.04], device=gripper_qpos.device
-        ).expand(gripper_qpos.shape[0], -1)
-        opening_reward = -torch.tanh(3 * tcp_to_obj_dist) * torch.linalg.norm(
-            2.5 * (gripper_qpos - init_gripper_qpos), axis=1
-        )
+        if self.robot_uids in DEX_HAND_ROBOT_UIDS:
+            opening_reward = torch.zeros_like(reaching_reward)
+        else:
+            gripper_qpos = self.agent.robot.get_qpos()[:, -2:]
+            init_gripper_qpos = torch.tensor(
+                [0.04, 0.04], device=gripper_qpos.device
+            ).expand(gripper_qpos.shape[0], -1)
+            opening_reward = -torch.tanh(3 * tcp_to_obj_dist) * torch.linalg.norm(
+                2.5 * (gripper_qpos - init_gripper_qpos), axis=1
+            )
         reward += opening_reward
         reward_terms["opening_reward"] = opening_reward
 
@@ -457,7 +552,7 @@ class DexPickSingleYCBEnv(BaseEnv):
         reward_terms["place_bonus"] = place_bonus
 
         static_reward = 1 - torch.tanh(
-            5 * torch.linalg.norm(self.agent.robot.get_qvel()[..., :-2], axis=1)
+            5 * torch.linalg.norm(self.agent.robot.get_qvel()[..., :7], axis=1)
         )
         static_reward = static_reward * info["is_obj_placed"] * is_grasped
         reward += static_reward

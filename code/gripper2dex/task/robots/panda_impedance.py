@@ -63,7 +63,7 @@ def _apply_gripper_joint_limits(robot):
 
 # Gripper finger contact parameters, aligned with the shared dex-hand baseline:
 # the stock fingertips are silicone-class pads, so they use the same 1.2/1.2
-# pad friction as sharpa/wuji — this keeps task/config/object_materials.py
+# pad friction as sharpa — this keeps task/config/object_materials.py
 # hand-INDEPENDENT (effective mu = (1.2 + mu_obj)/2 for every end-effector).
 # patch_radius drops from the stock 0.1 (a fake 10 cm anti-twist lever that
 # welded grasped objects in place) to real contact-patch scale: the finger pad
@@ -130,4 +130,3 @@ class PandaImpedanceDefault(Panda):
     def _after_init(self):
         super()._after_init()
         _apply_gripper_joint_limits(self.robot)
-

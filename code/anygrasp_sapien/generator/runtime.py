@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import torch
@@ -242,7 +242,21 @@ class GeneratorRuntime:
         return self.retargeter._robot_model
 
     @torch.no_grad()
-    def run(self, scene_points_world: np.ndarray) -> GeneratorRuntimeOutput:
+    def run(
+        self,
+        scene_points_world: np.ndarray,
+        *,
+        segmentation_callback: Callable[[np.ndarray, np.ndarray, np.ndarray], None]
+        | None = None,
+    ) -> GeneratorRuntimeOutput:
+        """Run online grasp generation.
+
+        ``segmentation_callback`` is invoked after object segmentation/resizing
+        and before the generator network is evaluated.  It is intentionally a
+        callback (instead of a post-hoc debug export) so callers can persist the
+        exact object points consumed by the network even when inference or a
+        later refinement stage fails.
+        """
         scene_raw = _validate_points(scene_points_world, "scene_points_world")
         if self.segmentation is None:
             object_raw, segmentation_scores = _segment_points_above_world_z(
@@ -280,6 +294,8 @@ class GeneratorRuntime:
                     segmentation_scores >= float(self.config.segmentation_threshold)
                 )
             )
+        if segmentation_callback is not None:
+            segmentation_callback(scene_raw, object_raw, segmentation_scores)
         object_center = _bbox_center(object_raw)
 
         generator_points = _prepare_backbone_points(

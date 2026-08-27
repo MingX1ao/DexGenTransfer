@@ -32,6 +32,7 @@ fi
 PACKAGE_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 CODE_ROOT=$(cd "${PACKAGE_ROOT}/.." && pwd)
 export PYTHONPATH="${CODE_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-${GPU_ID}}
 export MS_ASSET_DIR=${MS_ASSET_DIR:-/mnt/ceph2/wym/ms_asset}
 export HF_HOME=${HF_HOME:-/mnt/ceph2/wym/hf_cache}
 export MPLCONFIGDIR=${MPLCONFIGDIR:-/tmp/gripper2dex-mpl}
@@ -42,6 +43,10 @@ fi
 
 BOX_DEMOS=${BOX_DEMOS:-/mnt/ceph2/wym/datasets/env_PickSpecificSingleYCB-v1__obj_003}
 STRAWBERRY_DEMOS=${STRAWBERRY_DEMOS:-/mnt/ceph2/wym/datasets/env_MobileBaseGripperPickSpecificSingleYCB-v1__obj_012}
+segmentation_args=()
+if [[ -n "${SEGMENTATION_CKPT:-}" ]]; then
+  segmentation_args=(--segmentation-checkpoint "${SEGMENTATION_CKPT}")
+fi
 
 common=(
   --control-mode pd_joint_pos
@@ -99,8 +104,20 @@ case "${MODE}" in
       --num-eval-envs "${EVAL_ENVS:-1}" --seed 7 \
       --exp-name reeval_strawberry "${common[@]}"
     ;;
+  eval-hybrid-sharpa-box)
+    exec "${PYTHON_BIN}" -u -m gripper2dex.scripts.eval_hybrid_sharpa \
+      --checkpoint "${CKPT:-${PACKAGE_ROOT}/checkpoints/ckpt_676.pt}" \
+      --env-id PickSpecificSingleYCB-v1 --obj-id 3 \
+      --robot-uids panda_sharpa_hand_right_angled \
+      --handoff-distance-m "${HYBRID_HANDOFF_DISTANCE_M:-0.12}" \
+      --tcp-center-lower-m "${HYBRID_TCP_CENTER_LOWER_M:-0.04}" \
+      --generator-checkpoint "${GENERATOR_CKPT:-${CODE_ROOT}/../outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt}" \
+      "${segmentation_args[@]}" \
+      --steps "${HYBRID_STEPS:-300}" --seed "${HYBRID_SEED:-7}" \
+      --output "${HYBRID_OUTPUT:-${PACKAGE_ROOT}/runs/eval_hybrid_sharpa_box/result.json}"
+    ;;
   *)
-    echo "usage: $0 {train-box|train-strawberry|eval-box|eval-strawberry}" >&2
+    echo "usage: $0 {train-box|train-strawberry|eval-box|eval-strawberry|eval-hybrid-sharpa-box}" >&2
     exit 2
     ;;
 esac

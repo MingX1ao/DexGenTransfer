@@ -47,6 +47,55 @@ GPU_ID=7 code/gripper2dex/scripts/ppo.sh eval-strawberry
 GPU_ID=7 CKPT=/path/to/ckpt_1000.pt code/gripper2dex/scripts/ppo.sh eval-box
 ```
 
+## Sharpa hybrid deployment
+
+`eval-hybrid-sharpa-*` 会在每局 reset 后、机械臂开始运动前，通过固定的
+`base_camera + side_camera` 采集当前场景 RGB-D。两路相机均为 640×480、40° FOV；
+深度分别过滤到 `(0, 1.0 m)` 后投影到世界坐标，各采样 4096 点并融合成 8192 点；
+默认按照 `world z > 0.002 m` 去除桌面，再重采样为 2048 个物体点。generator 真正输入的
+是这 2048 个分割后物体点，而不是包含桌面背景的 8192 点。generator 和 semantic-contact refiner 随后在线计算
+本局 Sharpa 手掌位姿和 20 个关节目标，因此不再复用离线 summary 中的固定姿态。
+另外会用 640×480、65° FOV 的高位 `overview_camera` 记录整个机械臂、手和工作区；
+它只生成 `rollout_overview_camera.mp4`，不会进入 generator 或 PPO 的策略输入。
+
+在线规划完成后，原 PPO 的 `45 -> 8` 网络和 checkpoint 保持不变：前 7 维仍是
+Panda 关节增量，第 8 维低于闭合阈值时转入 Sharpa 的 IK 抓取。执行顺序为
+`PPO -> pregrasp IK -> preshape -> grasp IK -> close -> settle -> contract -> PPO`；
+contract 后保持 22 个 Sharpa 关节目标，只将机械臂控制权交还给 PPO。
+在首次 handoff 触发前，脚本会将 Sharpa 的 22 个关节锁定在 reset 姿态；这是显式的
+状态机约束，避免低扭矩手指因机械臂运动或物体接触被反驱，看起来像是受到了夹爪
+策略控制。触发所在的仿真步仍保持锁定，从下一步 `IK_PREGRASP` 起才允许 Sharpa
+控制器改变手指。`result.json` 的 `pre_handoff_hand_lock` 会记录锁定前的最大物理漂移
+和锁定后的最大误差，便于回归检查。
+hybrid 入口现在使用几何距离触发接管：计算虚拟 Panda TCP 到在线分割物体 AABB
+的最短距离，默认小于等于 `0.12 m` 且连续满足 3 步时切换到 Sharpa。夹爪第 8 维
+仍会记录在日志中，但不再参与触发条件。可通过 `HYBRID_HANDOFF_DISTANCE_M` 调整
+距离阈值。
+`--steps` 只计 PPO 步数，Sharpa 的 IK/闭合/contract 步数会自动加入 episode budget，
+因此接管不会挤占原策略的 300 步部署时长。
+
+```bash
+code/gripper2dex/scripts/ppo.sh eval-hybrid-sharpa-box
+code/gripper2dex/scripts/ppo.sh eval-hybrid-sharpa-strawberry
+```
+
+默认 generator 为 `20260802_121404/best.pt`，分割使用上述 world-z 阈值；如需改用
+学习式分割，可通过 `SEGMENTATION_CKPT=/path/to/best.pt` 启用。contract 强度默认
+`0.3`，也可用 `--contract-fraction` 显式覆盖。Sharpa 使用带 90 度 L 型接口的
+`panda_sharpa_hand_right_angled` 资产；虚拟 TCP 默认下移 `0.04 m`，使实际手在
+pregrasp 和 grasp IK 中整体抬高 `0.04 m`。可通过
+`HYBRID_TCP_CENTER_LOWER_M=0.03` 调整，设为 `0` 可关闭补偿。
+结果目录除 `result.json` 外还会写出：
+
+- `rollout_base_camera.mp4`、`rollout_side_camera.mp4`、`rollout_overview_camera.mp4`：从初始观察到 episode 结束的全程视频；
+- `generator_input_object_points_world.ply`：实际输入 generator 的 2048 个分割后物体点；
+- `scene_points_world.ply`：分割前、仅用于感知诊断的 8192 点融合场景点云；
+- `mano_prior_world.ply`：generator 推理出的 MANO mesh；
+- `refined_hand_world.ply`：semantic refinement 后的 Sharpa hand mesh。
+
+上述三个 PLY 均使用 RoboDex world z-up 坐标系。目录还保留分相机深度过滤点云、
+物体分割点云、semantic-contact 标签和初始 retarget Sharpa mesh，便于排查感知与抓取规划。
+
 默认 `EVAL_ENVS=1`，用于生成易读的单视角视频。CPU PhysX 不支持同一进程内的并行
 环境，因此在当前默认 backend 下只能覆盖输出目录：
 

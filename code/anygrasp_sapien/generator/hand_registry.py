@@ -15,10 +15,6 @@ from grasp_generator.retargeting.shadow import (
     create_shadow_hand_right_spec,
     shadow_hand_right_global_orient_from_mano,
 )
-from grasp_generator.retargeting.wuji import (
-    create_wuji_hand_right_spec,
-    wuji_hand_right_global_orient_from_mano,
-)
 from grasp_generator.retargeting.allegro import create_allegro_hand_right_spec
 from grasp_generator.retargeting.leap import (
     create_leap_hand_right_spec,
@@ -69,18 +65,6 @@ def _sharpa_orient_seed(mano_orient_frame: np.ndarray) -> np.ndarray:
     )
 
 
-def _wuji_spec(hand_assets_root: Path) -> RobotHandSpec:
-    hand_assets_root = Path(hand_assets_root)
-    data_root = hand_assets_root.parent.parent
-    return create_wuji_hand_right_spec(
-        robodex_root=data_root / "githubRepo" / "RoboDex",
-    )
-
-
-def _wuji_orient_seed(mano_orient_frame: np.ndarray) -> np.ndarray:
-    return wuji_hand_right_global_orient_from_mano(mano_orient_frame)
-
-
 def _shadow_spec(hand_assets_root: Path) -> RobotHandSpec:
     return create_shadow_hand_right_spec(
         hand_root=Path(hand_assets_root) / "shadow_hand",
@@ -123,14 +107,6 @@ _HAND_ADAPTERS: dict[str, HandAdapter] = {
         default_policy_camera="right_wrist_camera",
         spec_factory=_sharpa_spec,
         orient_seed_from_mano_frame=_sharpa_orient_seed,
-    ),
-    "wuji_hand_right": HandAdapter(
-        hand_type="wuji_hand_right",
-        robodex_robot_uid="panda_wuji_hand_right",
-        robodex_free_hand_uid="anygrasp_wuji_hand_free",
-        default_policy_camera="side_camera",
-        spec_factory=_wuji_spec,
-        orient_seed_from_mano_frame=_wuji_orient_seed,
     ),
     "allegro_hand_right": HandAdapter(
         hand_type="allegro_hand_right",
