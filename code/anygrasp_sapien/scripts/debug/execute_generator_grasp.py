@@ -59,7 +59,7 @@ DEFAULT_SEMANTIC_REFINEMENT = SemanticContactRefinementConfig()
 # YCB objects that need a non-default presentation for reliable grasp execution.
 # In the z-up world frame, clockwise yaw is negative when viewed from above.
 YCB_CLOCKWISE_90_IDS = frozenset(
-    {6, 15, 17, 21, 22, 26, 30, 31, 32, 37, 38, 43, 44}
+    {6, 9, 10, 15, 17, 21, 22, 26, 30, 31, 32, 37, 38, 43, 44}
 )
 YCB_SUSPENDED_SUPPORT_IDS = frozenset(
     {

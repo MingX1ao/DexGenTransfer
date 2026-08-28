@@ -110,7 +110,7 @@ case "${MODE}" in
       --env-id PickSpecificSingleYCB-v1 --ids "${IDS:-3}" \
       --robot-uids panda_sharpa_hand_right_angled \
       --handoff-distance-m "${HYBRID_HANDOFF_DISTANCE_M:-0.12}" \
-      --tcp-center-lower-m "${HYBRID_TCP_CENTER_LOWER_M:-0.04}" \
+      --tcp-center-lower-m "${HYBRID_TCP_CENTER_LOWER_M:-0.00}" \
       --ppo-arm-action-scale "${HYBRID_PPO_ARM_ACTION_SCALE:-0.5}" \
       --generator-checkpoint "${GENERATOR_CKPT:-${CODE_ROOT}/../outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt}" \
       "${segmentation_args[@]}" \

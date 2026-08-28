@@ -147,7 +147,7 @@ def _args():
     p.add_argument(
         "--tcp-center-lower-m",
         type=float,
-        default=0.04,
+        default=0.00,
         help=(
             "Lower the virtual TCP center in world z by this distance. "
             "Equivalently, the physical dex hand is raised by this distance "
