@@ -20,6 +20,10 @@ from grasp_generator.retargeting.leap import (
     create_leap_hand_right_spec,
     leap_hand_right_global_orient_from_mano,
 )
+from grasp_generator.retargeting.wuji_hand2 import (
+    create_wuji_hand2_beta1_right_spec,
+    wuji_hand2_beta1_right_global_orient_from_mano,
+)
 
 
 RobotHandSpecFactory = Callable[[Path], RobotHandSpec]
@@ -91,7 +95,25 @@ def _leap_orient_seed(mano_orient_frame: np.ndarray) -> np.ndarray:
     return leap_hand_right_global_orient_from_mano(mano_orient_frame)
 
 
+def _wuji_hand2_beta1_spec(hand_assets_root: Path) -> RobotHandSpec:
+    return create_wuji_hand2_beta1_right_spec(
+        hand_root=Path(hand_assets_root) / "Wuji_hand2",
+    )
+
+
+def _wuji_hand2_beta1_orient_seed(mano_orient_frame: np.ndarray) -> np.ndarray:
+    return wuji_hand2_beta1_right_global_orient_from_mano(mano_orient_frame)
+
+
 _HAND_ADAPTERS: dict[str, HandAdapter] = {
+    "wuji_hand2_beta1_right": HandAdapter(
+        hand_type="wuji_hand2_beta1_right",
+        robodex_robot_uid="wuji_hand2_beta1_right",
+        robodex_free_hand_uid="anygrasp_wuji_hand2_beta1_free",
+        default_policy_camera="side_camera",
+        spec_factory=_wuji_hand2_beta1_spec,
+        orient_seed_from_mano_frame=_wuji_hand2_beta1_orient_seed,
+    ),
     "shadow_hand_right": HandAdapter(
         hand_type="shadow_hand_right",
         robodex_robot_uid="panda_shadow_hand_right",

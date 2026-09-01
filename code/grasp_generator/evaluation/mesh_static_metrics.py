@@ -25,6 +25,18 @@ from grasp_generator.retargeting.mano_model import (
 )
 
 
+_INNER_SURFACE_HANDS = frozenset(
+    {
+        "right_sharpa_wave",
+        "right_wuji_hand",
+        "right_wuji_hand2_beta1",
+        "right_shadow_hand",
+        "right_allegro_hand",
+        "right_leap_hand",
+    }
+)
+
+
 @dataclass(frozen=True)
 class MeshStaticEvaluationConfig:
     surface_samples_per_geometry: int = 256
@@ -83,8 +95,7 @@ class MeshStaticEvaluator:
                 ),
                 inner_max_angle_deg=float(config.finger_inner_max_angle_deg),
             )
-            if robot_spec.name
-            in ("right_sharpa_wave", "right_wuji_hand", "right_shadow_hand", "right_allegro_hand", "right_leap_hand")
+            if robot_spec.name in _INNER_SURFACE_HANDS
             else None
         )
 

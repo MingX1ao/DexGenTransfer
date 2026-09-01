@@ -106,7 +106,7 @@ def _args():
     p.add_argument("--world-z-segmentation-min-m", type=float, default=0.002)
     p.add_argument("--source-max-depth-m", type=float, default=1.0)
     p.add_argument("--video-fps", type=int, default=20)
-    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--seed", type=int, default=10)
     p.add_argument(
         "--steps",
         type=int,
@@ -125,7 +125,7 @@ def _args():
     p.add_argument(
         "--handoff-distance-m",
         type=float,
-        default=0.12,
+        default=0.06,
         help="Start Sharpa handoff when virtual TCP-to-object-AABB distance is at or below this value.",
     )
     p.add_argument("--close-debounce", type=int, default=3)
@@ -136,14 +136,14 @@ def _args():
     p.add_argument(
         "--contract-fraction",
         type=float,
-        default=0.3,
+        default=0.2,
         help=(
             "Fraction toward closed joint limits after the generator target. "
             "The online dex-hand target is moved this fraction farther toward the "
             "closed joint limits."
         ),
     )
-    p.add_argument("--pregrasp-distance", type=float, default=0.12)
+    p.add_argument("--pregrasp-distance", type=float, default=0.06)
     p.add_argument(
         "--tcp-center-lower-m",
         type=float,
@@ -561,7 +561,7 @@ def _panda_finger_target(normalized_action: float) -> float:
 def _phase_budget(args) -> int:
     return (
         2 * max(int(args.ik_steps), 0)
-        + 2 * max(int(args.close_steps), 0)
+        + max(int(args.close_steps), 0)
         + max(int(args.settle_steps), 0)
         + max(int(args.contract_steps), 0)
     )
@@ -1018,7 +1018,7 @@ def main():
                 )
                 planning_info["used_pregrasp_distance_m"] = used_pregrasp_distance
                 enter("IK_PREGRASP", step)
-        elif phase in {"IK_PREGRASP", "PRESHAPE", "IK_GRASP", "CLOSE", "SETTLE", "CONTRACT"}:
+        elif phase in {"IK_PREGRASP", "IK_GRASP", "CLOSE", "SETTLE", "CONTRACT"}:
             if phase == "IK_PREGRASP":
                 alpha = (phase_step + 1) / max(args.ik_steps, 1)
                 arm = phase_arm_start + np.float32(alpha) * (pregrasp_ik - phase_arm_start)
@@ -1026,24 +1026,18 @@ def main():
                 action = _compose_action(contract, arm, current_hand)
                 phase_step += 1
                 if phase_step >= args.ik_steps:
-                    enter("PRESHAPE", step)
-            elif phase == "PRESHAPE":
-                alpha = (phase_step + 1) / max(args.close_steps, 1) * 0.5
-                current_hand = initial_hand + alpha * (hand_target - initial_hand)
-                action = _compose_action(contract, _current_arm(raw_env), current_hand)
-                phase_step += 1
-                if phase_step >= args.close_steps:
                     phase_arm_start = _current_arm(raw_env)
                     enter("IK_GRASP", step)
             elif phase == "IK_GRASP":
                 alpha = (phase_step + 1) / max(args.ik_steps, 1)
                 arm = phase_arm_start + np.float32(alpha) * (grasp_ik - phase_arm_start)
+                current_hand = initial_hand.copy()
                 action = _compose_action(contract, arm, current_hand)
                 phase_step += 1
                 if phase_step >= args.ik_steps:
                     enter("CLOSE", step)
             elif phase == "CLOSE":
-                alpha = 0.5 + 0.5 * (phase_step + 1) / max(args.close_steps, 1)
+                alpha = (phase_step + 1) / max(args.close_steps, 1)
                 current_hand = initial_hand + alpha * (hand_target - initial_hand)
                 action = _compose_action(contract, _current_arm(raw_env), current_hand)
                 phase_step += 1

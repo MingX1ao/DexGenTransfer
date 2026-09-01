@@ -60,7 +60,9 @@ GPU_ID=7 CKPT=/path/to/ckpt_1000.pt code/gripper2dex/scripts/ppo.sh eval-box
 
 在线规划完成后，原 PPO 的 `45 -> 8` 网络和 checkpoint 保持不变：前 7 维仍是
 Panda 关节增量，第 8 维低于闭合阈值时转入 Sharpa 的 IK 抓取。执行顺序为
-`PPO -> pregrasp IK -> preshape -> grasp IK -> close -> settle -> contract -> PPO`；
+`PPO -> pregrasp IK -> grasp IK -> close -> settle -> contract -> PPO`。在 pregrasp 和
+grasp IK 阶段手指始终保持 reset 时的张开姿态，手掌到达最终抓取位后才开始弯向
+在线生成的关节目标；
 contract 后保持 22 个 Sharpa 关节目标，只将机械臂控制权交还给 PPO。
 在首次 handoff 触发前，脚本会将 Sharpa 的 22 个关节锁定在 reset 姿态；这是显式的
 状态机约束，避免低扭矩手指因机械臂运动或物体接触被反驱，看起来像是受到了夹爪

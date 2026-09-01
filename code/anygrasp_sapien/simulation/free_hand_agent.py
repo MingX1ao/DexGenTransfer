@@ -10,9 +10,18 @@ import torch
 FREE_SHARPA_ROBOT_UID = "anygrasp_sharpa_hand_free"
 FREE_SHADOW_ROBOT_UID = "anygrasp_shadow_hand_free"
 FREE_WUJI_ROBOT_UID = "anygrasp_wuji_hand_free"
+FREE_WUJI_HAND2_BETA1_ROBOT_UID = "anygrasp_wuji_hand2_beta1_free"
 FREE_ALLEGRO_ROBOT_UID = "anygrasp_allegro_hand_free"
 FREE_ALLEGRO_LEFT_ROBOT_UID = "anygrasp_allegro_hand_left_free"
 FREE_LEAP_ROBOT_UID = "anygrasp_leap_hand_free"
+
+_WUJI_HAND2_BETA1_FINGER_STEMS = {
+    "thumb": "thumb",
+    "index": "index_finger",
+    "middle": "middle_finger",
+    "ring": "ring_finger",
+    "pinky": "pinky",
+}
 
 _FREE_MOUNT_URDF_TEMPLATE = """
 <mount>
@@ -676,3 +685,123 @@ def register_free_wuji_agent() -> str:
             return []
 
     return FREE_WUJI_ROBOT_UID
+
+
+def register_free_wuji_hand2_beta1_agent() -> str:
+    """Register the standalone right Wuji Hand 2 Beta 1 with a free root."""
+    import sapien
+
+    from mani_skill.agents.base_agent import BaseAgent, Keyframe
+    from mani_skill.agents.controllers import PDJointPosControllerConfig
+    from mani_skill.agents.registration import REGISTERED_AGENTS, register_agent
+
+    if FREE_WUJI_HAND2_BETA1_ROBOT_UID in REGISTERED_AGENTS:
+        return FREE_WUJI_HAND2_BETA1_ROBOT_UID
+
+    @register_agent()
+    class AnyGraspWujiHand2Beta1Free(BaseAgent):
+        uid = FREE_WUJI_HAND2_BETA1_ROBOT_UID
+        free_root_joint_names = [
+            "free_root_tx", "free_root_ty", "free_root_tz",
+            "free_root_rx", "free_root_ry", "free_root_rz",
+        ]
+        hand_joint_names = [
+            "r_thumb_cmc_flex", "r_thumb_cmc_abd", "r_thumb_mcp", "r_thumb_ip",
+            "r_index_finger_mcp_flex", "r_index_finger_mcp_abd",
+            "r_index_finger_pip", "r_index_finger_dip",
+            "r_middle_finger_mcp_flex", "r_middle_finger_mcp_abd",
+            "r_middle_finger_pip", "r_middle_finger_dip",
+            "r_ring_finger_mcp_flex", "r_ring_finger_mcp_abd",
+            "r_ring_finger_pip", "r_ring_finger_dip",
+            "r_pinky_mcp_flex", "r_pinky_mcp_abd", "r_pinky_pip", "r_pinky_dip",
+        ]
+        hand_root_link_name = "r_wrist"
+        finger_names = ("thumb", "index", "middle", "ring", "pinky")
+        finger_contact_link_map = {
+            f"r_{stem}_{suffix}": finger
+            for finger, stem in _WUJI_HAND2_BETA1_FINGER_STEMS.items()
+            for suffix in ("proximal_abd", "middle", "distal")
+        }
+        tip_link_names = [
+            f"r_{stem}_tip" for stem in _WUJI_HAND2_BETA1_FINGER_STEMS.values()
+        ]
+        urdf_config = {
+            "_materials": {
+                "fingertip": dict(
+                    static_friction=1.2,
+                    dynamic_friction=1.2,
+                    restitution=0.0,
+                )
+            },
+            "link": {
+                name: dict(
+                    material="fingertip",
+                    patch_radius=0.005,
+                    min_patch_radius=0.002,
+                )
+                for name in (
+                    f"r_{stem}_distal"
+                    for stem in _WUJI_HAND2_BETA1_FINGER_STEMS.values()
+                )
+            },
+        }
+        _source_urdf = (
+            Path(__file__).resolve().parents[3]
+            / "data" / "HandsAndObejects" / "hands" / "Wuji_hand2"
+            / "hand2_beta1" / "body" / "urdf" / "right.urdf"
+        )
+        urdf_path = _physical_free_hand_urdf(
+            _source_urdf,
+            source_root_link=hand_root_link_name,
+            output_name="right_physical_root.urdf",
+        )
+        fix_root_link = True
+        keyframes = {
+            "rest": Keyframe(
+                pose=sapien.Pose(),
+                qpos=np.zeros(len(free_root_joint_names) + len(hand_joint_names)),
+            )
+        }
+
+        @property
+        def _controller_configs(self):
+            root_stiffness = [1.0e4] * 3 + [5.0e3] * 3
+            root_damping = [200.0] * 3 + [100.0] * 3
+            root_force_limit = [1000.0] * 3 + [500.0] * 3
+            hand_stiffness = [4.0e2] * len(self.hand_joint_names)
+            hand_damping = [1.0e1] * len(self.hand_joint_names)
+            hand_force_limit = [
+                0.6, 0.6, 0.3, 0.3,
+                2.0, 0.2, 0.3, 0.3,
+                2.0, 0.2, 0.3, 0.3,
+                2.0, 0.2, 0.3, 0.3,
+                2.0, 0.2, 0.3, 0.3,
+            ]
+            return {
+                "pd_joint_pos": PDJointPosControllerConfig(
+                    self.free_root_joint_names + self.hand_joint_names,
+                    lower=None,
+                    upper=None,
+                    stiffness=root_stiffness + hand_stiffness,
+                    damping=root_damping + hand_damping,
+                    force_limit=root_force_limit + hand_force_limit,
+                    normalize_action=False,
+                )
+            }
+
+        def _after_init(self):
+            super()._after_init()
+            links = {link.name: link for link in self.robot.get_links()}
+            self.hand_root_link = links[self.hand_root_link_name]
+            self.control_root_link = links["free_hand_mount_rz"]
+            self.tip_links = [links[name] for name in self.tip_link_names]
+            self.tcp = self.hand_root_link
+
+        def is_static(self, threshold: float = 0.2):
+            return torch.max(torch.abs(self.robot.get_qvel()), dim=1).values <= threshold
+
+        @property
+        def _sensor_configs(self):
+            return []
+
+    return FREE_WUJI_HAND2_BETA1_ROBOT_UID

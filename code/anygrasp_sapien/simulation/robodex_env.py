@@ -187,11 +187,13 @@ def make_grasping_env(
         FREE_LEAP_ROBOT_UID,
         FREE_SHARPA_ROBOT_UID,
         FREE_SHADOW_ROBOT_UID,
+        FREE_WUJI_HAND2_BETA1_ROBOT_UID,
         register_free_allegro_agent,
         register_free_allegro_left_agent,
         register_free_leap_agent,
         register_free_sharpa_agent,
         register_free_shadow_agent,
+        register_free_wuji_hand2_beta1_agent,
     )
 
     free_hand_registrations = {
@@ -200,6 +202,7 @@ def make_grasping_env(
         FREE_LEAP_ROBOT_UID: register_free_leap_agent,
         FREE_SHARPA_ROBOT_UID: register_free_sharpa_agent,
         FREE_SHADOW_ROBOT_UID: register_free_shadow_agent,
+        FREE_WUJI_HAND2_BETA1_ROBOT_UID: register_free_wuji_hand2_beta1_agent,
     }
     if robot_uids in free_hand_registrations:
         free_hand_registrations[robot_uids]()
