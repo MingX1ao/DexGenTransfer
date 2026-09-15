@@ -292,6 +292,9 @@ class UrdfVisualMeshExporter:
                 if isinstance(mesh, trimesh.Scene):
                     mesh = mesh.dump(concatenate=True)
                 vertices = np.asarray(mesh.vertices, dtype=np.float32)
+                colors = None
+                if hasattr(mesh.visual, "vertex_colors") and len(mesh.visual.vertex_colors) == len(vertices):
+                    colors = np.asarray(mesh.visual.vertex_colors[:, :3], dtype=np.uint8)
                 scale_text = mesh_element.attrib.get("scale")
                 if scale_text:
                     scale = parse_vector(scale_text, size=3)
@@ -302,6 +305,7 @@ class UrdfVisualMeshExporter:
                         vertices=vertices,
                         faces=np.asarray(mesh.faces, dtype=np.int64),
                         origin=origin_matrix(visual_element.find("origin")),
+                        colors=colors,
                     )
                 )
         return visuals
@@ -313,6 +317,7 @@ class UrdfVisualMesh:
     vertices: np.ndarray
     faces: np.ndarray
     origin: np.ndarray
+    colors: np.ndarray | None = None
 
 
 def joints_in_chain_order(

@@ -361,6 +361,25 @@ PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
 
 Omit `--contact-checkpoint` and `--hand-type` for MANO-only prediction export.
 
+Run prior inference directly on a PLY object point cloud (coordinates must be in
+meters):
+
+```bash
+PYTHONPATH=code /data/home/wjh/miniforge3/envs/grasp-generator/bin/python \
+  -m grasp_generator.scripts.export_grasp_generator_predictions_from_ply \
+  path/to/object_points.ply \
+  --checkpoint outputs/grasp_generator/train_grasp_generator_packed/<run_id>/best.pt \
+  --mano-asset-root data/HandsAndObejects/mano \
+  --output-dir outputs/grasp_generator/ply_prediction \
+  --device cuda:0 \
+  --overwrite
+```
+
+The standalone PLY input has no ground-truth grasp or full point cloud, so this
+entry point exports the prior MANO prediction but not the dataset exporter's GT,
+posterior, contact-error, or metric files. Pass `--hand-type` to additionally
+export a retargeted robot hand.
+
 ## GT Contact Refinement Sweep
 
 Use this exporter to compare semantic finger-contact and force-closure

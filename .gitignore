@@ -43,11 +43,13 @@ configs/
 # some docs
 evaluation plan.md
 writing outline.md
+writing outline eng.md
 related_work_references.md
 docs/
 bps_torch/
 real_exp_plan.md
 related works/
+root.tex
 
 # asserts
 code/gripper2dex/task/assets
