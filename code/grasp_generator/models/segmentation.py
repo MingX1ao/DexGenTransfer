@@ -1,3 +1,7 @@
+"""Frozen segmentation inference and object-point resampling.
+
+Optional pretrained segmentation weights are supplied externally.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -18,7 +22,7 @@ class PointSegmentationOutput:
 
 
 class PointNetPlusPlusSegmentation(nn.Module):
-    """PointNet++ object/table segmentation baseline for visible scene points."""
+    """PointNet++ object/table segmentation for visible scene points."""
 
     def __init__(
         self,

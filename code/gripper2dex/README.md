@@ -162,8 +162,7 @@ GPU_ID=7 code/gripper2dex/scripts/ppo.sh train-strawberry
 长训练建议由调用方自行使用 `setsid/nohup` 和日志重定向。输出默认位于
 `code/gripper2dex/runs/<exp_name>`；可用 `ROBODEX_RUNS_ROOT` 改写。
 
-当前机器的 GPU PhysX 会在 SAPIEN 环境构造时以 `Bus error` 终止，这也是
-`code/anygrasp_sapien` 的已验证 PPO 启动器默认使用 `physx_cpu` 的原因。脚本因此默认：
+脚本默认使用 CPU PhysX，适用于尚未验证 GPU PhysX 的运行环境：
 
 - `SIM_BACKEND=physx_cpu`
 - `TRAIN_ENVS=1`、`TRAIN_EVAL_ENVS=1`、`EVAL_ENVS=1`

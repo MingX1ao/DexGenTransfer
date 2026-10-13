@@ -29,11 +29,10 @@ class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
         max_samples: int | None = None,
         split: str | None = None,
         include_metadata: bool = False,
-        include_debug_fields: bool = False,
+        include_geometry_fields: bool = False,
         include_contact_fields: bool = False,
         include_semantic_fields: bool = False,
         segmentation_cache_root: str | Path | None = None,
-        segmentation_only: bool = False,
     ) -> None:
         self.dataset_root = Path(dataset_root)
         self.metadata = _read_json(self.dataset_root / "dataset.json")
@@ -54,10 +53,9 @@ class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
         )
         self.split = _normalize_split(split)
         self.include_metadata = bool(include_metadata)
-        self.include_debug_fields = bool(include_debug_fields)
+        self.include_geometry_fields = bool(include_geometry_fields)
         self.include_contact_fields = bool(include_contact_fields)
         self.include_semantic_fields = bool(include_semantic_fields)
-        self.segmentation_only = bool(segmentation_only)
         self.segmentation_cache_root = (
             Path(segmentation_cache_root) if segmentation_cache_root is not None else None
         )
@@ -87,19 +85,6 @@ class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
         shard_id, row_index = self._indices[index]
         arrays = self._arrays(shard_id)
         scene_world = _tensor(arrays[f"partial_points_{self.view}_world"][row_index])
-        if self.segmentation_only:
-            return {
-                "dataset_index": index,
-                "partial_points": scene_world,
-                "partial_points_world": scene_world,
-                "point_semantic": torch.as_tensor(
-                    np.array(
-                        arrays[f"point_semantic_{self.view}"][row_index], copy=True
-                    ),
-                    dtype=torch.long,
-                ),
-                "split_id": int(arrays["split_id"][row_index]),
-            }
         object_world = _tensor(arrays[f"object_partial_points_{self.view}_world"][row_index])
         full_world = _tensor(arrays["full_points_world"][row_index])
         wrist_world = _tensor(arrays["wrist_translation_world"][row_index])
@@ -171,8 +156,8 @@ class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
                 np.array(arrays[f"point_semantic_{self.view}"][row_index], copy=True),
                 dtype=torch.long,
             )
-        if self.include_debug_fields:
-            debug_fields = {
+        if self.include_geometry_fields:
+            geometry_fields = {
                 "partial_points_raw": scene_world,
                 "full_points_raw": full_world,
                 "wrist_translation_raw": wrist_world,
@@ -191,10 +176,10 @@ class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
                 else "world_T_top_camera"
             )
             if camera_key in arrays:
-                debug_fields["view_origin_world"] = _tensor(
+                geometry_fields["view_origin_world"] = _tensor(
                     arrays[camera_key][row_index, :3, 3]
                 )
-            sample.update(debug_fields)
+            sample.update(geometry_fields)
         if self.include_metadata:
             row = self._metadata_rows(shard_id)[row_index]
             sample["object_code"] = _object_identifier(row)
@@ -222,20 +207,9 @@ class RoboDexWorldRolloutDataset(Dataset[dict[str, Any]]):
     def _arrays(self, shard_id: int) -> dict[str, np.ndarray]:
         if shard_id not in self._shard_arrays:
             root = self.dataset_root / "shards" / f"shard_{shard_id:03d}" / "arrays"
-            if self.segmentation_only:
-                keys = (
-                    f"partial_points_{self.view}_world",
-                    f"point_semantic_{self.view}",
-                    "split_id",
-                    "static_data_valid",
-                )
-                self._shard_arrays[shard_id] = {
-                    key: np.load(root / f"{key}.npy", mmap_mode="r") for key in keys
-                }
-            else:
-                self._shard_arrays[shard_id] = {
-                    path.stem: np.load(path, mmap_mode="r") for path in root.glob("*.npy")
-                }
+            self._shard_arrays[shard_id] = {
+                path.stem: np.load(path, mmap_mode="r") for path in root.glob("*.npy")
+            }
         return self._shard_arrays[shard_id]
 
     def _metadata_rows(self, shard_id: int) -> list[dict[str, Any]]:

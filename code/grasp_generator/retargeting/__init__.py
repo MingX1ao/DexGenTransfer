@@ -12,12 +12,12 @@ from .robot_hand_model import (
     RobotHandModel,
     RobotHandSpec,
 )
-from .robot_hand_debug_export import (
-    RobotHandDebugExporter,
-    RobotHandDebugSpec,
+from .robot_hand_export import (
+    RobotHandExporter,
+    RobotHandExportSpec,
     RobotHandPrediction,
-    create_robot_hand_debug_exporter,
-    supported_robot_hand_debug_types,
+    create_robot_hand_exporter,
+    supported_robot_hand_export_types,
 )
 from .sharpa import create_sharpa_wave_right_spec
 from .shadow import create_shadow_hand_right_spec
@@ -30,15 +30,15 @@ __all__ = [
     "ManoToRobotRetargetConfig",
     "ManoToRobotRetargetResult",
     "ManoToRobotRetargeter",
-    "RobotHandDebugExporter",
-    "RobotHandDebugSpec",
+    "RobotHandExporter",
+    "RobotHandExportSpec",
     "RobotHandLandmarkFitConfig",
     "RobotHandLandmarkFitResult",
     "RobotHandLandmarkFitter",
     "RobotHandModel",
     "RobotHandPrediction",
     "RobotHandSpec",
-    "create_robot_hand_debug_exporter",
+    "create_robot_hand_exporter",
     "create_sharpa_wave_right_spec",
     "create_shadow_hand_right_spec",
     "create_wuji_hand_right_spec",
@@ -46,5 +46,5 @@ __all__ = [
     "create_allegro_hand_right_spec",
     "create_allegro_hand_left_spec",
     "create_leap_hand_right_spec",
-    "supported_robot_hand_debug_types",
+    "supported_robot_hand_export_types",
 ]

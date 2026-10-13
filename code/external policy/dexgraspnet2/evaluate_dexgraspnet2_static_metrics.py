@@ -14,7 +14,7 @@ CODE_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(CODE_ROOT / "grasp_generator/scripts/eval"))
 sys.path.insert(0, str(CODE_ROOT))
 
-from anygrasp_sapien.generator.hand_registry import get_hand_adapter
+from sapien_env.retargeting.hand_registry import get_hand_adapter
 from dexgraspnet2_adapter import leap_pose_to_robot, run_dexgraspnet2
 from evaluate_static_metrics_datasets import (
     DATASETS,
@@ -29,7 +29,7 @@ from evaluate_static_metrics_datasets import (
 )
 from grasp_generator.datasets.ply import write_colored_mesh_ply, write_point_cloud_ply
 from grasp_generator.evaluation import MeshStaticEvaluationConfig, MeshStaticEvaluator
-from grasp_generator.retargeting.robot_hand_debug_export import UrdfVisualMeshExporter
+from grasp_generator.retargeting.robot_hand_export import UrdfVisualMeshExporter
 
 
 def build_parser() -> argparse.ArgumentParser:

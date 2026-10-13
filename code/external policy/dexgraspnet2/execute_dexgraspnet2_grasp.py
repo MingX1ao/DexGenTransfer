@@ -13,21 +13,21 @@ from scipy.spatial.transform import Rotation
 CODE_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(CODE_ROOT))
 
-from anygrasp_sapien.control.free_hand_execute import FreeHandExecutionConfig
-from anygrasp_sapien.debug.export import save_rgbd_images, write_json
-from anygrasp_sapien.debug.video import save_mp4
-from anygrasp_sapien.perception.rgbd import copy_rgbd_frame, extract_base_camera_rgbd
-from anygrasp_sapien.generator.hand_registry import get_hand_adapter
-from anygrasp_sapien.scripts.debug.execute_generator_grasp import (
+from sapien_env.control.free_hand_execute import FreeHandExecutionConfig
+from sapien_env.io.export import save_rgbd_images, write_json
+from sapien_env.io.video import save_mp4
+from sapien_env.perception.rgbd import copy_rgbd_frame, extract_base_camera_rgbd
+from sapien_env.retargeting.hand_registry import get_hand_adapter
+from sapien_env.scripts.execute_generator_grasp import (
     _execute_refined_free_hand_grasp,
     _set_object_planar_pose,
     _ycb_object_specialization,
 )
-from anygrasp_sapien.simulation.robodex_env import add_robodex_to_path, make_grasping_env
+from sapien_env.simulation.robodex_env import add_robodex_to_path, make_grasping_env
 from dexgraspnet2_adapter import leap_pose_to_robot, run_dexgraspnet2
 from evaluate_dexgraspnet2_static_metrics import _build_policy_observation
 from grasp_generator.datasets.ply import write_colored_mesh_ply, write_point_cloud_ply
-from grasp_generator.retargeting.robot_hand_debug_export import UrdfVisualMeshExporter
+from grasp_generator.retargeting.robot_hand_export import UrdfVisualMeshExporter
 from grasp_generator.retargeting.robot_hand_model import RobotHandModel
 
 

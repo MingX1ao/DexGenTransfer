@@ -22,11 +22,11 @@ EVAL_ROOT = CODE_ROOT / "grasp_generator" / "scripts" / "eval"
 if str(EVAL_ROOT) not in sys.path:
     sys.path.insert(0, str(EVAL_ROOT))
 
-from anygrasp_sapien.generator.hand_registry import get_hand_adapter
+from sapien_env.retargeting.hand_registry import get_hand_adapter
 from dexdiffuser_adapter import allegro_grasp_to_robot, run_dexdiffuser
 from grasp_generator.datasets.ply import write_colored_mesh_ply
 from grasp_generator.evaluation import MeshStaticEvaluationConfig, MeshStaticEvaluator
-from grasp_generator.retargeting.robot_hand_debug_export import UrdfVisualMeshExporter
+from grasp_generator.retargeting.robot_hand_export import UrdfVisualMeshExporter
 from evaluate_static_metrics_datasets import (
     DATASETS,
     DEFAULT_ROOTS,

@@ -1,6 +1,6 @@
 """Generate and statically evaluate one retargeted ours grasp per object mesh.
 
-This is the stage-1, mesh-only evaluation path.  It follows the generator path in
+This mesh-only evaluation follows the generator path in
 ``execute_generator_grasp.py``: generator backbone -> MANO -> selected-hand retargeting ->
 geometric semantic-contact refinement -> mesh static metrics.  There is no pose
 file input and no simulator/camera contract.
@@ -22,9 +22,9 @@ import torch
 import trimesh
 from tqdm import tqdm
 
-from anygrasp_sapien.generator.hand_registry import get_hand_adapter, supported_hand_types
-from anygrasp_sapien.generator.runtime import GeneratorRuntime, GeneratorRuntimeConfig
-from anygrasp_sapien.refinement.semantic_contact_refiner import (
+from sapien_env.retargeting.hand_registry import get_hand_adapter, supported_hand_types
+from sapien_env.generator.runtime import GeneratorRuntime, GeneratorRuntimeConfig
+from sapien_env.refinement.semantic_contact_refiner import (
     SemanticContactRefinementConfig,
     SemanticContactRefiner,
 )
@@ -35,7 +35,7 @@ from grasp_generator.datasets.dexgraspnet import (
 from grasp_generator.evaluation import MeshStaticEvaluationConfig, MeshStaticEvaluator
 from grasp_generator.retargeting.mano_model import MANO_FINGER_NAMES
 from grasp_generator.datasets.ply import write_colored_mesh_ply, write_colored_point_cloud_ply
-from grasp_generator.retargeting.robot_hand_debug_export import UrdfVisualMeshExporter
+from grasp_generator.retargeting.robot_hand_export import UrdfVisualMeshExporter
 
 
 DATASETS = ("ContactDB", "YCB", "EGAD", "DexGraspNet")
@@ -84,7 +84,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dexgraspnet-packed-root",
         type=Path,
-        default=Path("/mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts"),
+        default=Path("outputs/grasp_generator/dexgraspnet_world_rollouts"),
         help="Packed dataset used to derive the object-level train/val split.",
     )
     parser.add_argument("--egad-scale", type=float, default=1e-3)
@@ -155,7 +155,6 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
     runtime = GeneratorRuntime(
         config=GeneratorRuntimeConfig(
             generator_checkpoint=args.generator_checkpoint,
-            contact_checkpoint=None,
             segmentation_checkpoint=None,
             generator_weights=args.generator_weights,
             posterior_conditioning=args.posterior_conditioning,

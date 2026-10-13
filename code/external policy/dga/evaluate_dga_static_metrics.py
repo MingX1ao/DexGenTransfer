@@ -12,10 +12,10 @@ CODE_ROOT = Path(__file__).resolve().parents[2]
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 from dexgrasp_anything_adapter import infer_direct, load_policy_object_points, shadow_pose_from_q
-from anygrasp_sapien.generator.hand_registry import get_hand_adapter
+from sapien_env.retargeting.hand_registry import get_hand_adapter
 from grasp_generator.evaluation import MeshStaticEvaluationConfig, MeshStaticEvaluator
 from grasp_generator.datasets.ply import write_colored_mesh_ply, write_colored_point_cloud_ply
-from grasp_generator.retargeting.robot_hand_debug_export import UrdfVisualMeshExporter
+from grasp_generator.retargeting.robot_hand_export import UrdfVisualMeshExporter
 EVAL_DIR = CODE_ROOT / "grasp_generator" / "scripts" / "eval"
 if str(EVAL_DIR) not in sys.path:
     sys.path.insert(0, str(EVAL_DIR))

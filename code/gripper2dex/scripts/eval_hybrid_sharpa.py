@@ -29,28 +29,28 @@ from mani_skill.agents.controllers.utils.kinematics import Kinematics
 from mani_skill.envs.utils.observations import parse_obs_mode_to_struct
 from mani_skill.utils.wrappers.flatten import FlattenActionSpaceWrapper
 
-from anygrasp_sapien.control.dexhand_execute import (
+from gripper2dex.utils.dexhand_execute import (
     _compose_action,
     _controller_contract,
     _invert_transform,
     _transform_pose,
 )
-from anygrasp_sapien.generator.hand_registry import get_hand_adapter
-from anygrasp_sapien.generator.runtime import GeneratorRuntime, GeneratorRuntimeConfig
-from anygrasp_sapien.debug.export import save_rgbd_images, write_json
-from anygrasp_sapien.perception.generator_points import (
+from sapien_env.retargeting.hand_registry import get_hand_adapter
+from sapien_env.generator.runtime import GeneratorRuntime, GeneratorRuntimeConfig
+from sapien_env.io.export import save_rgbd_images, write_json
+from sapien_env.perception.generator_points import (
     build_world_fused_generator_pointcloud,
 )
-from anygrasp_sapien.perception.rgbd import copy_rgbd_frame, extract_base_camera_rgbd
-from anygrasp_sapien.refinement.semantic_contact_refiner import (
+from sapien_env.perception.rgbd import copy_rgbd_frame, extract_base_camera_rgbd
+from sapien_env.refinement.semantic_contact_refiner import (
     SemanticContactRefinementConfig,
     SemanticContactRefiner,
 )
-from anygrasp_sapien.simulation.robodex_env import configure_ycb_object_support
-from anygrasp_sapien.scripts.debug.execute_generator_grasp import (
+from sapien_env.simulation.robodex_env import configure_ycb_object_support
+from sapien_env.scripts.execute_generator_grasp import (
     YCB_CLOCKWISE_90_IDS,
-    _export_generator_debug,
-    _export_refined_debug,
+    _export_generator_outputs,
+    _export_refined_outputs,
     _geometric_semantic_contacts,
 )
 from mani_skill.utils.structs import Pose
@@ -359,7 +359,6 @@ def _plan_online_grasp(obs, raw_env, args, output_dir: Path):
         runtime = GeneratorRuntime(
             config=GeneratorRuntimeConfig(
                 generator_checkpoint=args.generator_checkpoint,
-                contact_checkpoint=None,
                 segmentation_checkpoint=args.segmentation_checkpoint,
                 generator_weights=args.generator_weights,
                 posterior_conditioning=args.posterior_conditioning,
@@ -437,7 +436,7 @@ def _plan_online_grasp(obs, raw_env, args, output_dir: Path):
         robot_spec = adapter.create_spec(args.hand_assets_root)
         # Export MANO, retarget seed and semantic labels before refinement; a
         # refinement failure must not erase the evidence needed to debug it.
-        _export_generator_debug(
+        _export_generator_outputs(
             output_dir=output_dir,
             pointcloud=pointcloud,
             robot_spec=robot_spec,
@@ -472,7 +471,7 @@ def _plan_online_grasp(obs, raw_env, args, output_dir: Path):
                 seed_global_orient=generated.robot_global_orient,
                 seed_joints=generated.robot_joints,
             )
-        _export_refined_debug(
+        _export_refined_outputs(
             output_dir=output_dir,
             robot_spec=robot_spec,
             generated=generated,

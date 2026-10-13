@@ -29,7 +29,7 @@ CONTACT_FLOAT_KEYS = (
     "contact_distance_m",
     "contact_binary",
 )
-DEBUG_FLOAT_KEYS = (
+GEOMETRY_FLOAT_KEYS = (
     "partial_points_object",
     "object_partial_points_camera",
     "full_points_object",
@@ -200,7 +200,7 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
         *,
         max_samples: int | None = None,
         include_metadata: bool = False,
-        include_debug_fields: bool = False,
+        include_geometry_fields: bool = False,
         include_contact_fields: bool = False,
         include_semantic_fields: bool = False,
         segmentation_cache_root: str | Path | None = None,
@@ -240,7 +240,7 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
             )
         self._length = total
         self.include_metadata = bool(include_metadata)
-        self.include_debug_fields = bool(include_debug_fields)
+        self.include_geometry_fields = bool(include_geometry_fields)
         self.include_contact_fields = bool(include_contact_fields)
         self.include_semantic_fields = bool(include_semantic_fields)
         self.segmentation_cache_root = (
@@ -313,7 +313,7 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
                     "metadata": row,
                 }
             )
-        if self.include_debug_fields:
+        if self.include_geometry_fields:
             wrist_translation_raw = self.normalizer.denormalize_wrist_translation(
                 arrays["wrist_translation"][row_index]
             )
@@ -341,7 +341,7 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
                     ),
                 }
             )
-            for key in DEBUG_FLOAT_KEYS:
+            for key in GEOMETRY_FLOAT_KEYS:
                 if key in arrays:
                     sample[key] = _float_tensor(arrays[key][row_index])
         return sample
@@ -377,8 +377,8 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
                     arrays[key] = np.load(path, mmap_mode="r")
                 else:
                     raise FileNotFoundError(f"missing semantic packed array: {path}")
-        if self.include_debug_fields:
-            for key in DEBUG_FLOAT_KEYS:
+        if self.include_geometry_fields:
+            for key in GEOMETRY_FLOAT_KEYS:
                 path = arrays_root / f"{key}.npy"
                 if path.is_file():
                     arrays[key] = np.load(path, mmap_mode="r")
@@ -464,8 +464,8 @@ class PackedDexGraspNetManoDataset(Dataset[dict[str, Any]]):
             source_indices = np.load(source_indices_path, mmap_mode="r")
         elif self.include_contact_fields:
             raise FileNotFoundError(
-                "segmentation cache has no source_indices.npy; rebuild it before "
-                "training a contact head"
+                "segmentation cache has no source_indices.npy; source indices are "
+                "required to align cached points with contact fields"
             )
         if object_points.shape != (num_samples, point_count, 3):
             raise ValueError(f"invalid cached object_points shape: {object_points.shape}")

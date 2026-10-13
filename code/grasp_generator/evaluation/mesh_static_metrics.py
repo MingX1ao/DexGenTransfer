@@ -8,7 +8,7 @@ import numpy as np
 from scipy.spatial import ConvexHull, QhullError
 import torch
 
-from anygrasp_sapien.rl.contact_surface_regions import (
+from sapien_env.refinement.contact_surface_regions import (
     build_finger_surface_regions,
     pose_finger_surface_regions,
 )

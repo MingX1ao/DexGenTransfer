@@ -16,16 +16,16 @@ sys.path.insert(0, str(CODE_ROOT))
 DGA_ROOT = Path(__file__).resolve().parents[1] / "dga"
 sys.path.insert(0, str(DGA_ROOT))
 
-from anygrasp_sapien.control.free_hand_execute import FreeHandExecutionConfig
-from anygrasp_sapien.debug.export import save_rgbd_images, write_json
-from anygrasp_sapien.debug.video import save_mp4
-from anygrasp_sapien.generator.hand_registry import get_hand_adapter
-from anygrasp_sapien.perception.rgbd import copy_rgbd_frame, extract_base_camera_rgbd
-from anygrasp_sapien.perception.generator_points import (
+from sapien_env.control.free_hand_execute import FreeHandExecutionConfig
+from sapien_env.io.export import save_rgbd_images, write_json
+from sapien_env.io.video import save_mp4
+from sapien_env.retargeting.hand_registry import get_hand_adapter
+from sapien_env.perception.rgbd import copy_rgbd_frame, extract_base_camera_rgbd
+from sapien_env.perception.generator_points import (
     build_world_fused_generator_pointcloud, sample_or_interpolate_points,
 )
-from anygrasp_sapien.simulation.robodex_env import add_robodex_to_path, make_grasping_env
-from anygrasp_sapien.scripts.debug.execute_generator_grasp import (
+from sapien_env.simulation.robodex_env import add_robodex_to_path, make_grasping_env
+from sapien_env.scripts.execute_generator_grasp import (
     _execute_refined_free_hand_grasp, _raise_object_for_suspension,
     _set_object_planar_pose, _ycb_object_specialization,
 )

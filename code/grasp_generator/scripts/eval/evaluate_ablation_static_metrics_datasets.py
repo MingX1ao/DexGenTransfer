@@ -1,6 +1,6 @@
-"""Evaluate the section-6.4 generator ablations using MANO only.
+"""Evaluate generator ablations using MANO meshes.
 
-The four variants are fixed by the evaluation plan: groups 1--3 use their
+The four variants use these settings: groups 1--3 use their
 corresponding generator checkpoints without refinement, while group 4 reuses
 group 3 and adds contact optimization.  No robot hand, URDF, retargeter, or
 robot-hand metric is constructed by this entry point.
@@ -19,7 +19,7 @@ import torch
 from tqdm import tqdm
 from scipy.spatial import cKDTree
 
-from anygrasp_sapien.generator.runtime import (
+from sapien_env.generator.runtime import (
     _bbox_center,
     _data_normalizer_from_checkpoint,
     _denormalize_prediction,
@@ -36,7 +36,7 @@ from anygrasp_sapien.generator.runtime import (
     _target_normalizer_from_checkpoint,
     _validate_points,
 )
-from anygrasp_sapien.refinement.contact_refiner import (
+from sapien_env.refinement.contact_refiner import (
     _estimate_outward_normals,
     _penetration_loss,
     _penetration_metrics,
@@ -71,13 +71,6 @@ from grasp_generator.scripts.eval.evaluate_static_metrics_datasets import (
     _summarize,
     _write_json,
 )
-
-
-DEFAULT_CHECKPOINTS = {
-    1: Path("outputs/grasp_generator/train_grasp_generator_packed/20260812_145804/best.pt"),
-    2: Path("outputs/grasp_generator/train_grasp_generator_packed/20260813_094216/best.pt"),
-    3: Path("outputs/grasp_generator/train_grasp_generator_packed/20260802_121404/best.pt"),
-}
 
 
 @dataclass(frozen=True)
@@ -396,9 +389,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--ablations", type=int, nargs="+", choices=(1, 2, 3, 4), default=(1, 2, 3, 4))
-    parser.add_argument("--group1-checkpoint", type=Path, default=DEFAULT_CHECKPOINTS[1])
-    parser.add_argument("--group2-checkpoint", type=Path, default=DEFAULT_CHECKPOINTS[2])
-    parser.add_argument("--group3-checkpoint", type=Path, default=DEFAULT_CHECKPOINTS[3])
+    parser.add_argument("--group1-checkpoint", type=Path, default=None)
+    parser.add_argument("--group2-checkpoint", type=Path, default=None)
+    parser.add_argument("--group3-checkpoint", type=Path, default=None)
     parser.add_argument("--datasets", nargs="+", choices=DATASETS, default=list(DATASETS))
     parser.add_argument("--contactdb-root", type=Path, default=DEFAULT_ROOTS["ContactDB"])
     parser.add_argument("--ycb-root", type=Path, default=None)
@@ -408,7 +401,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dexgraspnet-packed-root",
         type=Path,
-        default=Path("/mnt/ceph3/wjh/outputs/grasp_generator/dexgraspnet_robodex_world_rollouts"),
+        default=Path("outputs/grasp_generator/dexgraspnet_world_rollouts"),
     )
     parser.add_argument("--egad-scale", type=float, default=1e-3)
     parser.add_argument("--dexgraspnet-scale", type=float, default=0.1)
@@ -745,6 +738,13 @@ def _refinement_config(args: argparse.Namespace) -> ManoRefinementConfig:
 
 
 def _validate_args(args: argparse.Namespace) -> None:
+    required_groups = {3 if group == 4 else group for group in args.ablations}
+    for group in sorted(required_groups):
+        checkpoint = getattr(args, f"group{group}_checkpoint")
+        if checkpoint is None:
+            raise ValueError(f"--group{group}-checkpoint is required by the selected ablations")
+        if not checkpoint.is_file():
+            raise FileNotFoundError(f"--group{group}-checkpoint does not exist: {checkpoint}")
     positive = (
         args.mesh_point_count,
         args.diffusion_steps,

@@ -26,14 +26,8 @@ code/archived/
 .*
 
 
-# test
+# tests
 tests/
-!tests/
-tests/*
-!tests/anygrasp_sapien/
-tests/anygrasp_sapien/*
-!tests/anygrasp_sapien/rl/
-!tests/anygrasp_sapien/rl/*.py
 
 
 # config
@@ -53,3 +47,6 @@ root.tex
 
 # asserts
 code/gripper2dex/task/assets
+
+# external policy
+code/external policy/

@@ -38,15 +38,12 @@ from grasp_generator.training import ExponentialMovingAverage, compute_grasp_gen
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Train the first MANO-centered grasp generator baseline."
+        description="Train the MANO grasp generator."
     )
     parser.add_argument(
         "--packed-root",
         type=Path,
-        default=Path(
-            "/mnt/ceph3/wjh/outputs/grasp_generator/"
-            "dexgraspnet_robodex_world_rollouts"
-        ),
+        required=True,
         help="Packed paired MANO or sharded RoboDex world-rollout dataset root.",
     )
     parser.add_argument(
@@ -74,12 +71,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--partial-points-source",
         choices=("scene", "object", "segmentation", "segmentation_cache"),
-        default="segmentation_cache",
+        default="object",
         help=(
             "Input source for the prior encoder. scene uses packed partial_points; "
-            "object uses object_partial_points_world (or the legacy camera field) as an oracle clutter ablation; "
-            "segmentation runs a frozen point-segmentation checkpoint online; "
-            "segmentation_cache reads offline predictions."
+            "object uses the dataset's object-only partial points; "
+            "segmentation uses an externally supplied frozen checkpoint; "
+            "segmentation_cache reads an existing prediction cache."
         ),
     )
     parser.add_argument(
@@ -93,9 +90,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--segmentation-cache-root",
         type=Path,
-        default=Path(
-            "/mnt/ceph3/wjh/outputs/grasp_generator/segmentation_cache_v8"
-        ),
+        default=None,
         help="Offline prediction cache required by --partial-points-source segmentation_cache.",
     )
     parser.add_argument(
@@ -103,7 +98,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("auto", "none", "object_partial_bbox"),
         default="object_partial_bbox",
         help=(
-            "auto selects object_partial_bbox for world rollout v8 and none for legacy datasets. "
+            "auto selects object_partial_bbox for world rollouts and none for other datasets. "
             "Translate point clouds and wrist targets by an object-only partial-cloud center. "
             "object_partial_bbox uses the object-only partial-cloud bbox center, matching runtime segmentation output."
         ),
@@ -158,7 +153,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Scale applied to wrist translation only in diffusion target space. "
-            "Defaults to dataset normalization for packed v4 and 0.3m for raw-meter v5/v6."
+            "Defaults to 0.3 m for world-frame datasets and dataset normalization otherwise."
         ),
     )
     parser.add_argument(
@@ -167,7 +162,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Scale applied to MANO global orient and hand pose only in diffusion target space. "
-            "Defaults to dataset normalization for packed v4 and pi for raw-radian v5/v6."
+            "Defaults to pi for world-frame datasets and dataset normalization otherwise."
         ),
     )
     parser.add_argument(
@@ -879,13 +874,13 @@ def build_training_dataset(
             args.packed_root,
             view=args.rollout_view,
             max_samples=args.max_samples,
-            include_debug_fields=_requires_debug_fields(args),
+            include_geometry_fields=_requires_geometry_fields(args),
             segmentation_cache_root=args.segmentation_cache_root,
         )
     return PackedDexGraspNetManoDataset(
         args.packed_root,
         max_samples=args.max_samples,
-        include_debug_fields=_requires_debug_fields(args),
+        include_geometry_fields=_requires_geometry_fields(args),
         segmentation_cache_root=args.segmentation_cache_root,
     )
 
@@ -902,7 +897,7 @@ def build_train_val_datasets(
         common = {
             "view": args.rollout_view,
             "max_samples": args.max_samples,
-            "include_debug_fields": _requires_debug_fields(args),
+            "include_geometry_fields": _requires_geometry_fields(args),
             "segmentation_cache_root": args.segmentation_cache_root,
         }
         train_dataset = RoboDexWorldRolloutDataset(args.packed_root, split="train", **common)
@@ -914,14 +909,14 @@ def build_train_val_datasets(
             args.packed_root,
             max_samples=args.max_samples,
             split="train",
-            include_debug_fields=_requires_debug_fields(args),
+            include_geometry_fields=_requires_geometry_fields(args),
             segmentation_cache_root=args.segmentation_cache_root,
         )
         val_dataset = PackedDexGraspNetManoDataset(
             args.packed_root,
             max_samples=args.max_samples,
             split="val",
-            include_debug_fields=_requires_debug_fields(args),
+            include_geometry_fields=_requires_geometry_fields(args),
             segmentation_cache_root=args.segmentation_cache_root,
         )
         return train_dataset, val_dataset, train_dataset, "packed_split_id"
@@ -935,7 +930,7 @@ def build_train_val_datasets(
     return train_dataset, val_dataset, dataset, "random_val_fraction"
 
 
-def _requires_debug_fields(args: argparse.Namespace) -> bool:
+def _requires_geometry_fields(args: argparse.Namespace) -> bool:
     return (
         str(args.partial_points_source) == "object"
         or (

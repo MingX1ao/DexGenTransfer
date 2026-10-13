@@ -16,14 +16,14 @@ sys.path.insert(0, str(CODE_ROOT))
 EVAL_ROOT = CODE_ROOT / "grasp_generator/scripts/eval"
 sys.path.insert(0, str(EVAL_ROOT))
 
-from anygrasp_sapien.generator.hand_registry import get_hand_adapter
+from sapien_env.retargeting.hand_registry import get_hand_adapter
 from goag_adapter import (
     DEFAULT_DATA_ROOT, DEFAULT_PYTHON, GoagPolicyFailure, goag_pose_to_robot,
     run_goag, validate_goag_runtime,
 )
 from grasp_generator.datasets.ply import write_colored_mesh_ply, write_colored_point_cloud_ply
 from grasp_generator.evaluation import MeshStaticEvaluationConfig, MeshStaticEvaluator
-from grasp_generator.retargeting.robot_hand_debug_export import UrdfVisualMeshExporter
+from grasp_generator.retargeting.robot_hand_export import UrdfVisualMeshExporter
 from evaluate_static_metrics_datasets import (
     DATASETS, DEFAULT_ROOTS, _dataset_scale, _discover_objects, _load_dataset_mesh,
     _dexgraspnet_eval_ids, _place_mesh_on_table, _resolve_ycb_root, _summarize,
