@@ -24,7 +24,7 @@ from mani_skill.utils.structs.actor import Actor
 from mani_skill.utils.structs.pose import Pose
 from mani_skill.utils.structs.types import GPUMemoryConfig, SimConfig
 
-from gripper2dex.task.config.sim_profiles import make_sim_config
+from gripper2dex.task.sim_profiles import make_sim_config
 
 WARNED_ONCE = False
 

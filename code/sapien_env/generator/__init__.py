@@ -1,2 +1,0 @@
-"""Grasp-generator runtime integration."""
-

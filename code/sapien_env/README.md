@@ -12,18 +12,15 @@ pose, closes and contracts the fingers, settles, and lifts the object.
 
 ```text
 sapien_env/
-├── scripts/execute_generator_grasp.py  # Planning and execution entry point
-├── generator/                         # Checkpoint loading and MANO inference
-├── retargeting/                       # Robot-hand registry and adapters
-├── refinement/                        # Semantic contact optimization and geometry
-├── simulation/                        # RoboDex scenes and free-hand agents
-├── perception/                        # RGB-D extraction and point-cloud fusion
-├── control/                           # Finger closure and object lift execution
-└── io/                                # Images, metadata, and video export
+├── execute_generator_grasp.py  # Planning and execution entry point
+├── simulation/                 # RoboDex scenes, object setup, and free-hand agents
+├── perception.py               # RGB-D extraction and point-cloud fusion
+├── execution.py                # Finger closure, contact checks, and lift execution
+└── export.py                   # Images, metadata, and video export
 ```
 
-Model definitions and MANO-to-robot retargeting are provided by the sibling
-`grasp_generator` package.
+Model definitions, checkpoint contracts, inference, MANO-to-robot retargeting,
+and contact refinement are provided by the sibling `grasp_generator` package.
 
 ## Requirements
 
@@ -53,7 +50,7 @@ Checkpoints, licensed models, and simulation assets are supplied separately.
 Plan and export a grasp for a YCB object:
 
 ```bash
-python code/sapien_env/scripts/execute_generator_grasp.py \
+python code/sapien_env/execute_generator_grasp.py \
   --robodex-root data/githubRepo/RoboDex \
   --env-id SharpaPickSpecificSingleYCB-v1 \
   --hand-type sharpa_wave_right \
@@ -77,7 +74,7 @@ compatible RoboDex environment ID for the selected hand.
 For DexGraspNet objects, select the registered DexGraspNet environment:
 
 ```bash
-python code/sapien_env/scripts/execute_generator_grasp.py \
+python code/sapien_env/execute_generator_grasp.py \
   --env-id AnyGraspDexGraspNetPick-v1 \
   --hand-type sharpa_wave_right \
   --generator-checkpoint path/to/generator.pt \
@@ -98,13 +95,13 @@ object pose are recorded in `summary.json`. Configure the support height with
 List all parameters:
 
 ```bash
-python code/sapien_env/scripts/execute_generator_grasp.py --help
+python code/sapien_env/execute_generator_grasp.py --help
 ```
 
 The module entry point is also available when `code` is on `PYTHONPATH`:
 
 ```bash
-PYTHONPATH=code python -m sapien_env.scripts.execute_generator_grasp --help
+PYTHONPATH=code python -m sapien_env.execute_generator_grasp --help
 ```
 
 ## Outputs

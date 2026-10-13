@@ -14,29 +14,31 @@ from scipy.spatial.transform import Rotation
 CODE_ROOT = Path(__file__).resolve().parents[2]
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
-from sapien_env.control.free_hand_execute import FreeHandExecutionConfig
-from sapien_env.io.export import save_rgbd_images
-from sapien_env.retargeting.hand_registry import get_hand_adapter
-from sapien_env.perception.generator_points import (
+from sapien_env.execution import FreeHandExecutionConfig
+from sapien_env.export import save_rgbd_images
+from grasp_generator.retargeting.hand_registry import get_hand_adapter
+from sapien_env.perception import (
     build_world_fused_generator_pointcloud,
     sample_or_interpolate_points,
 )
-from sapien_env.perception.rgbd import (
+from sapien_env.perception import (
     copy_rgbd_frame,
     extract_base_camera_rgbd,
 )
 from grasp_generator.retargeting.robot_hand_model import RobotHandModel
-from sapien_env.scripts.execute_generator_grasp import (
-    _execute_refined_free_hand_grasp,
-    _raise_object_for_suspension,
-    _set_object_planar_pose,
-    _ycb_object_specialization,
+from sapien_env.execution import (
+    execute_refined_free_hand_grasp as _execute_refined_free_hand_grasp,
+)
+from sapien_env.simulation.object_setup import (
+    raise_object_for_suspension as _raise_object_for_suspension,
+    set_object_planar_pose as _set_object_planar_pose,
+    ycb_object_specialization as _ycb_object_specialization,
 )
 from sapien_env.simulation.robodex_env import (
     add_robodex_to_path,
     make_grasping_env,
 )
-from sapien_env.io.video import save_mp4
+from sapien_env.export import save_mp4
 from dexdiffuser_adapter import allegro_grasp_to_robot, run_dexdiffuser
 
 

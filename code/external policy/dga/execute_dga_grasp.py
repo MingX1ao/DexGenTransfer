@@ -7,27 +7,35 @@ controller as ``execute_generator_grasp.py``.
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 import sys
 import numpy as np
 import trimesh
-from scipy.spatial.transform import Rotation
 
 CODE_ROOT = Path(__file__).resolve().parents[2]
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from sapien_env.simulation.object_geometry import (
+    find_ycb_mesh as _find_ycb_mesh,
+    object_world_pose as _object_world_pose,
+    find_maniskill_ycb_mesh as _find_maniskill_ycb_mesh,
+)
+
 from dexgrasp_anything_adapter import infer_direct, load_policy_object_points, shadow_pose_from_q
-from sapien_env.retargeting.hand_registry import get_hand_adapter
-from sapien_env.control.free_hand_execute import FreeHandExecutionConfig
-from sapien_env.io.export import save_rgbd_images, write_json
-from sapien_env.io.video import save_mp4
-from sapien_env.perception.rgbd import copy_rgbd_frame, extract_base_camera_rgbd
+from grasp_generator.retargeting.hand_registry import get_hand_adapter
+from sapien_env.execution import FreeHandExecutionConfig
+from sapien_env.export import save_rgbd_images, write_json
+from sapien_env.export import save_mp4
+from sapien_env.perception import copy_rgbd_frame, extract_base_camera_rgbd
 from sapien_env.simulation.robodex_env import add_robodex_to_path, make_grasping_env
-from sapien_env.scripts.execute_generator_grasp import (
-    _execute_refined_free_hand_grasp, _set_object_planar_pose,
-    _raise_object_for_suspension, _ycb_object_specialization,
+from sapien_env.execution import (
+    execute_refined_free_hand_grasp as _execute_refined_free_hand_grasp,
+)
+from sapien_env.simulation.object_setup import (
+    set_object_planar_pose as _set_object_planar_pose,
+    raise_object_for_suspension as _raise_object_for_suspension,
+    ycb_object_specialization as _ycb_object_specialization,
 )
 
 
@@ -200,43 +208,6 @@ def _save_execution_media(output_dir: Path, execution, frames: dict, fps: int, s
         "initial_cameras": sorted(frames),
         "execution_cameras": sorted(execution.frames_by_camera),
     })
-
-
-def _find_ycb_mesh(ycb_root: Path, obj_id: int) -> Path:
-    """Resolve a legacy repository YCB mesh when explicitly requested."""
-    root = Path(ycb_root).expanduser().resolve()
-    candidates = sorted(root.glob(f"{int(obj_id):03d}_*/poisson/nontextured.stl"))
-    if not candidates:
-        candidates = sorted(root.glob(f"{int(obj_id):03d}_*/poisson/textured.obj"))
-    if not candidates:
-        raise FileNotFoundError(f"YCB mesh for obj-id {obj_id} not found under {root}")
-    return candidates[0]
-
-
-def _object_world_pose(env) -> tuple[np.ndarray, np.ndarray]:
-    """Return RoboDex object's world translation and object-to-world rotation."""
-    pose = env.unwrapped.obj.pose
-    translation = np.asarray(pose.p.detach().cpu().numpy(), dtype=np.float32).reshape(-1, 3)[0]
-    quat_wxyz = np.asarray(pose.q.detach().cpu().numpy(), dtype=np.float32).reshape(-1, 4)[0]
-    rotation = Rotation.from_quat(
-        [quat_wxyz[1], quat_wxyz[2], quat_wxyz[3], quat_wxyz[0]]
-    ).as_matrix().astype(np.float32)
-    return translation, rotation
-
-
-def _find_maniskill_ycb_mesh(obj_id: int) -> Path:
-    """Resolve the exact ManiSkill YCB visual mesh used by RoboDex."""
-    from mani_skill import ASSET_DIR
-    from task.grasping import ycb_model_id_from_obj_id
-
-    model_id = ycb_model_id_from_obj_id(int(obj_id))
-    model_dir = Path(ASSET_DIR) / "assets" / "mani_skill2_ycb" / "models" / model_id
-    for candidate in (model_dir / "textured.obj", model_dir / "visual.obj"):
-        if candidate.is_file():
-            return candidate
-    raise FileNotFoundError(
-        f"ManiSkill YCB visual mesh for obj-id {obj_id} ({model_id}) not found under {model_dir}"
-    )
 
 
 if __name__ == "__main__":

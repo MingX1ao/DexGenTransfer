@@ -39,7 +39,6 @@ CHECKPOINT_PATH_FIELDS = (
     "base_policy_path",
 )
 SEQUENCE_PATH_FIELDS = ("extra_npz_paths",)
-OUTPUT_PATH_FIELDS = ("eval_output_dir",)
 
 
 def _expand(path: str | os.PathLike[str], root: Path) -> str:
@@ -107,9 +106,4 @@ def resolve_training_paths(args: Any) -> Any:
             value = getattr(args, field)
             if value is not None:
                 setattr(args, field, tuple(demo_path(path) for path in value))
-    for field in OUTPUT_PATH_FIELDS:
-        if hasattr(args, field):
-            value = getattr(args, field)
-            if value is not None:
-                setattr(args, field, storage_path(value))
     return args

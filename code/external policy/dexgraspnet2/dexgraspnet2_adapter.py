@@ -71,3 +71,51 @@ def leap_pose_to_robot(
         "robot_joints": np.asarray(joints, np.float32).reshape(16),
         "robot_joint_names": None,
     }
+
+
+def build_policy_observation(vertices, faces, args, seed):
+    """Fuse base and side visible clouds, expressed in the base-camera frame."""
+    rng = np.random.default_rng(args.seed + seed)
+    base = _camera_view(vertices, faces, args.camera_eye, args.camera_target,
+                        args.observation, 20000, rng)
+    side = _camera_view(vertices, faces, args.side_camera_eye, args.side_camera_target,
+                        args.observation, 20000, rng)
+    base_points, base_edge, base_rotation, base_eye = base
+    side_points, side_edge, side_rotation, side_eye = side
+    world_side = side_rotation @ side_points.T + side_eye[:, None]
+    base_points_side = (world_side - base_eye[:, None]).T @ base_rotation
+    points = np.concatenate((base_points, base_points_side), axis=0)
+    edge = np.concatenate((base_edge, side_edge), axis=0)
+    count = 40000
+    indices = rng.choice(len(points), count, replace=len(points) < count)
+    return points[indices].astype(np.float32), edge[indices], base_rotation, base_eye
+
+
+def _camera_view(vertices, faces, eye, target, observation, count, rng):
+    import trimesh
+
+    eye = np.asarray(eye, dtype=np.float32)
+    target = np.asarray(target, dtype=np.float32)
+    forward = target - eye
+    forward /= max(np.linalg.norm(forward), 1e-8)
+    world_up = np.asarray((0.0, 0.0, 1.0), dtype=np.float32)
+    right = np.cross(forward, world_up)
+    right /= max(np.linalg.norm(right), 1e-8)
+    down = np.cross(forward, right)
+    rotation = np.stack((right, down, forward), axis=1).astype(np.float32)
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    sampled, face_ids = mesh.sample(max(count, 40000), return_index=True)
+    normals = mesh.face_normals[face_ids]
+    if observation == "partial":
+        toward_camera = eye[None] - sampled
+        visible = np.sum(normals * toward_camera, axis=1) > 0.0
+        sampled, normals = sampled[visible], normals[visible]
+    indices = rng.choice(len(sampled), count, replace=len(sampled) < count)
+    sampled, normals = sampled[indices], normals[indices]
+    points = (sampled - eye) @ rotation
+    edge = np.zeros(count, dtype=np.int64)
+    if observation == "partial":
+        toward_camera = eye[None] - sampled
+        edge[np.abs(np.sum(normals * toward_camera, axis=1)) <
+             0.2 * np.linalg.norm(toward_camera, axis=1)] = 255
+    return points.astype(np.float32), edge, rotation, eye

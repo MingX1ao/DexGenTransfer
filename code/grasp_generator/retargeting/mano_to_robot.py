@@ -66,6 +66,11 @@ class ManoToRobotRetargeter:
         )
 
     @property
+    def robot_model(self) -> RobotHandModel:
+        """Robot geometry shared by retargeting, refinement, and export."""
+        return self._robot_model
+
+    @property
     def robot_joint_names(self) -> list[str]:
         return list(self._robot_model.joint_names)
 
