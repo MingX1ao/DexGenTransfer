@@ -1,53 +1,57 @@
 # gripper2dex PPO reproduction
 
-该目录是两个夹爪 pick-and-place PPO expert 的最小独立迁移。运行时不会从
-`data/githubRepo/RoboDex` 或 `data/githubRepo/RoboDex-yimin-algo-check` 导入代码，也不会向它们写文件。
+This directory is a minimal standalone port of two gripper pick-and-place PPO
+experts. At runtime, it neither imports code from nor writes files to
+`data/githubRepo/RoboDex` or `data/githubRepo/RoboDex-yimin-algo-check`.
 
-## 迁移边界
+## Porting Scope
 
-| 组件 | 采用来源 | 说明 |
+| Component | Source | Notes |
 |---|---|---|
-| Panda `pd_joint_pos`、阻抗控制器、移动底座机器人、URDF/mesh | `data/githubRepo/RoboDex` | 使用已验证仿真仓库的实现和资产 |
-| 固定底座 YCB pick 场景 | `data/githubRepo/RoboDex` | 保持该仓库的场景、观测、奖励、相机和物理配置 |
-| 草莓移动底座场景增量 | `data/githubRepo/RoboDex-yimin-algo-check` | 只加入该 expert 必需的底座位姿、桌子偏移、固定目标、spawn 范围和 400 Hz 配置 |
-| PPO、BC、demo-init、delta action | `data/githubRepo/RoboDex-yimin-algo-check` | 保持 expert 训练语义 |
-| 路径解析 | 算法仓库实现 | 默认把 `runs/` 和相对数据路径固定到本目录，不依赖启动 cwd |
+| Panda `pd_joint_pos`, impedance controller, mobile-base robot, URDF/mesh | `data/githubRepo/RoboDex` | Uses implementations and assets from the validated simulation repository |
+| Fixed-base YCB pick scene | `data/githubRepo/RoboDex` | Preserves the repository's scene, observations, rewards, camera, and physics configuration |
+| Strawberry mobile-base scene additions | `data/githubRepo/RoboDex-yimin-algo-check` | Adds only the base pose, table offset, fixed target, spawn range, and 400 Hz configuration required by this expert |
+| PPO, BC, demo-init, delta action | `data/githubRepo/RoboDex-yimin-algo-check` | Preserves expert training semantics |
+| Path resolution | Algorithm repository implementation | By default, resolves `runs/` and relative data paths against this directory, independently of the working directory at launch |
 
-未迁移其他任务、灵巧手、离线 RL、Diffusion/GR00T 训练入口和数据采集脚本。`task` 仅注册：
+Other tasks, dexterous hands, offline RL, Diffusion/GR00T training entry points,
+and data collection scripts are outside the porting scope. `task` registers only:
 
 - `PickSpecificSingleYCB-v1`
 - `MobileBaseGripperPickSpecificSingleYCB-v1`
 
-## 代码结构
+## Code Structure
 
 ```text
 gripper2dex/
-  ppo.py          # PPO 策略网络、优化及 checkpoint
-  config.py       # 训练参数
-  train_ppo.py    # PPO 与 BC、demo-init 训练
-  train_ppo.sh    # 盒子与草莓任务的训练快捷入口
-  task/           # YCB 场景、仿真配置与机器人控制器
-  utils/          # 示教数据、日志、路径和 ManiSkill 适配
+  ppo.py          # PPO policy network, optimization, and checkpoints
+  config.py       # Training arguments
+  train_ppo.py    # PPO training with BC and demo-init
+  train_ppo.sh    # Training shortcuts for the box and strawberry tasks
+  task/           # YCB scenes, simulation configuration, and robot controllers
+  utils/          # Demonstration data, logging, paths, and ManiSkill integration
 ```
 
-## 训练
+## Training
 
-从仓库根目录运行，Bash：
+Run from the repository root in Bash:
 
 ```bash
 GPU_ID=7 code/gripper2dex/train_ppo.sh train-box
 GPU_ID=7 code/gripper2dex/train_ppo.sh train-strawberry
 ```
 
-训练入口为 `python -m gripper2dex.train_ppo`，需要将 `code` 加入 `PYTHONPATH`。
-快捷脚本的默认解释器和资产、demo 路径可通过同名环境变量覆盖。
+The training entry point is `python -m gripper2dex.train_ppo`, which requires
+`code` in `PYTHONPATH`. The shortcut script's default interpreter, asset paths,
+and demonstration paths can be overridden using the corresponding environment variables.
 
-CPU PhysX 默认配置为 `SIM_BACKEND=physx_cpu`、`TRAIN_ENVS=1`、
-`TRAIN_EVAL_ENVS=1`、`POLICY_CUDA=0`。`GPU_ID` 指定 CUDA 设备。
-训练中的定期验证用于观察收敛，日志和 checkpoint 写入
-`code/gripper2dex/runs/<exp_name>`，可通过 `ROBODEX_RUNS_ROOT` 设置输出根目录。
+The default CPU PhysX configuration is `SIM_BACKEND=physx_cpu`, `TRAIN_ENVS=1`,
+`TRAIN_EVAL_ENVS=1`, and `POLICY_CUDA=0`. `GPU_ID` selects the CUDA device.
+Periodic validation during training is used to monitor convergence. Logs and
+checkpoints are written to `code/gripper2dex/runs/<exp_name>`; use
+`ROBODEX_RUNS_ROOT` to set the output root directory.
 
-确认 GPU PhysX 可用后，可使用原训练规模：
+Once GPU PhysX is confirmed to be available, use the original training scale:
 
 ```bash
 GPU_ID=7 SIM_BACKEND=physx_cuda POLICY_CUDA=1 \
@@ -55,10 +59,10 @@ GPU_ID=7 SIM_BACKEND=physx_cuda POLICY_CUDA=1 \
   code/gripper2dex/train_ppo.sh train-box
 ```
 
-## 训练约定
+## Training Conventions
 
-- `--action-delta-dims 7` 指定前 7 维为 Panda 关节增量。
-- `num_steps` 和 `num_eval_steps` 同为 300。
-- 草莓 demo 使用 400 Hz 仿真、20 Hz 控制。
-- 单环境 CPU PhysX 的训练 batch 和吞吐量不同于 512 环境 GPU 训练。
-- PPO checkpoint 为 `state_dict`，网络维度为 `obs_dim=45`、`act_dim=8`。
+- `--action-delta-dims 7` specifies that the first 7 dimensions are Panda joint deltas.
+- `num_steps` and `num_eval_steps` are both 300.
+- Strawberry demonstrations use 400 Hz simulation and 20 Hz control.
+- Training batch sizes and throughput with a single CPU PhysX environment differ from GPU training with 512 environments.
+- PPO checkpoints use `state_dict`, with network dimensions `obs_dim=45` and `act_dim=8`.
