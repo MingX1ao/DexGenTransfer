@@ -26,7 +26,7 @@ Run commands from the repository root. The examples below use Bash syntax:
 
 ```bash
 conda env create -f environment.yml
-conda activate grasp-generator
+conda activate DexGenTransfer
 ```
 
 The packages are available directly from the repository root. In PowerShell,

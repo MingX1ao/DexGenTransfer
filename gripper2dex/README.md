@@ -42,7 +42,7 @@ GPU_ID=0 bash gripper2dex/train_ppo.sh train-strawberry
 ```
 
 Create the shared environment with `conda env create -f environment.yml` and
-activate it with `conda activate grasp-generator`. The training entry point is
+activate it with `conda activate DexGenTransfer`. The training entry point is
 `python -m gripper2dex.train_ppo`, run from the repository root. The shortcut
 script uses `python` from the active environment and also works when launched
 from another directory.
