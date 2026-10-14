@@ -1,52 +1,38 @@
-# Data Folder
-data/
+# Local datasets, licensed assets, and third-party checkouts
+/data/
+/gripper2dex/task/assets/
+/bps_torch/
 
-# Output Folder
-outputs/
+# Generated training and execution results
+/outputs/
+/runs/
+/gripper2dex/runs/
+/gripper2dex/data/
+swanlog/
+wandb/
 
-
-# Python cache and bytecode
+# Python caches, environments, and build artifacts
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+.venv/
+venv/
+*.egg-info/
+/build/
+/dist/
 
-
-# downloads
-download_dexYCB.py
-
-
-# pdfs
-*.pdf
-
-# archived
-code/archived/
-
-
-# .env
-.*
-
-
-# tests
-tests/
-
-
-# config
-configs/
-
-
-# some docs
-evaluation plan.md
-writing outline.md
-writing outline eng.md
-related_work_references.md
-docs/
-bps_torch/
-real_exp_plan.md
-related works/
-root.tex
-
-# asserts
-code/gripper2dex/task/assets
-
-# external policy
-code/external policy/
+# Local credentials, editor settings, and agent state
+.env
+.env.*
+!.env.example
+.aws/
+.codex/
+.agents/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

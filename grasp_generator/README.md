@@ -1,7 +1,7 @@
 # Grasp Generator
 
 Generate MANO grasps from object point clouds and retarget them to robot hands.
-The release workflow is **generator ? retargeting ? geometric contact refinement**.
+The release workflow is **generator → retargeting → geometric contact refinement**.
 Simulation and execution are provided by [sapien_env](../sapien_env/README.md).
 
 ## Package layout
@@ -25,13 +25,13 @@ grasp_generator/
 Run commands from the repository root. The examples below use Bash syntax:
 
 ```bash
-conda env create -f code/grasp_generator/env.yml
+conda env create -f environment.yml
 conda activate grasp-generator
-export PYTHONPATH=code
 ```
 
-In PowerShell, set `$env:PYTHONPATH = "code"` and run each command on one line,
-or replace the Bash line continuation with a PowerShell backtick.
+The packages are available directly from the repository root. In PowerShell,
+run each command on one line or replace the Bash line continuation with a
+PowerShell backtick.
 
 Provide licensed MANO models under:
 

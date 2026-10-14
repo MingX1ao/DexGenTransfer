@@ -2,7 +2,7 @@
 set -euo pipefail
 
 MODE=${1:-}
-PYTHON_BIN=${PYTHON_BIN:-/data/home/wjh/miniforge3/envs/grasp-generator/bin/python}
+PYTHON_BIN=${PYTHON_BIN:-python}
 GPU_ID=${GPU_ID:-0}
 SIM_BACKEND=${SIM_BACKEND:-physx_cpu}
 RENDER_BACKEND=${RENDER_BACKEND:-sapien_cuda}
@@ -30,19 +30,19 @@ else
 fi
 
 PACKAGE_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-CODE_ROOT=$(cd "${PACKAGE_ROOT}/.." && pwd)
-export PYTHONPATH="${CODE_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+REPO_ROOT=$(cd "${PACKAGE_ROOT}/.." && pwd)
+export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-${GPU_ID}}
-export MS_ASSET_DIR=${MS_ASSET_DIR:-/mnt/ceph2/wym/ms_asset}
-export HF_HOME=${HF_HOME:-/mnt/ceph2/wym/hf_cache}
-export MPLCONFIGDIR=${MPLCONFIGDIR:-/tmp/gripper2dex-mpl}
+export MS_ASSET_DIR=${MS_ASSET_DIR:-${REPO_ROOT}/data/ms_asset}
+export HF_HOME=${HF_HOME:-${REPO_ROOT}/.cache/huggingface}
+export MPLCONFIGDIR=${MPLCONFIGDIR:-${REPO_ROOT}/.cache/matplotlib}
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-12}
 if [[ -z "${VK_ICD_FILENAMES:-}" && -r /etc/vulkan/icd.d/nvidia_icd.json ]]; then
   export VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json
 fi
 
-BOX_DEMOS=${BOX_DEMOS:-/mnt/ceph2/wym/datasets/env_PickSpecificSingleYCB-v1__obj_003}
-STRAWBERRY_DEMOS=${STRAWBERRY_DEMOS:-/mnt/ceph2/wym/datasets/env_MobileBaseGripperPickSpecificSingleYCB-v1__obj_012}
+BOX_DEMOS=${BOX_DEMOS:-${REPO_ROOT}/data/demos/env_PickSpecificSingleYCB-v1__obj_003}
+STRAWBERRY_DEMOS=${STRAWBERRY_DEMOS:-${REPO_ROOT}/data/demos/env_MobileBaseGripperPickSpecificSingleYCB-v1__obj_012}
 common=(
   --control-mode pd_joint_pos
   --reward-mode sparse

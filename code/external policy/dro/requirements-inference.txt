@@ -1,4 +1,0 @@
-# Additional packages needed by DRO-Grasp inference in the grasp-generator env.
-# PyTorch, NumPy, SciPy, trimesh, and pytorch-kinematics are already project deps.
-cvxpy>=1.5,<2
-cvxpylayers>=0.1.6,<1

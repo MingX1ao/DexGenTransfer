@@ -7,6 +7,9 @@ import numpy as np
 import torch
 
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
 FREE_SHARPA_ROBOT_UID = "anygrasp_sharpa_hand_free"
 FREE_SHADOW_ROBOT_UID = "anygrasp_shadow_hand_free"
 FREE_WUJI_ROBOT_UID = "anygrasp_wuji_hand_free"
@@ -144,13 +147,13 @@ def register_free_allegro_agent() -> str:
             "link_15.0_tip": "thumb",
         }
         urdf_path = _physical_free_hand_urdf(
-            Path(__file__).resolve().parents[3]
+            REPO_ROOT
             / "data" / "HandsAndObejects" / "hands" / "allegro_hand"
             / "allegro_hand_right_glb.urdf",
             source_root_link="base_link",
             output_name="allegro_hand_right_glb_physical_root.urdf",
             output_path=(
-                Path(__file__).resolve().parents[3]
+                REPO_ROOT
                 / "data" / "HandsAndObejects" / "hands" / "allegro_hand"
                 / "allegro_hand_right_glb_physical_root.urdf"
             ),
@@ -235,13 +238,13 @@ def register_free_allegro_left_agent() -> str:
             "link_15.0_tip": "thumb",
         }
         urdf_path = _physical_free_hand_urdf(
-            Path(__file__).resolve().parents[3]
+            REPO_ROOT
             / "data" / "HandsAndObejects" / "hands" / "allegro_hand"
             / "allegro_hand_left_glb.urdf",
             source_root_link="base_link",
             output_name="allegro_hand_left_glb_physical_root.urdf",
             output_path=(
-                Path(__file__).resolve().parents[3]
+                REPO_ROOT
                 / "data" / "HandsAndObejects" / "hands" / "allegro_hand"
                 / "allegro_hand_left_glb_physical_root.urdf"
             ),
@@ -330,13 +333,13 @@ def register_free_leap_agent() -> str:
             "thumb_tip_head": "thumb",
         }
         urdf_path = _physical_free_hand_urdf(
-            Path(__file__).resolve().parents[3]
+            REPO_ROOT
             / "data" / "HandsAndObejects" / "hands" / "leap_hand"
             / "leap_hand_right_glb.urdf",
             source_root_link="base",
             output_name="leap_hand_right_glb_physical_root.urdf",
             output_path=(
-                Path(__file__).resolve().parents[3]
+                REPO_ROOT
                 / "data" / "HandsAndObejects" / "hands" / "leap_hand"
                 / "leap_hand_right_glb_physical_root.urdf"
             ),
@@ -432,7 +435,7 @@ def register_free_shadow_agent() -> str:
             for suffix in ("proximal", "middle", "distal", "tip")
         }
         _standalone_urdf = (
-            Path(__file__).resolve().parents[3]
+            REPO_ROOT
             / "data"
             / "HandsAndObejects"
             / "hands"
@@ -746,7 +749,7 @@ def register_free_wuji_hand2_beta1_agent() -> str:
             },
         }
         _source_urdf = (
-            Path(__file__).resolve().parents[3]
+            REPO_ROOT
             / "data" / "HandsAndObejects" / "hands" / "Wuji_hand2"
             / "hand2_beta1" / "body" / "urdf" / "right.urdf"
         )

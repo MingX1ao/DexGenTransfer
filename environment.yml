@@ -1,4 +1,6 @@
-name: grasp-generator
+name: DexGenTransfer
+channels:
+  - defaults
 dependencies:
   - python=3.10
   - pip
@@ -15,9 +17,8 @@ dependencies:
   - zarr
   - numcodecs
   - matplotlib
-  - pytorch=2.6.0
-  - pytorch-cuda=12.4
   - pip:
+      - torch==2.6.0
       - opencv-python
       - einops
       - smplx
@@ -29,3 +30,6 @@ dependencies:
       - gymnasium
       - imageio[ffmpeg]
       - rtree
+      - tyro
+      - swanlab
+      - tensorboard

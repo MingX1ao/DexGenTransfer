@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 STORAGE_ROOT = Path(os.environ.get("ROBODEX_STORAGE_ROOT", REPO_ROOT)).expanduser()
 DATA_ROOT = Path(os.environ.get("ROBODEX_DATA_ROOT", STORAGE_ROOT / "data")).expanduser()

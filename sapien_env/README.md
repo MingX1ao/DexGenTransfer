@@ -50,7 +50,7 @@ Checkpoints, licensed models, and simulation assets are supplied separately.
 Plan and export a grasp for a YCB object:
 
 ```bash
-python code/sapien_env/execute_generator_grasp.py \
+python -m sapien_env.execute_generator_grasp \
   --robodex-root data/githubRepo/RoboDex \
   --env-id SharpaPickSpecificSingleYCB-v1 \
   --hand-type sharpa_wave_right \
@@ -74,7 +74,7 @@ compatible RoboDex environment ID for the selected hand.
 For DexGraspNet objects, select the registered DexGraspNet environment:
 
 ```bash
-python code/sapien_env/execute_generator_grasp.py \
+python -m sapien_env.execute_generator_grasp \
   --env-id AnyGraspDexGraspNetPick-v1 \
   --hand-type sharpa_wave_right \
   --generator-checkpoint path/to/generator.pt \
@@ -95,13 +95,13 @@ object pose are recorded in `summary.json`. Configure the support height with
 List all parameters:
 
 ```bash
-python code/sapien_env/execute_generator_grasp.py --help
+python -m sapien_env.execute_generator_grasp --help
 ```
 
-The module entry point is also available when `code` is on `PYTHONPATH`:
+Direct script execution is also available from the repository root:
 
 ```bash
-PYTHONPATH=code python -m sapien_env.execute_generator_grasp --help
+python sapien_env/execute_generator_grasp.py --help
 ```
 
 ## Outputs
