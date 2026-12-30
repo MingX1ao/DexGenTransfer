@@ -109,7 +109,7 @@ from grasp_generator.retargeting.hand_registry import get_hand_adapter
 
 cloud = trimesh.load("data/scene_points_world.ply", process=False)
 config = GeneratorRuntimeConfig(
-    generator_checkpoint=Path("checkpoints/grasp_generator/dexgentransfer_group3_ema.pt"),
+    generator_checkpoint=Path("checkpoints/generator/dexgentransfer_group3_ema.pt"),
     segmentation_checkpoint=None,
     device="cpu",
 )

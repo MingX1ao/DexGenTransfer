@@ -16,8 +16,8 @@ and refines finger contacts using its own geometry, without further training.
 | Goal | Start here | Inputs you supply |
 | --- | --- | --- |
 | Prepare data and train a generator | [Grasp generator](grasp_generator/README.md) | DexGraspNet or GRAB source data for preprocessing, packed samples for training |
-| Generate a robot grasp from the included point cloud | [Offline inference](grasp_generator/README.md#offline-inference) | World-frame generator weights and MANO |
-| Plan a grasp and simulate a lift | [SAPIEN execution](sapien_env/README.md#run-a-grasp) | World-frame generator weights, MANO, RoboDex and object assets |
+| Generate a robot grasp from the included point cloud | [Offline inference](grasp_generator/README.md#offline-inference) | [Generator weights](#pretrained-generator) and MANO |
+| Plan a grasp and simulate a lift | [SAPIEN execution](sapien_env/README.md#run-a-grasp) | [Generator weights](#pretrained-generator), MANO, RoboDex and object assets |
 | Train the two Panda gripper experts | [PPO training](gripper2dex/README.md) | ManiSkill assets, LeRobot demonstrations and the trolley model for the strawberry task |
 
 The checkout includes the [hand models](docs/assets.md#generator-and-retargeting),
@@ -37,6 +37,21 @@ cd DexGenTransfer
 conda env create -f environment.yml
 conda activate DexGenTransfer
 ```
+
+### Pretrained generator
+
+Download the Group 3 generator from [GitHub Releases](https://github.com/MingX1ao/DexGenTransfer/releases)
+([weight-v1.0](https://github.com/MingX1ao/DexGenTransfer/releases/tag/weight-v1.0)).
+For inference with any of the five hands, choose the standalone exponential
+moving average (EMA) weights.
+
+| Download | Local path | Contents |
+| --- | --- | --- |
+| EMA weights | `checkpoints/generator/dexgentransfer_group3_ema.pt` | Inference weights and normalization settings |
+| Full Group 3 checkpoint | `checkpoints/generator/group3/best.pt` | Model weights, EMA weights and optimizer state |
+
+Both files use EMA weights by default. See the [checkpoint guide](checkpoints/README.md#grasp-generator)
+to select the original model weights or inspect the training run.
 
 ### Try the generator on CPU
 

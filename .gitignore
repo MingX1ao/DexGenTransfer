@@ -23,6 +23,7 @@ wandb/
 *.pth
 *.ckpt
 *.safetensors
+checkpoints/
 !checkpoints/gripper2dex/ckpt_676.pt
 !checkpoints/gripper2dex/ckpt_701.pt
 

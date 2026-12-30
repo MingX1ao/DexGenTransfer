@@ -28,10 +28,22 @@ New checkpoints are written under `runs/`.
 
 ## Grasp generator
 
-Supply a generator checkpoint separately. For example, place an EMA inference
-export at `checkpoints/grasp_generator/dexgentransfer_group3_ema.pt`, or use
-a [trained generator](../grasp_generator/README.md#train-the-grasp-generator)
-from `outputs/`. The PPO policies above cannot be passed to `--generator-checkpoint`.
+Download the [pretrained generator](../README.md#pretrained-generator) from
+[GitHub Releases](https://github.com/MingX1ao/DexGenTransfer/releases).
+The standalone EMA file and the full Group 3 checkpoint come from epoch 45.
+The [offline example](../grasp_generator/README.md#offline-inference) and
+[SAPIEN commands](../sapien_env/README.md#run-a-grasp) use
+`checkpoints/generator/dexgentransfer_group3_ema.pt`.
+
+To use the full checkpoint, set `--generator-checkpoint checkpoints/generator/group3/best.pt`.
+The runtime selects EMA by default. To use the original model parameters,
+add `--generator-weights model` in SAPIEN or set `generator_weights="model"`
+in `GeneratorRuntimeConfig`. The full checkpoint stores Linux paths. On
+Windows, use the standalone EMA file.
+
+The `group3/` run also contains `args.json` (training configuration),
+`metrics.jsonl` (per-epoch metrics) and `summary.json` (run summary).
+These files are optional for inference.
 
 The [runtime loader](../grasp_generator/inference/checkpoint.py) expects
 `model_state_dict`, the training normalization and input settings, and the
@@ -40,10 +52,6 @@ MANO pose convention. For world-frame inference the checkpoint must include
 `pointcloud_view = fused`. By default the loader applies
 `ema_state_dict.shadow` when present. A standalone EMA export stores the
 merged weights directly in `model_state_dict`.
-
-The example filename refers to a local export of group 3 at epoch 45. It was
-used to check offline inference on the five supported hands. It is not a
-published paper checkpoint.
 
 Segmentation weights are optional. Without them, the runtime selects points
 above the tabletop. Only open files from trusted sources.

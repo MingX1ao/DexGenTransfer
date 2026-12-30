@@ -48,7 +48,7 @@ python -m sapien_env.execute_generator_grasp \
   --robodex-root data/githubRepo/RoboDex \
   --env-id SharpaPickSpecificSingleYCB-v1 \
   --hand-type sharpa_wave_right \
-  --generator-checkpoint checkpoints/grasp_generator/dexgentransfer_group3_ema.pt \
+  --generator-checkpoint checkpoints/generator/dexgentransfer_group3_ema.pt \
   --obj-id 2 --seed 0 \
   --output-dir outputs/sapien_env/ycb_obj2
 ```
@@ -70,7 +70,7 @@ For DexGraspNet objects, select the registered DexGraspNet environment:
 python -m sapien_env.execute_generator_grasp \
   --env-id AnyGraspDexGraspNetPick-v1 \
   --hand-type sharpa_wave_right \
-  --generator-checkpoint checkpoints/grasp_generator/dexgentransfer_group3_ema.pt \
+  --generator-checkpoint checkpoints/generator/dexgentransfer_group3_ema.pt \
   --obj-id 2 --seed 0 \
   --output-dir outputs/sapien_env/dexgraspnet_obj2 \
   --execute
