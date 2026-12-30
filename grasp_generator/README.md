@@ -91,10 +91,12 @@ Training writes `args.json`, `metrics.jsonl`, `best.pt` and
 
 ## Offline inference
 
-The following example accepts a fused world-frame PLY point cloud in meters.
-The table is at z = 0. Supply the [generator weights](../checkpoints/README.md#grasp-generator),
-MANO and the selected hand's URDF and meshes. This example generates a grasp
-and fits landmarks without starting a simulator.
+The [example scene](../data/scene_points_world.ply) shows a YCB cracker box
+on a table at z = 0. The two cameras contribute 4,096 points each in world
+coordinates, in meters. The hand models and scene are included. Supply the
+[generator weights](../checkpoints/README.md#grasp-generator) and
+[MANO](../docs/assets.md#generator-and-retargeting) to run this example
+without a simulator.
 
 ```bash
 python - <<'PY'
@@ -118,7 +120,8 @@ print(dict(zip(result.robot_joint_names, result.robot_joints)))
 PY
 ```
 
-The runtime uses a 2 mm height threshold and resamples the object to 2,048
+Replace `allegro_hand_right` with any [supported hand](../README.md#supported-hands)
+to reuse the same observation. The runtime uses a 2 mm height threshold and resamples the object to 2,048
 points by default. The returned joint angles are in radians. For geometric
 contact refinement, see the next section.
 

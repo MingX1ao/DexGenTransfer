@@ -32,7 +32,7 @@ the repository root with a working SAPIEN renderer.
 | --- | --- | --- |
 | RoboDex | `data/githubRepo/RoboDex` | `--robodex-root` |
 | MANO | `data/HandsAndObejects/mano` | `--mano-root` |
-| Robot hands | `data/HandsAndObejects/hands` | `--hand-assets-root` |
+| [Bundled robot hands](../data/HandsAndObejects/hands/) | `data/HandsAndObejects/hands` | `--hand-assets-root` |
 | DexGraspNet meshes | `data/githubRepo/DexGraspNet/meshdata` | `--dexgraspnet-mesh-root` |
 
 Supply a [generator checkpoint](../checkpoints/README.md#grasp-generator)

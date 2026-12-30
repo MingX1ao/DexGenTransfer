@@ -26,14 +26,13 @@ from gripper2dex.task.robots.hand_controller_gains import (
 )
 
 
+_URDF_DIR = Path(__file__).resolve().parents[1] / "assets" / "urdf"
+
+
 @register_agent()
 class PandaSharpaHandRight(BaseAgent):
     uid = "panda_sharpa_hand_right"
-    _urdf_path = (
-        Path(__file__).parent.parent
-        / "assets" / "urdf" / "panda_sharpa_hand_right.urdf"
-    )
-    urdf_path = str(_urdf_path.resolve())
+    urdf_path = str(_URDF_DIR / "panda_sharpa_hand_right.urdf")
 
     arm_joint_names = [
         "panda_joint1", "panda_joint2", "panda_joint3", "panda_joint4",
@@ -221,112 +220,12 @@ class PandaSharpaHandRight(BaseAgent):
         return self.palm_link.pose.p
 
 
-# The elbow turns the hand by 90 degrees relative to the flange.
-_ANGLED_MOUNT_RPY = "-1.4228 -1.5545 -2.4223"
-
-_ELBOW_L1 = 0.032        # m, flange face -> segment-2 axis (along link8 +z)
-_ELBOW_L2 = 0.028        # m, flange axis -> hand mount face (along _ELBOW_DW)
-_ELBOW_DW = (0.7626, -0.6468, 0.0)  # segment-2 dir in link8 frame = mount
-                                    # rotation applied to the hand's forward
-                                    # axis, z-projected + normalized (true 90°)
-_ELBOW_R = 0.020         # m, barrel radius (Ø40)
-_ELBOW_MASS = 0.15       # kg, hollow-aluminium estimate — weigh & match the
-                         # real bracket when it exists (it adds arm payload)
-
-# Hand mount origin in the bracket/link8 frame (bracket->hand joint xyz).
-_ELBOW_XYZ = (_ELBOW_L2 * _ELBOW_DW[0], _ELBOW_L2 * _ELBOW_DW[1], _ELBOW_L1)
-
-
-def _generate_elbow_assets():
-    """Generate the elbow visual + collision meshes (cached; link8 frame) and
-    return (mesh_dir_relpath, inertial_dict). Visual = plates + barrels +
-    corner sphere concatenated; collision = TWO convex hulls (one per segment,
-    solid). A 1 mm air gap is left under the flange face so the bracket never
-    parks a permanent zero-impulse contact against panda_link7's collar."""
-    import trimesh
-    urdf_dir = PandaSharpaHandRight._urdf_path.parent
-    mdir = urdf_dir / "angled_mount"
-    mdir.mkdir(exist_ok=True)
-    vis_f, colA_f, colB_f = mdir / "elbow_visual.obj", mdir / "elbow_col_a.obj", mdir / "elbow_col_b.obj"
-    dW = np.array(_ELBOW_DW)
-    L1, L2, r = _ELBOW_L1, _ELBOW_L2, _ELBOW_R
-
-    def _cyl(radius, z0, z1, axis):
-        c = trimesh.creation.cylinder(radius=radius, height=z1 - z0, sections=48)
-        c.apply_translation([0, 0, (z0 + z1) / 2])
-        if axis is not None:                       # rotate +z onto `axis`
-            c.apply_transform(trimesh.geometry.align_vectors([0, 0, 1], axis))
-        return c
-
-    if not (vis_f.exists() and colA_f.exists() and colB_f.exists()):
-        plate1 = _cyl(0.030, 0.001, 0.006, None)               # Ø60 flange plate (1 mm gap)
-        seg1 = _cyl(r, 0.004, L1, None)                        # vertical barrel
-        corner = trimesh.creation.icosphere(radius=r, subdivisions=2)
-        corner.apply_translation([0, 0, L1])                   # rounded elbow
-        seg2 = _cyl(r, 0.0, L2 - 0.004, dW)                    # horizontal barrel
-        seg2.apply_translation([0, 0, L1])
-        plate2 = _cyl(0.023, L2 - 0.004, L2, dW)               # Ø46 hand plate
-        plate2.apply_translation([0, 0, L1])
-        trimesh.util.concatenate([plate1, seg1, corner, seg2, plate2]).export(str(vis_f))
-        trimesh.Trimesh(vertices=np.vstack([plate1.vertices, seg1.vertices])
-                        ).convex_hull.export(str(colA_f))
-        trimesh.Trimesh(vertices=np.vstack([corner.vertices, seg2.vertices, plate2.vertices])
-                        ).convex_hull.export(str(colB_f))
-    # Inertial estimate: full convex fill of the bracket, scaled to _ELBOW_MASS.
-    hull = trimesh.Trimesh(vertices=np.vstack([
-        trimesh.load(str(f), process=False, force="mesh").vertices
-        for f in (colA_f, colB_f)])).convex_hull
-    hull.density = _ELBOW_MASS / hull.volume
-    com = hull.center_mass
-    I = hull.moment_inertia                                    # about COM, link frame
-    inertial = dict(mass=_ELBOW_MASS, com=com,
-                    ixx=I[0, 0], iyy=I[1, 1], izz=I[2, 2],
-                    ixy=I[0, 1], ixz=I[0, 2], iyz=I[1, 2])
-    return "angled_mount", inertial
-
-
-def _generate_angled_urdf() -> str:
-    """Insert the elbow bracket between the flange and the hand."""
-    rel, ine = _generate_elbow_assets()
-    base = PandaSharpaHandRight._urdf_path
-    out = base.with_name("panda_sharpa_hand_right_angled.urdf")
-    text = base.read_text()
-    marker = '<joint name="panda_to_sharpa_hand_joint" type="fixed">'
-    i = text.index(marker)
-    j = text.index("</joint>", i) + len("</joint>")
-    block = f"""<link name="angle_bracket">
-    <inertial>
-      <origin rpy="0 0 0" xyz="{ine['com'][0]:.5f} {ine['com'][1]:.5f} {ine['com'][2]:.5f}"/>
-      <mass value="{ine['mass']:.3f}"/>
-      <inertia ixx="{ine['ixx']:.3e}" iyy="{ine['iyy']:.3e}" izz="{ine['izz']:.3e}" ixy="{ine['ixy']:.3e}" ixz="{ine['ixz']:.3e}" iyz="{ine['iyz']:.3e}"/>
-    </inertial>
-    <visual><geometry><mesh filename="{rel}/elbow_visual.obj"/></geometry></visual>
-    <collision><geometry><mesh filename="{rel}/elbow_col_a.obj"/></geometry></collision>
-    <collision><geometry><mesh filename="{rel}/elbow_col_b.obj"/></geometry></collision>
-  </link>
-  <joint name="panda_to_bracket_joint" type="fixed">
-    <origin rpy="0 0 0" xyz="0 0 0"/>
-    <parent link="panda_link8"/>
-    <child link="angle_bracket"/>
-  </joint>
-  <joint name="panda_to_sharpa_hand_joint" type="fixed">
-    <origin rpy="{_ANGLED_MOUNT_RPY}" xyz="{_ELBOW_XYZ[0]:.5f} {_ELBOW_XYZ[1]:.5f} {_ELBOW_XYZ[2]:.5f}"/>
-    <parent link="angle_bracket"/>
-    <child link="right_hand_wrist"/>
-  </joint>"""
-    text = text[:i] + block + text[j:]
-    if not out.exists() or out.read_text() != text:
-        out.write_text(text)
-    return str(out.resolve())
-
-
 @register_agent()
 class PandaSharpaHandRightAngled(PandaSharpaHandRight):
     """Sharpa right hand on a 90-degree flange mount."""
 
     uid = "panda_sharpa_hand_right_angled"
-    urdf_path = _generate_angled_urdf()
-
+    urdf_path = str(_URDF_DIR / "panda_sharpa_hand_right_angled.urdf")
 
     # Avoid bit 29, reserved for disabling self-collisions.
     _SELF_COLLISION_IGNORE_BASE_BIT = 24

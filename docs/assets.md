@@ -1,8 +1,9 @@
 # Data and assets
 
-Start with the resources needed for your workflow. Paths below are relative
-to the repository root. Keep the spelling `HandsAndObejects` if you use the
-defaults. This matches the original asset directory.
+The repository includes the robot descriptions, hand meshes and a sample
+observation. The additional downloads depend on your workflow. Paths below
+are relative to the repository root. Keep the spelling `HandsAndObejects` to
+match the original asset layout.
 
 ## Generator and retargeting
 
@@ -12,22 +13,27 @@ the model license. The right-hand pipeline reads
 also requires `MANO_LEFT.pkl`. Use `--mano-asset-root` for dataset builders
 or `--mano-root` for simulation, pointing to the directory containing `models/`.
 
-Place the target hand's URDF and referenced meshes under
-`data/HandsAndObejects/hands/` or set `--hand-assets-root`. Preserve mesh
-paths and joint and link names. The [hand registry](../grasp_generator/retargeting/hand_registry.py)
-selects these files.
+The [offline example](../grasp_generator/README.md#offline-inference) reads
+[scene_points_world.ply](../data/scene_points_world.ply), a simulated
+observation of YCB 003 (cracker box). It contains 8,192 points in meters in
+the `robodex_world_z_up` frame. It needs a [trained generator](../checkpoints/README.md#grasp-generator)
+and the MANO right-hand model. It does not need a separate object mesh.
+
+The [hand registry](../grasp_generator/retargeting/hand_registry.py) uses the
+following files in [the hand asset root](../data/HandsAndObejects/hands/).
 
 | Hand | URDF relative to the hand asset root |
 | --- | --- |
-| Allegro | `allegro_hand/allegro_hand_right_glb.urdf` |
-| LEAP | `leap_hand/leap_hand_right_glb.urdf` |
-| Shadow | `shadow_hand/shadow_hand_right.urdf` |
-| Sharpa Wave | `right_sharpa_wave/right_sharpa_wave_with_wrist.urdf` |
-| Wuji Hand 2 | `Wuji_hand2/hand2_beta1/body/urdf/right.urdf` |
+| Allegro | [`allegro_hand/allegro_hand_right_glb.urdf`](../data/HandsAndObejects/hands/allegro_hand/allegro_hand_right_glb.urdf) |
+| LEAP | [`leap_hand/leap_hand_right_glb.urdf`](../data/HandsAndObejects/hands/leap_hand/leap_hand_right_glb.urdf) |
+| Shadow | [`shadow_hand/shadow_hand_right.urdf`](../data/HandsAndObejects/hands/shadow_hand/shadow_hand_right.urdf) |
+| Sharpa Wave | [`right_sharpa_wave/right_sharpa_wave_with_wrist.urdf`](../data/HandsAndObejects/hands/right_sharpa_wave/right_sharpa_wave_with_wrist.urdf) |
+| Wuji Hand 2 | [`Wuji_hand2/hand2_beta1/body/urdf/right.urdf`](../data/HandsAndObejects/hands/Wuji_hand2/hand2_beta1/body/urdf/right.urdf) |
 
-The robot models use project-specific frames and link names. Check the
-mapping in the corresponding [adapter](../grasp_generator/retargeting/)
-before substituting a vendor model.
+The [left Allegro model](../data/HandsAndObejects/hands/allegro_hand/allegro_hand_left_glb.urdf)
+is available for geometry and simulation. The generator targets right hands.
+To use another asset root, set `--hand-assets-root` and preserve mesh paths,
+link names and frames used by the [adapters](../grasp_generator/retargeting/).
 
 ## Training data
 
@@ -50,9 +56,8 @@ before substituting a vendor model.
 Use a compatible RoboDex checkout at `data/githubRepo/RoboDex` or set
 `--robodex-root`. It must provide `task/grasping.py` with
 `DexPickSingleYCBEnv`, the selected task and the required robot modules.
-Sharpa simulation also reads
-`task/assets/urdf/panda_sharpa_hand_right_handonly.urdf` from RoboDex.
-The simulator writes a derived `*_physical_root.urdf` beside the source URDF.
+All five hands use the same source URDF for retargeting and free-hand
+simulation. The simulator writes an ignored `*_physical_root.urdf` beside it.
 
 For YCB objects, point `MS_ASSET_DIR` to your ManiSkill asset directory.
 The standard layout contains `assets/mani_skill2_ycb/info_pick_v0.json`
@@ -61,11 +66,23 @@ and `assets/mani_skill2_ycb/models/`. For DexGraspNet objects, point
 
 ## PPO experts
 
-The [training shortcuts](../gripper2dex/README.md) use local ManiSkill assets
-and LeRobot demonstrations. The mobile-base task needs
-`gripper2dex/task/assets/urdf/panda_gripper_mobile_base.urdf` and its
-referenced meshes. Preserve the relative structure of RoboDex's
-`task/assets/` when supplying those files.
+Both [training shortcuts](../gripper2dex/README.md) use local ManiSkill YCB
+assets and LeRobot demonstrations. The [robot descriptions](../gripper2dex/task/assets/urdf/)
+include the mobile-base Panda and the straight and angled Sharpa assemblies.
+The Sharpa assemblies share meshes with the free hand.
+
+Only `train-strawberry` needs the PartNet-Mobility trolley (model 22870).
+Obtain it through [SAPIEN](https://huggingface.co/datasets/sapien-sim/PartNetMobility)
+under the provider's access terms. Copy its `textured_objs/` and `images/`
+directories into the ignored `gripper2dex/task/assets/mobile_base_meshes/`
+directory. For example, after extracting 22870, run the following from the
+repository root.
+
+```bash
+TROLLEY=/absolute/path/to/22870
+mkdir -p gripper2dex/task/assets/mobile_base_meshes
+cp -R "$TROLLEY/textured_objs" "$TROLLEY/images" gripper2dex/task/assets/mobile_base_meshes/
+```
 
 ## Local files
 

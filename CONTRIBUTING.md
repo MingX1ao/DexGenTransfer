@@ -24,10 +24,12 @@ bash -n gripper2dex/train_ppo.sh
 git diff --check
 ```
 
-Keep datasets, model files, robot assets, generated media and training logs
-out of pull requests. Use [the asset layout](docs/assets.md) when documenting
-local inputs. For a new hand, document its joint order, landmark mapping,
-orientation convention, contact surfaces and simulation UID.
+Keep datasets, model weights, generated media and training logs out of pull
+requests. For robot assets, include only referenced geometry, preserve
+upstream licenses and document the source in [third-party notices](THIRD_PARTY_NOTICES.md).
+Check mesh paths and filename case on Linux. For a new hand, document its
+[asset layout](docs/assets.md), joint order, landmark mapping, orientation
+convention, contact surfaces and simulation UID.
 
 For sensitive issues, contact a maintainer privately before posting logs or
 a reproduction publicly.

@@ -16,14 +16,14 @@ and refines finger contacts using its own geometry, without further training.
 | Goal | Start here | Inputs you supply |
 | --- | --- | --- |
 | Prepare data and train a generator | [Grasp generator](grasp_generator/README.md) | DexGraspNet or GRAB source data for preprocessing, packed samples for training |
-| Generate a robot grasp from a saved point cloud | [Offline inference](grasp_generator/README.md#offline-inference) | World-frame weights, a point cloud, MANO and a hand model |
-| Plan a grasp and simulate a lift | [SAPIEN execution](sapien_env/README.md#run-a-grasp) | World-frame weights, hand assets, RoboDex and object assets |
-| Train the two Panda gripper experts | [PPO training](gripper2dex/README.md) | ManiSkill assets and LeRobot demonstrations |
+| Generate a robot grasp from the included point cloud | [Offline inference](grasp_generator/README.md#offline-inference) | World-frame generator weights and MANO |
+| Plan a grasp and simulate a lift | [SAPIEN execution](sapien_env/README.md#run-a-grasp) | World-frame generator weights, MANO, RoboDex and object assets |
+| Train the two Panda gripper experts | [PPO training](gripper2dex/README.md) | ManiSkill assets, LeRobot demonstrations and the trolley model for the strawberry task |
 
-The checkout includes [two gripper policies](checkpoints/README.md). Generator
-weights, training data, MANO models and simulation assets are absent from
-the source tree. The full gripper-to-hand policy transfer
-experiment and real-robot deployment scripts are outside this release.
+The checkout includes the [hand models](docs/assets.md#generator-and-retargeting),
+a [sample point cloud](data/scene_points_world.ply), [Panda robot assets](gripper2dex/task/assets/)
+and [two gripper policies](checkpoints/README.md). The full gripper-to-hand
+policy transfer experiment and real-robot deployment scripts are outside this release.
 
 ## Getting started
 

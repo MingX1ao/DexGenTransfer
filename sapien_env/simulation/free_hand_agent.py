@@ -309,8 +309,8 @@ def register_free_shadow_agent(hand_assets_root: Path = DEFAULT_HAND_ASSETS) -> 
     return FREE_SHADOW_ROBOT_UID
 
 
-def register_free_sharpa_agent() -> str:
-    """Register the RoboDex Sharpa hand-only URDF as a ManiSkill agent."""
+def register_free_sharpa_agent(hand_assets_root: Path = DEFAULT_HAND_ASSETS) -> str:
+    """Use the same Sharpa wrist and hand geometry as the retargeter."""
     from mani_skill.agents.registration import REGISTERED_AGENTS, register_agent
     from task.robots.panda_sharpa_hand_right import PandaSharpaHandRight
 
@@ -332,9 +332,9 @@ def register_free_sharpa_agent() -> str:
             )
         }
         urdf_path = _physical_free_hand_urdf(
-            Path(PandaSharpaHandRight.urdf_path).with_name("panda_sharpa_hand_right_handonly.urdf"),
+            hand_assets_root / "right_sharpa_wave" / "right_sharpa_wave_with_wrist.urdf",
             source_root_link="right_hand_wrist",
-            output_name="panda_sharpa_hand_right_handonly_physical_root.urdf",
+            output_name="right_sharpa_wave_with_wrist_physical_root.urdf",
         )
         keyframes = _rest_keyframe(PandaSharpaHandRight.hand_joint_names)
 
@@ -421,8 +421,7 @@ FREE_HAND_REGISTRATIONS = {
     FREE_LEAP_ROBOT_UID: register_free_leap_agent,
     FREE_SHADOW_ROBOT_UID: register_free_shadow_agent,
     FREE_WUJI_HAND2_BETA1_ROBOT_UID: register_free_wuji_hand2_beta1_agent,
-    # Sharpa uses RoboDex's hand-only URDF for simulation.
-    FREE_SHARPA_ROBOT_UID: lambda root: register_free_sharpa_agent(),
+    FREE_SHARPA_ROBOT_UID: register_free_sharpa_agent,
 }
 FREE_HAND_ROBOT_UIDS = tuple(FREE_HAND_REGISTRATIONS)
 

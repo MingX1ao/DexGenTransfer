@@ -1,6 +1,13 @@
-# Local datasets, licensed assets, third-party checkouts and manuscript
-/data/
-/gripper2dex/task/assets/
+# Only the hand models and the example observation ship under data.
+/data/*
+!/data/scene_points_world.ply
+!/data/HandsAndObejects/
+/data/HandsAndObejects/*
+!/data/HandsAndObejects/hands/
+/gripper2dex/task/assets/mobile_base_meshes/
+*_physical_root.urdf
+
+# Local checkouts, manuscript and separately licensed MANO files
 /bps_torch/
 /_ICRA_2027_DexGenTransfer/
 MANO_*.pkl

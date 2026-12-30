@@ -12,8 +12,10 @@ of the external RoboDex checkout used by [SAPIEN planning](../sapien_env/README.
 ## Prepare demonstrations and assets
 
 Use the [shared environment](../README.md#getting-started) and
-[asset layout](../docs/assets.md#ppo-experts). Run the following commands
-from the repository root in Bash. The shortcuts use these defaults.
+[asset layout](../docs/assets.md#ppo-experts). The robot descriptions and
+Panda meshes are included. For `train-strawberry`, also install the
+[PartNet-Mobility trolley](../docs/assets.md#ppo-experts). Run the following
+commands from the repository root in Bash. The shortcuts use these defaults.
 
 | Environment variable | Default |
 | --- | --- |
