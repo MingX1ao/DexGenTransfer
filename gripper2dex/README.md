@@ -1,73 +1,46 @@
-# gripper2dex PPO reproduction
+# Panda gripper experts
 
-This directory is a minimal standalone port of two gripper pick-and-place PPO
-experts. At runtime, it neither imports code from nor writes files to
-`data/githubRepo/RoboDex` or `data/githubRepo/RoboDex-yimin-algo-check`.
+Train two PPO policies with behavior cloning and resets from demonstration
+states. The training code registers two ManiSkill tasks and runs independently
+of the external RoboDex checkout used by [SAPIEN planning](../sapien_env/README.md).
 
-## Porting Scope
+| Shortcut | Task | Object |
+| --- | --- | --- |
+| `train-box` | `PickSpecificSingleYCB-v1` | Cracker box, YCB 003 |
+| `train-strawberry` | `MobileBaseGripperPickSpecificSingleYCB-v1` | Strawberry, YCB 012 |
 
-| Component | Source | Notes |
-|---|---|---|
-| Panda `pd_joint_pos`, impedance controller, mobile-base robot, URDF/mesh | `data/githubRepo/RoboDex` | Uses implementations and assets from the validated simulation repository |
-| Fixed-base YCB pick scene | `data/githubRepo/RoboDex` | Preserves the repository's scene, observations, rewards, camera, and physics configuration |
-| Strawberry mobile-base scene additions | `data/githubRepo/RoboDex-yimin-algo-check` | Adds only the base pose, table offset, fixed target, spawn range, and 400 Hz configuration required by this expert |
-| PPO, BC, demo-init, delta action | `data/githubRepo/RoboDex-yimin-algo-check` | Preserves expert training semantics |
-| Path resolution | Algorithm repository implementation | By default, resolves storage paths against the repository root and demonstration paths against `data/`, independently of the working directory at launch |
+## Prepare demonstrations and assets
 
-Other tasks, dexterous hands, offline RL, Diffusion/GR00T training entry points,
-and data collection scripts are outside the porting scope. `task` registers only:
+Use the [shared environment](../README.md#getting-started) and
+[asset layout](../docs/assets.md#ppo-experts). Run the following commands
+from the repository root in Bash. The shortcuts use these defaults.
 
-- `PickSpecificSingleYCB-v1`
-- `MobileBaseGripperPickSpecificSingleYCB-v1`
+| Environment variable | Default |
+| --- | --- |
+| `PYTHON_BIN` | `python` from the active environment |
+| `MS_ASSET_DIR` | `data/ms_asset` |
+| `BOX_DEMOS` | `data/demos/env_PickSpecificSingleYCB-v1__obj_003` |
+| `STRAWBERRY_DEMOS` | `data/demos/env_MobileBaseGripperPickSpecificSingleYCB-v1__obj_012` |
+| `HF_HOME` | `.cache/huggingface` |
 
-## Code Structure
-
-```text
-gripper2dex/
-  ppo.py          # PPO policy network, optimization, and checkpoints
-  config.py       # Training arguments
-  train_ppo.py    # PPO training with BC and demo-init
-  train_ppo.sh    # Training shortcuts for the box and strawberry tasks
-  task/           # YCB scenes, simulation configuration, and robot controllers
-  utils/          # Demonstration data, logging, paths, and ManiSkill integration
-```
+A demonstration root contains `meta/info.json` and Parquet files under
+`data/`. The loader reads `episode_index`, `frame_index`, `observation.state`
+and `action`. Demonstration resets also require `observation.environment_state`
+and its flattened field names in the metadata. The strawberry task uses
+400 Hz simulation and 20 Hz control to match its recordings.
 
 ## Training
 
-Run from the repository root in Bash:
-
 ```bash
-GPU_ID=0 bash gripper2dex/train_ppo.sh train-box
-GPU_ID=0 bash gripper2dex/train_ppo.sh train-strawberry
+bash gripper2dex/train_ppo.sh train-box
+bash gripper2dex/train_ppo.sh train-strawberry
 ```
 
-Create the shared environment with `conda env create -f environment.yml` and
-activate it with `conda activate DexGenTransfer`. The training entry point is
-`python -m gripper2dex.train_ppo`, run from the repository root. The shortcut
-script uses `python` from the active environment and also works when launched
-from another directory.
+Each shortcut starts a separate training job. The defaults use CPU PhysX,
+one training environment and one evaluation environment. Both policies use
+300 steps per rollout and seven joint deltas followed by a gripper action.
 
-Supply robot URDFs and meshes under `gripper2dex/task/assets/` and the ManiSkill
-assets required by the tasks. Robot assets are not included in this checkout.
-Default shortcut paths and overrides are:
-
-| Resource | Default | Override |
-| --- | --- | --- |
-| Python interpreter | `python` from the active environment | `PYTHON_BIN` |
-| ManiSkill assets | `data/ms_asset` | `MS_ASSET_DIR` |
-| Box demonstrations | `data/demos/env_PickSpecificSingleYCB-v1__obj_003` | `BOX_DEMOS` |
-| Strawberry demonstrations | `data/demos/env_MobileBaseGripperPickSpecificSingleYCB-v1__obj_012` | `STRAWBERRY_DEMOS` |
-| Hugging Face cache | `.cache/huggingface` | `HF_HOME` |
-
-All paths above are resolved against the repository root by the shortcut script.
-
-The default CPU PhysX configuration is `SIM_BACKEND=physx_cpu`, `TRAIN_ENVS=1`,
-`TRAIN_EVAL_ENVS=1`, and `POLICY_CUDA=0`. `GPU_ID` selects the CUDA device.
-Periodic validation during training is used to monitor convergence. Logs and
-checkpoints are written to `runs/<exp_name>`; use
-`ROBODEX_RUNS_ROOT` to set the output root directory.
-
-Once GPU PhysX is confirmed to be available, use the original training scale:
+For GPU training, select a visible device and the GPU PhysX backend.
 
 ```bash
 GPU_ID=0 SIM_BACKEND=physx_cuda POLICY_CUDA=1 \
@@ -75,16 +48,20 @@ GPU_ID=0 SIM_BACKEND=physx_cuda POLICY_CUDA=1 \
   bash gripper2dex/train_ppo.sh train-box
 ```
 
-## Training Conventions
+The scripts respect an existing `CUDA_VISIBLE_DEVICES` and use the first
+visible device. TensorBoard logs and checkpoints go to `runs/<exp_name>/`.
+SwanLab logging is opt-in via `--track` on the Python entry point.
 
-- `--action-delta-dims 7` specifies that the first 7 dimensions are Panda joint deltas.
-- `num_steps` and `num_eval_steps` are both 300.
-- Strawberry demonstrations use 400 Hz simulation and 20 Hz control.
-- Training batch sizes and throughput with a single CPU PhysX environment differ from GPU training with 512 environments.
-- PPO checkpoints use `state_dict`, with network dimensions `obs_dim=45` and `act_dim=8`.
+```bash
+python -m gripper2dex.train_ppo --help
+```
 
-Existing PPO weights are in [checkpoints/gripper2dex](../checkpoints/README.md).
-Relative checkpoint arguments now resolve against the repository root. To reuse
-the former package-local storage layout, set `ROBODEX_STORAGE_ROOT` to the
-absolute path of `gripper2dex/`; `ROBODEX_DATA_ROOT` and `ROBODEX_RUNS_ROOT`
-can also override demonstration and run directories independently.
+The Python CLI resolves relative checkpoint paths under `ROBODEX_STORAGE_ROOT`
+(default repository root) and demonstration paths under `ROBODEX_DATA_ROOT`
+(default `data/` under the storage root). Use `ROBODEX_RUNS_ROOT` to change
+the output directory. For the Bash shortcuts, use absolute paths when
+overriding the demonstration or asset directories.
+
+See [bundled checkpoints](../checkpoints/README.md) for pretrained policies
+and [third-party notices](../THIRD_PARTY_NOTICES.md) for the source of the
+training code and controllers.

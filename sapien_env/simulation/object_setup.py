@@ -42,8 +42,8 @@ def set_object_planar_pose(
     base_env.obj.set_pose(Pose.create_from_pq(p=position, q=orientation))
 
 
-def ycb_object_specialization(obj_id: int) -> dict[str, object]:
-    obj_id = int(obj_id)
+def ycb_object_specialization(obj_id: int | None) -> dict[str, object]:
+    """Use the default presentation when no YCB ID applies."""
     return {
         "clockwise_90_about_world_z": obj_id in YCB_CLOCKWISE_90_IDS,
         "yaw_offset_deg": -90.0 if obj_id in YCB_CLOCKWISE_90_IDS else 0.0,
@@ -70,3 +70,20 @@ def raise_object_for_suspension(env, *, height_m: float) -> None:
     position = base_env.obj.pose.p.clone()
     position[:, 2] += float(height_m)
     base_env.obj.set_pose(Pose.create_from_pq(p=position, q=base_env.obj.pose.q.clone()))
+
+
+def build_object_support(env, center_xy, height_m, half_size_xy, thickness_m=0.01):
+    """Build an invisible platform colliding only with the selected object."""
+    import sapien
+
+    support_bit = 1 << 30
+    builder = env.scene.create_actor_builder()
+    builder.set_scene_idxs([0])
+    half_z = thickness_m / 2.0
+    builder.add_box_collision(half_size=[*half_size_xy, half_z])
+    builder.collision_groups = [support_bit, support_bit, 0, 0]
+    builder.initial_pose = sapien.Pose(p=[*center_xy, height_m - half_z])
+    support = builder.build_kinematic(name="anygrasp_object_support")
+    for group in (0, 1):
+        env.obj.set_collision_group_bit(group=group, bit_idx=30, bit=1)
+    return support

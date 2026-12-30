@@ -1,100 +1,67 @@
+"""Adapt the registered RoboDex YCB tasks to a free hand."""
+
 from __future__ import annotations
 
-import sapien
 import torch
+from mani_skill.utils.registration import register_env
+from mani_skill.utils.structs.pose import Pose
 
 from sapien_env.simulation.free_hand_agent import (
-    FREE_ALLEGRO_ROBOT_UID,
-    FREE_LEAP_ROBOT_UID,
-    FREE_SHARPA_ROBOT_UID,
-    FREE_SHADOW_ROBOT_UID,
-    FREE_WUJI_HAND2_BETA1_ROBOT_UID,
-    FREE_WUJI_ROBOT_UID,
+    FREE_HAND_ROBOT_UIDS,
+    evaluate_free_hand,
+    reset_free_hand,
 )
+from sapien_env.simulation.object_setup import build_object_support
 
 
-FREE_HAND_ROBOT_UIDS = (
-    FREE_ALLEGRO_ROBOT_UID,
-    FREE_LEAP_ROBOT_UID,
-    FREE_SHARPA_ROBOT_UID,
-    FREE_SHADOW_ROBOT_UID,
-    FREE_WUJI_HAND2_BETA1_ROBOT_UID,
-    FREE_WUJI_ROBOT_UID,
-)
+def configure_ycb_env(env_class, env_id, center_xy, height_m, half_size_xy):
+    env_class._free_hand_support = (center_xy, height_m, half_size_xy)
+    if not getattr(env_class, "_free_hand_configured", False):
+        _install_free_hand(env_class)
+        env_class._free_hand_configured = True
+
+    if env_id == "AnyGraspYCBPick-v1" and not getattr(env_class, "_free_hand_registered", False):
+
+        @register_env(env_id, max_episode_steps=100, asset_download_ids=["ycb"])
+        class AnyGraspYCBPickEnv(env_class):
+            """Free-hand YCB scene using RoboDex object placement."""
+
+        env_class._free_hand_registered = True
 
 
-ENV_ID = "AnyGraspYCBPick-v1"
+def _install_free_hand(env_class):
+    load_scene = env_class._load_scene
+    initialize_episode = env_class._initialize_episode
+    evaluate = env_class.evaluate
 
+    def _load_scene(self, options):
+        load_scene(self, options)
+        center, height, half_size = self._free_hand_support
+        if height is not None and self.robot_uids in FREE_HAND_ROBOT_UIDS:
+            self._object_support = build_object_support(self, center, height, half_size)
 
-def register_ycb_env() -> None:
-    from mani_skill.utils.registration import register_env
+    def _initialize_episode(self, env_idx, options):
+        uid = self.robot_uids
+        if uid not in FREE_HAND_ROBOT_UIDS:
+            return initialize_episode(self, env_idx, options)
+        # RoboDex's Sharpa branch initializes a hand from its rest keyframe.
+        self.robot_uids = "panda_sharpa_hand_right"
+        try:
+            initialize_episode(self, env_idx, options)
+        finally:
+            self.robot_uids = uid
+        reset_free_hand(self, len(env_idx))
+        center, _, _ = self._free_hand_support
+        pos = self.obj.pose.p.clone()
+        pos[env_idx, :2] += torch.as_tensor(center, dtype=pos.dtype, device=self.device)
+        self.obj.set_pose(Pose.create_from_pq(p=pos, q=self.obj.pose.q.clone()))
 
-    if getattr(register_ycb_env, "_registered", False):
-        return
-    ycb_env = _make_ycb_env_class()
-    register_env(
-        ENV_ID,
-        robot_uids="panda_wristcam",
-        obs_mode="state",
-        control_mode="pd_joint_pos",
-        render_mode="rgb_array",
-        obj_id=-1,
-        max_episode_steps=100,
-        asset_download_ids=["ycb"],
-    )(ycb_env)
-    register_ycb_env._registered = True
+    def _evaluate(self):
+        if self.robot_uids in FREE_HAND_ROBOT_UIDS:
+            return evaluate_free_hand(self)
+        return evaluate(self)
 
-
-def _make_ycb_env_class():
-    import task.grasping as grasping
-
-    class AnyGraspYCBPickEnv(grasping.DexPickSingleYCBEnv):
-        SUPPORTED_ROBOTS = [
-            *grasping.DexPickSingleYCBEnv.SUPPORTED_ROBOTS,
-            *FREE_HAND_ROBOT_UIDS,
-        ]
-
-        def _initialize_episode(self, env_idx: torch.Tensor, options: dict):
-            # Reuse RoboDex's YCB placement path through its compatible Sharpa
-            # branch, then move the hand-only agent out of the camera view.
-            robot_uid = self.robot_uids
-            self.robot_uids = "panda_sharpa_hand_right"
-            try:
-                super()._initialize_episode(env_idx, options)
-            finally:
-                self.robot_uids = robot_uid
-            batch_size = len(env_idx)
-            init_qpos = torch.as_tensor(
-                self.agent.keyframes["rest"].qpos,
-                dtype=torch.float32,
-                device=self.device,
-            ).expand(batch_size, -1).clone()
-            self.agent.reset(init_qpos)
-            self.agent.robot.set_root_pose(sapien.Pose([-1.5, 0, 0.5]))
-
-        def evaluate(self):
-            obj_to_goal_pos = self.goal_site.pose.p - self.obj.pose.p
-            is_obj_placed = (
-                torch.linalg.norm(obj_to_goal_pos, axis=1) <= self.goal_thresh
-            )
-            tip_positions = torch.stack(
-                [link.pose.p for link in self.agent.tip_links], dim=1
-            )
-            tip_distances = torch.linalg.norm(
-                tip_positions - self.obj.pose.p[:, None, :], dim=-1
-            )
-            is_grasped = torch.logical_and(
-                (tip_distances < 0.07).sum(dim=1) >= 2,
-                tip_distances.mean(dim=1) < 0.09,
-            )
-            return {
-                "is_grasped": is_grasped,
-                "obj_to_goal_pos": obj_to_goal_pos,
-                "is_obj_placed": is_obj_placed,
-                "is_robot_static": self.agent.is_static(0.2),
-                "success": torch.logical_and(
-                    is_obj_placed, self.agent.is_static(0.2)
-                ),
-            }
-
-    return AnyGraspYCBPickEnv
+    env_class.SUPPORTED_ROBOTS = [*env_class.SUPPORTED_ROBOTS, *FREE_HAND_ROBOT_UIDS]
+    env_class._load_scene = _load_scene
+    env_class._initialize_episode = _initialize_episode
+    env_class.evaluate = _evaluate

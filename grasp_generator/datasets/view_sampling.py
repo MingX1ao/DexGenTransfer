@@ -1,73 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Literal
-
 import numpy as np
 
 
-WristAxis = Literal["x", "y", "z"]
 _HIDDEN_SURFACE_IMAGE_RESOLUTION = 192
 _HIDDEN_SURFACE_CANDIDATE_MULTIPLIER = 32
-
-
-@dataclass(frozen=True)
-class SyntheticView:
-    object_T_gripper: np.ndarray
-    gripper_T_wrist: np.ndarray
-    object_T_wrist: np.ndarray
-    approach_direction_object: np.ndarray
-    object_center: np.ndarray
-
-
-def make_wrist_aligned_view(
-    *,
-    wrist_translation: np.ndarray,
-    wrist_rotation_matrix: np.ndarray,
-    object_points: np.ndarray,
-    wrist_axis: WristAxis = "x",
-    gripper_origin_offset_m: float = 0.08,
-) -> SyntheticView:
-    wrist_translation = np.asarray(wrist_translation, dtype=np.float32).reshape(3)
-    wrist_rotation = np.asarray(wrist_rotation_matrix, dtype=np.float32).reshape(3, 3)
-    object_points = np.asarray(object_points, dtype=np.float32)
-    if object_points.ndim != 2 or object_points.shape[1] != 3:
-        raise ValueError(f"object_points must have shape (N, 3), got {object_points.shape}")
-    if gripper_origin_offset_m < 0.0:
-        raise ValueError("gripper_origin_offset_m must be non-negative")
-
-    object_center = object_points.mean(axis=0).astype(np.float32)
-    approach = _axis_from_rotation(wrist_rotation, wrist_axis)
-    to_object = object_center - wrist_translation
-    if float(np.linalg.norm(to_object)) <= 1e-8:
-        raise ValueError("wrist translation must not equal object center")
-    if float(np.dot(approach, to_object)) < 0.0:
-        approach = -approach
-    approach = _normalize(approach)
-
-    y_hint = wrist_rotation[:, 1].astype(np.float32)
-    if abs(float(np.dot(_normalize(y_hint), approach))) > 0.95:
-        y_hint = wrist_rotation[:, 2].astype(np.float32)
-    z_axis = _normalize(np.cross(approach, y_hint))
-    y_axis = _normalize(np.cross(z_axis, approach))
-    object_R_gripper = np.stack([approach, y_axis, z_axis], axis=1).astype(np.float32)
-    gripper_origin = wrist_translation + approach * np.float32(gripper_origin_offset_m)
-
-    object_T_wrist = np.eye(4, dtype=np.float32)
-    object_T_wrist[:3, :3] = wrist_rotation
-    object_T_wrist[:3, 3] = wrist_translation
-    object_T_gripper = np.eye(4, dtype=np.float32)
-    object_T_gripper[:3, :3] = object_R_gripper
-    object_T_gripper[:3, 3] = gripper_origin
-    gripper_T_wrist = invert_transform(object_T_gripper) @ object_T_wrist
-
-    return SyntheticView(
-        object_T_gripper=object_T_gripper.astype(np.float32),
-        gripper_T_wrist=gripper_T_wrist.astype(np.float32),
-        object_T_wrist=object_T_wrist.astype(np.float32),
-        approach_direction_object=approach.astype(np.float32),
-        object_center=object_center.astype(np.float32),
-    )
 
 
 def sample_visible_surface_points(
@@ -115,25 +52,6 @@ def sample_visible_surface_points(
         replace=visible_points.shape[0] < num_points,
     )
     return visible_points[selected_indices].astype(np.float32)
-
-
-def transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
-    transform = np.asarray(transform, dtype=np.float32).reshape(4, 4)
-    points = np.asarray(points, dtype=np.float32)
-    return (points @ transform[:3, :3].T + transform[:3, 3]).astype(np.float32)
-
-
-def invert_transform(transform: np.ndarray) -> np.ndarray:
-    transform = np.asarray(transform, dtype=np.float32).reshape(4, 4)
-    inverse = np.eye(4, dtype=np.float32)
-    inverse[:3, :3] = transform[:3, :3].T
-    inverse[:3, 3] = -inverse[:3, :3] @ transform[:3, 3]
-    return inverse
-
-
-def _axis_from_rotation(rotation: np.ndarray, axis: WristAxis) -> np.ndarray:
-    axis_index = {"x": 0, "y": 1, "z": 2}[axis]
-    return rotation[:, axis_index].astype(np.float32)
 
 
 def _normalize(vector: np.ndarray) -> np.ndarray:

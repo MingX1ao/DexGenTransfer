@@ -14,22 +14,22 @@ if str(PACKAGE_PARENT) not in sys.path:
 
 from sapien_env.execution import (
     FreeHandExecutionConfig,
-    execute_refined_free_hand_grasp as _execute_refined_free_hand_grasp,
+    execute_refined_free_hand_grasp,
 )
 
 from sapien_env.simulation.object_setup import (
-    set_object_planar_pose as _set_object_planar_pose,
-    ycb_object_specialization as _ycb_object_specialization,
-    raise_object_for_suspension as _raise_object_for_suspension,
+    set_object_planar_pose,
+    ycb_object_specialization,
+    raise_object_for_suspension,
 )
 
 from grasp_generator.refinement.semantic_contacts import (
-    geometric_semantic_contacts as _geometric_semantic_contacts,
+    geometric_semantic_contacts,
 )
 
 from grasp_generator.retargeting.grasp_export import (
-    export_generator_outputs as _export_generator_outputs,
-    export_refined_outputs as _export_refined_outputs,
+    export_generator_outputs,
+    export_refined_outputs,
 )
 
 from sapien_env.export import save_mp4, save_rgbd_images, write_json
@@ -37,6 +37,7 @@ from grasp_generator.retargeting.hand_registry import get_hand_adapter, supporte
 from grasp_generator.inference.runtime import GeneratorRuntime, GeneratorRuntimeConfig
 from sapien_env.perception import (
     build_world_fused_generator_pointcloud,
+    camera_to_world,
     copy_rgbd_frame,
     extract_base_camera_rgbd,
 )
@@ -45,6 +46,8 @@ from grasp_generator.refinement.semantic_contact_refiner import (
     SemanticContactRefiner,
 )
 from sapien_env.simulation.robodex_env import (
+    DEXGRASPNET_ENV_ID,
+    SCENE_CAMERAS,
     add_robodex_to_path,
     make_grasping_env,
 )
@@ -62,6 +65,7 @@ def parse_args() -> argparse.Namespace:
         )
     )
     parser.add_argument("--robodex-root", default="data/githubRepo/RoboDex")
+    parser.add_argument("--dexgraspnet-mesh-root", type=Path, default=None)
     parser.add_argument("--env-id", default="SharpaPickSpecificSingleYCB-v1")
     parser.add_argument(
         "--hand-type",
@@ -86,8 +90,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--video-cameras",
         nargs="+",
-        choices=("base_camera", "side_camera"),
-        default=["base_camera", "side_camera"],
+        choices=SCENE_CAMERAS,
+        default=list(SCENE_CAMERAS),
     )
     parser.add_argument("--fps", type=int, default=20)
     parser.add_argument("--camera-width", type=int, default=640)
@@ -294,10 +298,11 @@ def main() -> None:
     hand_adapter = get_hand_adapter(args.hand_type)
     robot_uid = hand_adapter.robodex_free_hand_uid
     policy_camera = "side_camera"
-    pointcloud_cameras = ("base_camera", "side_camera")
     robodex_root = add_robodex_to_path(args.robodex_root)
     max_episode_steps = _resolve_max_episode_steps(args)
-    object_specialization = _ycb_object_specialization(args.obj_id)
+    object_specialization = ycb_object_specialization(
+        None if args.env_id == DEXGRASPNET_ENV_ID else args.obj_id
+    )
     effective_object_yaw_deg = (
         float(args.object_yaw_deg) + object_specialization["yaw_offset_deg"]
     )
@@ -305,6 +310,8 @@ def main() -> None:
         args.env_id,
         args.obj_id,
         robot_uids=robot_uid,
+        dexgraspnet_mesh_root=args.dexgraspnet_mesh_root,
+        hand_assets_root=args.hand_assets_root,
         object_spawn_center_xy=tuple(args.object_spawn_center_xy),
         object_support_height_m=(
             float(args.object_suspension_height_m)
@@ -314,16 +321,13 @@ def main() -> None:
         object_support_half_size_xy_m=object_specialization[
             "support_half_size_xy_m"
         ],
-        enabled_scene_cameras=tuple(pointcloud_cameras),
-        enable_agent_cameras=False,
         camera_width=args.camera_width,
         camera_height=args.camera_height,
-        control_mode="pd_joint_pos",
         max_episode_steps=max_episode_steps,
     )
     try:
-        obs, _ = env.reset(seed=args.seed)
-        _set_object_planar_pose(
+        env.reset(seed=args.seed)
+        set_object_planar_pose(
             env,
             xy=tuple(args.object_spawn_center_xy),
             yaw_deg=effective_object_yaw_deg,
@@ -331,19 +335,17 @@ def main() -> None:
         if object_specialization["use_suspended_support"]:
             # The object stays dynamic on an invisible support that only collides
             # with the object. The support remains for the entire episode.
-            _raise_object_for_suspension(
+            raise_object_for_suspension(
                 env, height_m=float(args.object_suspension_height_m)
             )
         obs = env.unwrapped.get_obs()
         frames = {
             name: copy_rgbd_frame(extract_base_camera_rgbd(obs, name))
-            for name in pointcloud_cameras
+            for name in SCENE_CAMERAS
         }
         frame = frames[policy_camera]
         video_cameras = _video_cameras(args.video_cameras, policy_camera)
-        world_t_policy_camera = _invert_rigid_transform(
-            _as_homogeneous_extrinsic(frame.extrinsic_cv)
-        )
+        world_t_policy_camera = camera_to_world(frame.extrinsic_cv)
         runtime = GeneratorRuntime(
             config=GeneratorRuntimeConfig(
                 generator_checkpoint=args.generator_checkpoint,
@@ -370,8 +372,8 @@ def main() -> None:
             seed=args.seed,
         )
         generated = runtime.run(pointcloud.world_points)
-        robot_spec = hand_adapter.create_spec(args.hand_assets_root)
-        semantic_contacts = _geometric_semantic_contacts(
+        robot_spec = runtime.robot_model.spec
+        semantic_contacts = geometric_semantic_contacts(
             object_points=generated.object_points,
             mano_vertices=generated.mano_vertices,
             finger_indices=runtime.mano_model.finger_vertex_indices(
@@ -384,7 +386,7 @@ def main() -> None:
         output_dir = args.output_dir.resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
         _clear_execution_outputs(output_dir)
-        _export_generator_outputs(
+        export_generator_outputs(
             output_dir=output_dir,
             pointcloud=pointcloud,
             robot_spec=robot_spec,
@@ -449,7 +451,7 @@ def main() -> None:
         execution_traceback = None
         if args.execute:
             try:
-                execution = _execute_refined_free_hand_grasp(
+                execution = execute_refined_free_hand_grasp(
                     env,
                     refined_hand_trans_world=refined.robot_trans,
                     refined_hand_global_orient_world=refined.robot_global_orient,
@@ -474,7 +476,7 @@ def main() -> None:
             except Exception as exc:
                 execution_error = exc
                 execution_traceback = sys.exc_info()[2]
-        _export_refined_outputs(
+        export_refined_outputs(
             output_dir=output_dir,
             robot_spec=robot_spec,
             generated=generated,
@@ -496,7 +498,7 @@ def main() -> None:
             "controlled_side": "right",
             "hand_type": args.hand_type,
             "policy_camera": policy_camera,
-            "pointcloud_cameras": list(pointcloud_cameras),
+            "pointcloud_cameras": list(SCENE_CAMERAS),
             "video_cameras": video_cameras,
             "obj_id": int(args.obj_id),
             "object_spawn_center_xy": list(args.object_spawn_center_xy),
@@ -526,11 +528,11 @@ def main() -> None:
             "source_depth_filter_m": [0.0, float(args.source_max_depth_m)],
             "sampled_points_by_camera": {
                 name: int(np.count_nonzero(pointcloud.source_names == name))
-                for name in pointcloud_cameras
+                for name in SCENE_CAMERAS
             },
             "filtered_points_by_camera": {
                 name: int(pointcloud.filtered_points_by_source[name].shape[0])
-                for name in pointcloud_cameras
+                for name in SCENE_CAMERAS
             },
             "scene_point_stats": _pointcloud_stats(generated.scene_points),
             "segmented_object_point_stats": _pointcloud_stats(generated.object_points),
@@ -679,20 +681,6 @@ def _clear_execution_outputs(output_dir: Path) -> None:
         "execution_side_camera.mp4",
     ):
         (output_dir / name).unlink(missing_ok=True)
-
-
-def _as_homogeneous_extrinsic(extrinsic_cv: np.ndarray) -> np.ndarray:
-    transform = np.eye(4, dtype=np.float32)
-    transform[:3, :4] = np.asarray(extrinsic_cv, dtype=np.float32).reshape(3, 4)
-    return transform
-
-
-def _invert_rigid_transform(transform: np.ndarray) -> np.ndarray:
-    transform = np.asarray(transform, dtype=np.float32).reshape(4, 4)
-    inverse = np.eye(4, dtype=np.float32)
-    inverse[:3, :3] = transform[:3, :3].T
-    inverse[:3, 3] = -inverse[:3, :3] @ transform[:3, 3]
-    return inverse
 
 
 def _pointcloud_stats(points: np.ndarray) -> dict[str, object]:

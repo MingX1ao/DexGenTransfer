@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Adapted from RoboDex for DexGenTransfer. See THIRD_PARTY_NOTICES.md.
 set -euo pipefail
 
 MODE=${1:-}
@@ -33,6 +34,7 @@ PACKAGE_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "${PACKAGE_ROOT}/.." && pwd)
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-${GPU_ID}}
+# The selected device is indexed as 0 within this process.
 export MS_ASSET_DIR=${MS_ASSET_DIR:-${REPO_ROOT}/data/ms_asset}
 export HF_HOME=${HF_HOME:-${REPO_ROOT}/.cache/huggingface}
 export MPLCONFIGDIR=${MPLCONFIGDIR:-${REPO_ROOT}/.cache/matplotlib}
@@ -52,7 +54,7 @@ common=(
   --num-steps 300
   --num-eval-steps 300
   --no-track
-  --gpu-id "${GPU_ID}"
+  --gpu-id 0
   --sim-backend "${SIM_BACKEND}"
   --render-backend "${RENDER_BACKEND}"
   "${policy_device_args[@]}"

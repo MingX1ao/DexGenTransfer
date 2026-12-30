@@ -7,8 +7,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from grasp_generator.retargeting.mano_landmarks import select_mano_landmarks
-from grasp_generator.retargeting.mano_landmarks import MANO_LANDMARK_NAMES
+from grasp_generator.retargeting.mano_landmarks import MANO_LANDMARK_NAMES, select_mano_landmarks
 from grasp_generator.retargeting.mano_model import ManoModel, ManoModelConfig
 from grasp_generator.retargeting.robot_hand_model import (
     RobotHandLandmarkFitConfig,
@@ -36,6 +35,7 @@ class ManoToRobotRetargetResult:
     robot_joint_names: list[str]
     robot_mapping: dict[str, Any]
     fit_error: dict[str, float]
+    mano_vertices: np.ndarray
 
 
 class ManoToRobotRetargeter:
@@ -48,8 +48,7 @@ class ManoToRobotRetargeter:
         config: ManoToRobotRetargetConfig | None = None,
     ) -> None:
         self.config = ManoToRobotRetargetConfig() if config is None else config
-        self._validate_config()
-        self._mano_model = ManoModel(
+        self.mano_model = ManoModel(
             ManoModelConfig(
                 mano_root=self.config.mano_root,
                 mano_side=self.config.mano_side,
@@ -92,34 +91,11 @@ class ManoToRobotRetargeter:
         return self.retarget_batch(
             mano_global_orient=np.asarray(mano_global_orient, dtype=np.float32).reshape(1, 3),
             mano_hand_pose=np.asarray(mano_hand_pose, dtype=np.float32).reshape(1, 45),
-            mano_betas=(
-                None
-                if mano_betas is None
-                else np.asarray(mano_betas, dtype=np.float32).reshape(1, 10)
-            ),
-            mano_transl=(
-                None
-                if mano_transl is None
-                else np.asarray(mano_transl, dtype=np.float32).reshape(1, 3)
-            ),
-            init_robot_trans=(
-                None
-                if init_robot_trans is None
-                else np.asarray(init_robot_trans, dtype=np.float32).reshape(1, 3)
-            ),
-            init_robot_global_orient=(
-                None
-                if init_robot_global_orient is None
-                else np.asarray(init_robot_global_orient, dtype=np.float32).reshape(1, 3)
-            ),
-            init_robot_joints=(
-                None
-                if init_robot_joints is None
-                else np.asarray(init_robot_joints, dtype=np.float32).reshape(
-                    1,
-                    self._robot_model.num_joints,
-                )
-            ),
+            mano_betas=mano_betas,
+            mano_transl=mano_transl,
+            init_robot_trans=init_robot_trans,
+            init_robot_global_orient=init_robot_global_orient,
+            init_robot_joints=init_robot_joints,
         )[0]
 
     def retarget_batch(
@@ -152,31 +128,17 @@ class ManoToRobotRetargeter:
             if mano_transl is None
             else np.asarray(mano_transl, dtype=np.float32).reshape(batch_size, 3)
         )
-        target_landmarks = self._mano_landmarks_batch(
+        target_landmarks, mano_vertices = self._mano_landmarks_batch(
             global_orient=mano_global_orient,
             hand_pose=mano_hand_pose,
             betas=mano_betas,
             transl=mano_transl,
         )
-        target_wrist_translation = target_landmarks[:, 0, :]
-        init_robot_trans_provided = init_robot_trans is not None
-        init_robot_trans = (
-            target_wrist_translation
-            if init_robot_trans is None
-            else np.asarray(init_robot_trans, dtype=np.float32).reshape(batch_size, 3)
-        )
         if init_robot_global_orient is None:
-            if self._robot_model.spec.mano_to_global_orient_seed is None:
-                init_robot_global_orient = mano_global_orient
-            else:
-                init_robot_global_orient = (
-                    self._robot_model.spec.mano_to_global_orient_seed(mano_global_orient)
-                )
+            orient_seed = self.robot_spec.mano_to_global_orient_seed
+            init_robot_global_orient = orient_seed(mano_global_orient) if orient_seed else mano_global_orient
         else:
-            init_robot_global_orient = np.asarray(
-                init_robot_global_orient,
-                dtype=np.float32,
-            ).reshape(batch_size, 3)
+            init_robot_global_orient = np.asarray(init_robot_global_orient, dtype=np.float32).reshape(batch_size, 3)
         if init_robot_joints is None:
             if self._robot_model.spec.mano_to_joint_seed is None:
                 raise ValueError(
@@ -187,48 +149,18 @@ class ManoToRobotRetargeter:
                 mano_hand_pose,
                 list(self._robot_model.joint_names),
             )
-        target_landmarks = self._scale_landmarks_to_robot_finger_lengths(
-            target_landmarks=target_landmarks,
-            init_robot_global_orient=init_robot_global_orient,
-            init_robot_joints=init_robot_joints,
-        )
-        if not init_robot_trans_provided:
-            init_robot_trans = self._align_root_to_finger_targets(
-                target_landmarks=target_landmarks,
-                init_robot_global_orient=init_robot_global_orient,
-                init_robot_joints=init_robot_joints,
+        else:
+            init_robot_joints = np.asarray(init_robot_joints, dtype=np.float32).reshape(
+                batch_size, self._robot_model.num_joints
             )
-        fit = self._fitter.fit_batch(
-            target_landmarks=target_landmarks,
-            init_trans=init_robot_trans,
-            init_global_orient=init_robot_global_orient,
-            init_joints=init_robot_joints,
-        )
-        return [
-            self._result_from_fit(fit, index)
-            for index in range(batch_size)
-        ]
-
-    def _scale_landmarks_to_robot_finger_lengths(
-        self,
-        *,
-        target_landmarks: np.ndarray,
-        init_robot_global_orient: np.ndarray,
-        init_robot_joints: np.ndarray,
-    ) -> np.ndarray:
-        """Stretch MANO finger targets to the corresponding robot lengths."""
         with torch.no_grad():
             robot_landmarks = self._robot_model.landmarks(
-                trans=torch.zeros(
-                    (target_landmarks.shape[0], 3), device=self._fitter.device
-                ),
-                global_orient=torch.as_tensor(
-                    init_robot_global_orient, device=self._fitter.device
-                ),
+                trans=torch.zeros((batch_size, 3), device=self._fitter.device),
+                global_orient=torch.as_tensor(init_robot_global_orient, device=self._fitter.device),
                 joints=torch.as_tensor(init_robot_joints, device=self._fitter.device),
             ).cpu().numpy()
-        scaled = target_landmarks.copy()
-        for middle, distal, tip in self._finger_landmark_triplets():
+        triplets = self._finger_landmark_triplets()
+        for middle, distal, tip in triplets:
             mano_length = np.linalg.norm(
                 target_landmarks[:, tip] - target_landmarks[:, middle], axis=1
             )
@@ -237,35 +169,23 @@ class ManoToRobotRetargeter:
             )
             ratio = robot_length / mano_length
             for index in (distal, tip):
-                scaled[:, index] = target_landmarks[:, middle] + ratio[:, None] * (
-                    target_landmarks[:, index] - target_landmarks[:, middle]
-                )
-        return scaled.astype(np.float32)
-
-    def _align_root_to_finger_targets(
-        self,
-        *,
-        target_landmarks: np.ndarray,
-        init_robot_global_orient: np.ndarray,
-        init_robot_joints: np.ndarray,
-    ) -> np.ndarray:
-        """Initialize root translation from distal and fingertip targets."""
-        with torch.no_grad():
-            robot_landmarks = self._robot_model.landmarks(
-                trans=torch.zeros(
-                    (target_landmarks.shape[0], 3), device=self._fitter.device
-                ),
-                global_orient=torch.as_tensor(
-                    init_robot_global_orient, device=self._fitter.device
-                ),
-                joints=torch.as_tensor(init_robot_joints, device=self._fitter.device),
-            ).cpu().numpy()
-        indices = tuple(
-            index
-            for middle, distal, tip in self._finger_landmark_triplets()
-            for index in (distal, tip)
+                base = target_landmarks[:, middle]
+                target_landmarks[:, index] = base + ratio[:, None] * (target_landmarks[:, index] - base)
+        if init_robot_trans is None:
+            indices = [index for _, distal, tip in triplets for index in (distal, tip)]
+            init_robot_trans = (target_landmarks[:, indices] - robot_landmarks[:, indices]).mean(axis=1)
+        else:
+            init_robot_trans = np.asarray(init_robot_trans, dtype=np.float32).reshape(batch_size, 3)
+        fit = self._fitter.fit_batch(
+            target_landmarks=target_landmarks,
+            init_trans=init_robot_trans,
+            init_global_orient=init_robot_global_orient,
+            init_joints=init_robot_joints,
         )
-        return np.mean(target_landmarks[:, indices] - robot_landmarks[:, indices], axis=1)
+        return [
+            self._result_from_fit(fit, index, mano_vertices[index])
+            for index in range(batch_size)
+        ]
 
     def _finger_landmark_triplets(self) -> tuple[tuple[int, int, int], ...]:
         index_by_name = {
@@ -287,37 +207,32 @@ class ManoToRobotRetargeter:
         hand_pose: np.ndarray,
         betas: np.ndarray,
         transl: np.ndarray,
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, list[np.ndarray]]:
+        spec = self._robot_model.spec
+        mapping = spec.mano_landmark_name_map or {}
+        indices = [MANO_LANDMARK_NAMES.index(mapping.get(name, name)) for name in spec.landmark_names]
         landmarks = []
+        vertices = []
         for index in range(global_orient.shape[0]):
-            output = self._mano_model.forward(
+            output = self.mano_model.forward(
                 global_orient=global_orient[index],
                 hand_pose=hand_pose[index],
                 betas=betas[index],
                 transl=transl[index],
             )
-            all_landmarks = select_mano_landmarks(
-                    output["joints"][0],
-                    output["vertices"][0],
-                ).astype(np.float32)
-            indices = [
-                MANO_LANDMARK_NAMES.index(
-                    self._robot_model.spec.mano_landmark_name_map.get(name, name)
-                    if self._robot_model.spec.mano_landmark_name_map is not None
-                    else name
-                )
-                for name in self._robot_model.spec.landmark_names
-            ]
-            landmarks.append(all_landmarks[indices])
-        return np.stack(landmarks, axis=0).astype(np.float32)
+            vertices.append(output["vertices"][0])
+            landmarks.append(select_mano_landmarks(output["joints"][0], vertices[-1])[indices])
+        return np.stack(landmarks).astype(np.float32), vertices
 
     def _result_from_fit(
         self,
         fit: RobotHandLandmarkFitResult,
         index: int,
+        mano_vertices: np.ndarray,
     ) -> ManoToRobotRetargetResult:
         metadata = fit.metadata[index]
         return ManoToRobotRetargetResult(
+            mano_vertices=mano_vertices,
             robot_trans=fit.trans[index].astype(np.float32),
             robot_global_orient=fit.global_orient[index].astype(np.float32),
             robot_joints=fit.joints[index].astype(np.float32),
@@ -335,9 +250,3 @@ class ManoToRobotRetargeter:
                 ),
             },
         )
-
-    def _validate_config(self) -> None:
-        if self.config.mano_side not in ("right", "left"):
-            raise ValueError("mano_side must be 'right' or 'left'")
-        if self.config.landmark_fit_steps < 0:
-            raise ValueError("landmark_fit_steps must be non-negative")

@@ -6,7 +6,6 @@ import json
 import os
 from datetime import datetime
 from pathlib import Path
-from statistics import mean
 from typing import Any
 
 import numpy as np
@@ -26,6 +25,7 @@ from grasp_generator.datasets.robodex_world_rollout_dataset import (
     RoboDexWorldRolloutDataset,
     is_robodex_world_rollout_dataset,
 )
+from grasp_generator.inference.checkpoint import load_checkpoint, make_segmentation_model
 from grasp_generator.models import (
     DDPMSchedule,
     GraspGeneratorModel,
@@ -836,11 +836,7 @@ def load_segmentation_model(
 ) -> PointNetPlusPlusSegmentation | None:
     if str(args.partial_points_source) != "segmentation":
         return None
-    checkpoint = torch.load(
-        args.segmentation_checkpoint,
-        map_location=device,
-        weights_only=False,
-    )
+    checkpoint = load_checkpoint(args.segmentation_checkpoint, device)
     checkpoint_normalization = checkpoint.get("normalization", {})
     checkpoint_point_scale = checkpoint_normalization.get("point_scale_m")
     if point_scale_m is not None and checkpoint_point_scale is not None:
@@ -849,21 +845,7 @@ def load_segmentation_model(
                 "segmentation checkpoint point_scale_m does not match the training dataset: "
                 f"{checkpoint_point_scale} != {point_scale_m}"
             )
-    config = dict(checkpoint.get("model_config", {}))
-    allowed = {
-        "point_dim",
-        "hidden_dim",
-        "first_center_count",
-        "second_center_count",
-        "dropout",
-    }
-    model = PointNetPlusPlusSegmentation(
-        **{key: value for key, value in config.items() if key in allowed}
-    ).to(device)
-    model.load_state_dict(checkpoint["model_state_dict"])
-    model.eval()
-    model.requires_grad_(False)
-    return model
+    return make_segmentation_model(checkpoint, device)
 
 
 def build_training_dataset(
@@ -1049,7 +1031,7 @@ def make_checkpoint(
         "model_state_dict": model.state_dict(),
         "ema_state_dict": ema.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
-        "args": vars(args),
+        "args": _json_safe(vars(args)),
         "normalization": normalization,
         "target_normalization": target_normalization,
         "dataset_format": dataset_metadata.get("dataset_format"),
@@ -1078,10 +1060,6 @@ def resolve_device(spec: str, *, local_rank: int = 0) -> torch.device:
     if spec == "cuda" and torch.cuda.is_available():
         return torch.device(f"cuda:{local_rank}")
     return torch.device(spec)
-
-
-def mean_or_zero(values: list[float]) -> float:
-    return float(mean(values)) if values else 0.0
 
 
 def write_json(path: Path, payload: dict[str, Any]) -> None:

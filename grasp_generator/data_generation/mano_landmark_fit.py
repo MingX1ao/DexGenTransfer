@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from grasp_generator.device import resolve_device
 from grasp_generator.retargeting.mano_landmarks import (
     select_mano_landmarks,
     target_landmark_array,
@@ -51,7 +52,7 @@ class ManoLandmarkFitBatchResult:
 class ManoLandmarkFitter:
     def __init__(self, config: ManoLandmarkFitConfig) -> None:
         self.config = config
-        self.device = _resolve_device(config.device)
+        self.device = resolve_device(config.device)
         self._validate_config()
         self._mano = self._create_mano_model().to(self.device)
 
@@ -300,12 +301,6 @@ class ManoLandmarkFitter:
         model = self.config.mano_root / "models" / f"MANO_{self.config.mano_side.upper()}.pkl"
         if not model.is_file():
             raise FileNotFoundError(f"missing MANO model file: {model}")
-
-def _resolve_device(device: str) -> torch.device:
-    if device == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return torch.device(device)
-
 
 def _target_landmark_names() -> tuple[str, ...]:
     return (

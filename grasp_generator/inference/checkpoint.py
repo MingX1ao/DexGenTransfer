@@ -34,32 +34,24 @@ def resolve_posterior_conditioning(
     checkpoint: dict[str, Any],
     *,
     requested: str,
-    contract_checkpoint: dict[str, Any] | None = None,
 ) -> str:
     if requested != "auto":
-        if requested not in {"target_film", "full_feature_only"}:
-            raise ValueError("invalid posterior_conditioning")
         return requested
-    for candidate in (contract_checkpoint, checkpoint):
-        if not candidate:
-            continue
-        value = candidate.get("posterior_conditioning")
-        if value in {"target_film", "full_feature_only"}:
-            return str(value)
-        args = candidate.get("args", {})
-        if isinstance(args, dict) and args.get("posterior_conditioning") in {
-            "target_film", "full_feature_only"
-        }:
-            return str(args["posterior_conditioning"])
-    return "target_film"
+    return checkpoint.get(
+        "posterior_conditioning", checkpoint.get("args", {}).get("posterior_conditioning", "target_film")
+    )
 
 
-def make_segmentation_model(checkpoint: dict[str, Any]) -> PointNetPlusPlusSegmentation:
+def make_segmentation_model(
+    checkpoint: dict[str, Any], device: torch.device
+) -> PointNetPlusPlusSegmentation:
     config = dict(checkpoint.get("model_config", {}))
     allowed = {"point_dim", "hidden_dim", "first_center_count", "second_center_count", "dropout"}
-    return PointNetPlusPlusSegmentation(
+    model = PointNetPlusPlusSegmentation(
         **{key: value for key, value in config.items() if key in allowed}
-    )
+    ).to(device)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    return model.eval().requires_grad_(False)
 
 
 def target_normalizer_from_checkpoint(checkpoint: dict[str, Any]) -> GraspTargetNormalizer:
@@ -105,9 +97,3 @@ def require_world_contract(checkpoint: dict[str, Any], role: str) -> None:
     view = checkpoint.get("pointcloud_view")
     if view != "fused":
         raise ValueError(f"{role} checkpoint is not fused-view compatible: {view!r}")
-
-
-def resolve_device(device: str) -> torch.device:
-    if device == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return torch.device(device)

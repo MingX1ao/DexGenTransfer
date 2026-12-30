@@ -8,26 +8,12 @@ import sapien.physx as physx
 import torch
 
 from sapien_env.simulation.free_hand_agent import (
-    FREE_ALLEGRO_ROBOT_UID,
-    FREE_LEAP_ROBOT_UID,
-    FREE_SHARPA_ROBOT_UID,
-    FREE_SHADOW_ROBOT_UID,
-    FREE_WUJI_HAND2_BETA1_ROBOT_UID,
-    FREE_WUJI_ROBOT_UID,
+    FREE_HAND_ROBOT_UIDS,
+    evaluate_free_hand,
+    reset_free_hand,
 )
-
-
-FREE_HAND_ROBOT_UIDS = (
-    FREE_ALLEGRO_ROBOT_UID,
-    FREE_LEAP_ROBOT_UID,
-    FREE_SHARPA_ROBOT_UID,
-    FREE_SHADOW_ROBOT_UID,
-    FREE_WUJI_HAND2_BETA1_ROBOT_UID,
-    FREE_WUJI_ROBOT_UID,
-)
-
-
-ENV_ID = "AnyGraspDexGraspNetPick-v1"
+from sapien_env.simulation.object_setup import build_object_support
+from sapien_env.simulation.robodex_env import DEXGRASPNET_ENV_ID
 
 
 def register_dexgraspnet_env() -> None:
@@ -35,16 +21,15 @@ def register_dexgraspnet_env() -> None:
 
     if getattr(register_dexgraspnet_env, "_registered", False):
         return
-    _install_env_class()
     register_env(
-        ENV_ID,
+        DEXGRASPNET_ENV_ID,
         robot_uids="panda_wristcam",
         obs_mode="state",
         control_mode="pd_joint_pos",
         render_mode="rgb_array",
         obj_id=0,
         max_episode_steps=100,
-    )(DexGraspNetPickEnv)
+    )(_make_dexgraspnet_env_class())
     register_dexgraspnet_env._registered = True
 
 
@@ -71,11 +56,7 @@ def dexgraspnet_model_id_from_obj_id(mesh_root: str | Path, obj_id: int) -> str:
     return model_ids[int(obj_id)]
 
 
-class DexGraspNetPickEnv:
-    pass
-
-
-def _install_env_class() -> None:
+def _make_dexgraspnet_env_class():
     import task.grasping as grasping
     from mani_skill.utils import common
     from mani_skill.utils.building import actors
@@ -83,9 +64,7 @@ def _install_env_class() -> None:
     from mani_skill.utils.structs.actor import Actor
     from mani_skill.utils.structs.pose import Pose
 
-    global DexGraspNetPickEnv
-
-    class _DexGraspNetPickEnv(grasping.DexPickSingleYCBEnv):
+    class DexGraspNetPickEnv(grasping.DexPickSingleYCBEnv):
         """RoboDex pick environment with DexGraspNet mesh objects.
 
         This class lives outside RoboDex and reuses its robot/camera/reward logic.
@@ -128,9 +107,7 @@ def _install_env_class() -> None:
                 if direct_object_mesh_path is None
                 else Path(direct_object_mesh_path).expanduser().resolve()
             )
-            self.direct_object_id = (
-                None if direct_object_id is None else str(direct_object_id)
-            )
+            self.direct_object_id = None if direct_object_id is None else str(direct_object_id)
             self.dexgraspnet_mesh_root = Path(dexgraspnet_mesh_root).expanduser().resolve()
             self.dexgraspnet_mesh_scale = float(dexgraspnet_mesh_scale)
             self.direct_object_mesh_scale = float(direct_object_mesh_scale)
@@ -140,9 +117,7 @@ def _install_env_class() -> None:
             self.object_restitution = float(object_restitution)
             self.object_density = float(object_density)
             self.object_support_height_m = (
-                None
-                if object_support_height_m is None
-                else float(object_support_height_m)
+                None if object_support_height_m is None else float(object_support_height_m)
             )
             if isinstance(object_support_half_size_xy_m, (int, float)):
                 self.object_support_half_size_xy_m = (
@@ -186,25 +161,16 @@ def _install_env_class() -> None:
                         f"direct object mesh not found: {self.direct_object_mesh_path}"
                     )
                 if not self.direct_object_id:
-                    raise ValueError(
-                        "direct_object_id is required with direct_object_mesh_path"
-                    )
+                    raise ValueError("direct_object_id is required with direct_object_mesh_path")
                 self.all_model_ids = np.array([self.direct_object_id])
                 self.available_model_ids = self.all_model_ids.copy()
             else:
-                self.all_model_ids = np.array(
-                    dexgraspnet_model_ids(self.dexgraspnet_mesh_root)
-                )
+                self.all_model_ids = np.array(dexgraspnet_model_ids(self.dexgraspnet_mesh_root))
                 self.available_model_ids = self.all_model_ids.copy()
-            if (
-                self.direct_object_mesh_path is None
-                and dexgraspnet_object_code is not None
-            ):
+            if self.direct_object_mesh_path is None and dexgraspnet_object_code is not None:
                 model_id = str(dexgraspnet_object_code)
                 if model_id not in self.all_model_ids:
-                    raise ValueError(
-                        f"DexGraspNet object code is not available: {model_id}"
-                    )
+                    raise ValueError(f"DexGraspNet object code is not available: {model_id}")
                 print(f"Use specific DexGraspNet object {model_id}")
                 self.available_model_ids = np.array([model_id])
             elif obj_id != -1:
@@ -272,27 +238,13 @@ def _install_env_class() -> None:
 
             self._object_support = None
             if self.object_support_height_m is not None:
-                support_bit = 1 << 30
-                support_builder = self.scene.create_actor_builder()
-                support_builder.set_scene_idxs([0])
-                half_x, half_y = self.object_support_half_size_xy_m
-                half_z = self.object_support_thickness_m / 2.0
-                support_builder.add_box_collision(
-                    half_size=[half_x, half_y, half_z]
+                self._object_support = build_object_support(
+                    self,
+                    self.object_spawn_center_xy.tolist(),
+                    self.object_support_height_m,
+                    self.object_support_half_size_xy_m,
+                    self.object_support_thickness_m,
                 )
-                support_builder.collision_groups = [support_bit, support_bit, 0, 0]
-                support_builder.initial_pose = sapien.Pose(
-                    p=[
-                        float(self.object_spawn_center_xy[0]),
-                        float(self.object_spawn_center_xy[1]),
-                        self.object_support_height_m - half_z,
-                    ]
-                )
-                self._object_support = support_builder.build_kinematic(
-                    name="anygrasp_object_support"
-                )
-                self.obj.set_collision_group_bit(group=0, bit_idx=30, bit=1)
-                self.obj.set_collision_group_bit(group=1, bit_idx=30, bit=1)
 
             self.goal_site = actors.build_sphere(
                 self.scene,
@@ -322,12 +274,9 @@ def _install_env_class() -> None:
                 self.table_scene.initialize(env_idx)
                 xyz = torch.zeros((b, 3))
                 spawn_jitter = (
-                    (torch.rand((b, 2)) * 2.0 - 1.0)
-                    * self.object_spawn_half_extent_xy.to(self.device)
-                )
-                xyz[:, :2] = spawn_jitter + self.object_spawn_center_xy.to(
-                    self.device
-                )
+                    torch.rand((b, 2)) * 2.0 - 1.0
+                ) * self.object_spawn_half_extent_xy.to(self.device)
+                xyz[:, :2] = spawn_jitter + self.object_spawn_center_xy.to(self.device)
                 xyz[:, 2] = self.object_zs[env_idx]
                 if self.object_support_height_m is not None:
                     xyz[:, 2] += self.object_support_height_m
@@ -366,46 +315,16 @@ def _install_env_class() -> None:
                     self.agent.reset(init_qpos)
                     self.agent.robot.set_root_pose(sapien.Pose([-0.615, 0, 0]))
                 elif self.robot_uids in FREE_HAND_ROBOT_UIDS:
-                    init_qpos = torch.as_tensor(
-                        self.agent.keyframes["rest"].qpos,
-                        dtype=torch.float32,
-                        device=self.device,
-                    ).expand(b, -1).clone()
-                    self.agent.reset(init_qpos)
-                    # Keep the hand out of both scene cameras until generator inference
-                    # finishes. The executor places it at the refined root pose.
-                    self.agent.robot.set_root_pose(sapien.Pose([-1.5, 0, 0.5]))
+                    reset_free_hand(self, b)
                 else:
                     raise NotImplementedError(self.robot_uids)
 
         def evaluate(self):
-            if self.robot_uids not in FREE_HAND_ROBOT_UIDS:
-                return super().evaluate()
-            obj_to_goal_pos = self.goal_site.pose.p - self.obj.pose.p
-            is_obj_placed = (
-                torch.linalg.norm(obj_to_goal_pos, axis=1) <= self.goal_thresh
-            )
-            tip_positions = torch.stack(
-                [link.pose.p for link in self.agent.tip_links], dim=1
-            )
-            tip_distances = torch.linalg.norm(
-                tip_positions - self.obj.pose.p[:, None, :], dim=-1
-            )
-            is_grasped = torch.logical_and(
-                (tip_distances < 0.07).sum(dim=1) >= 2,
-                tip_distances.mean(dim=1) < 0.09,
-            )
-            return {
-                "is_grasped": is_grasped,
-                "obj_to_goal_pos": obj_to_goal_pos,
-                "is_obj_placed": is_obj_placed,
-                "is_robot_static": self.agent.is_static(0.2),
-                "success": torch.logical_and(
-                    is_obj_placed, self.agent.is_static(0.2)
-                ),
-            }
+            if self.robot_uids in FREE_HAND_ROBOT_UIDS:
+                return evaluate_free_hand(self)
+            return super().evaluate()
 
-    DexGraspNetPickEnv = _DexGraspNetPickEnv
+    return DexGraspNetPickEnv
 
 
 def _add_dexgraspnet_meshes(

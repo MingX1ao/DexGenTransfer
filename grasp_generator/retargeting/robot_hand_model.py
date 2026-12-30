@@ -9,7 +9,10 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from grasp_generator.device import resolve_device
 from grasp_generator.retargeting.mano_landmarks import MANO_LANDMARK_NAMES
+from grasp_generator.geometry import transform_points
+from grasp_generator.retargeting.urdf import origin_matrix, parse_vector, resolve_urdf_mesh_path
 
 
 FINGER_NAMES = ("thumb", "index", "middle", "ring", "pinky")
@@ -99,7 +102,6 @@ class RobotHandModel:
             axis_angle_to_matrix,
         )
 
-        self._pk = pk
         self._axis_angle_to_matrix = axis_angle_to_matrix
         self.chain = pk.build_chain_from_urdf(self.urdf_path.read_bytes())
         self.joint_names = list(self.chain.get_joint_parameter_names())
@@ -392,7 +394,7 @@ class RobotHandModel:
                     if not filename:
                         continue
                     mesh = trimesh.load_mesh(
-                        _resolve_urdf_mesh_path(self.urdf_path, filename),
+                        resolve_urdf_mesh_path(self.urdf_path, filename),
                         process=False,
                     )
                     if isinstance(mesh, trimesh.Scene):
@@ -400,7 +402,7 @@ class RobotHandModel:
                     vertices = np.asarray(mesh.vertices, dtype=np.float32)
                     scale_text = mesh_element.attrib.get("scale")
                     if scale_text:
-                        vertices = vertices * _parse_vector(
+                        vertices = vertices * parse_vector(
                             scale_text, size=3
                         ).reshape(1, 3)
                 else:
@@ -408,8 +410,8 @@ class RobotHandModel:
                     if mesh is None:
                         continue
                     vertices = np.asarray(mesh.vertices, dtype=np.float32)
-                vertices = _transform_points(
-                    _origin_matrix(collision_element.find("origin")), vertices
+                vertices = transform_points(
+                    origin_matrix(collision_element.find("origin")), vertices
                 )
                 meshes.append(
                     (
@@ -456,7 +458,7 @@ def _primitive_collision_mesh(geometry_element: ET.Element, trimesh):
     box = geometry_element.find("box")
     if box is not None:
         return trimesh.creation.box(
-            extents=_parse_vector(box.attrib["size"], size=3)
+            extents=parse_vector(box.attrib["size"], size=3)
         )
     sphere = geometry_element.find("sphere")
     if sphere is not None:
@@ -527,53 +529,6 @@ def _sample_mesh_surface(
     return points, selected_normals.astype(np.float32)
 
 
-def _resolve_urdf_mesh_path(urdf_path: Path, filename: str) -> Path:
-    if filename.startswith("package://"):
-        relative = filename.removeprefix("package://")
-        parts = Path(relative).parts
-        if len(parts) >= 2 and parts[0] == urdf_path.parent.name:
-            relative = str(Path(*parts[1:]))
-        return (urdf_path.parent / relative).resolve()
-    path = Path(filename)
-    return path if path.is_absolute() else (urdf_path.parent / path).resolve()
-
-
-def _parse_vector(text: str, *, size: int) -> np.ndarray:
-    values = np.asarray([float(value) for value in text.split()], dtype=np.float32)
-    if values.shape != (size,):
-        raise ValueError(f"expected {size} values, got {text!r}")
-    return values
-
-
-def _origin_matrix(origin_element: ET.Element | None) -> np.ndarray:
-    matrix = np.eye(4, dtype=np.float32)
-    if origin_element is None:
-        return matrix
-    xyz = _parse_vector(origin_element.attrib.get("xyz", "0 0 0"), size=3)
-    roll, pitch, yaw = _parse_vector(origin_element.attrib.get("rpy", "0 0 0"), size=3)
-    cx, cy, cz = np.cos([roll, pitch, yaw])
-    sx, sy, sz = np.sin([roll, pitch, yaw])
-    matrix[:3, :3] = np.asarray(
-        [
-            [cy * cz, sx * sy * cz - cx * sz, cx * sy * cz + sx * sz],
-            [cy * sz, sx * sy * sz + cx * cz, cx * sy * sz - sx * cz],
-            [-sy, sx * cy, cx * cy],
-        ],
-        dtype=np.float32,
-    )
-    matrix[:3, 3] = xyz
-    return matrix
-
-
-def _transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
-    return points @ transform[:3, :3].T + transform[:3, 3]
-
-
-def _transform_vectors(transform: np.ndarray, vectors: np.ndarray) -> np.ndarray:
-    transformed = vectors @ transform[:3, :3].T
-    return transformed / np.clip(np.linalg.norm(transformed, axis=1, keepdims=True), 1e-8, None)
-
-
 @dataclass(frozen=True)
 class RobotHandLandmarkFitConfig:
     device: str = "auto"
@@ -607,7 +562,7 @@ class RobotHandLandmarkFitter:
         self.config = RobotHandLandmarkFitConfig() if config is None else config
         if self.config.steps < 0:
             raise ValueError("steps must be non-negative")
-        self.device = _resolve_device(self.config.device)
+        self.device = resolve_device(self.config.device)
         self.hand_model = hand_model.to(device=self.device, dtype=torch.float32)
 
     def fit_batch(
@@ -674,7 +629,7 @@ class RobotHandLandmarkFitter:
             direction_loss = _finger_direction_loss(
                 pred, target_t, self.hand_model.spec.landmark_names
             )
-            joint_limit_loss = _joint_limit_loss(
+            limit_loss = joint_limit_loss(
                 joints,
                 self.hand_model.joint_limits.lower,
                 self.hand_model.joint_limits.upper,
@@ -685,7 +640,7 @@ class RobotHandLandmarkFitter:
             total = (
                 float(self.config.landmark_weight) * landmark_loss
                 + float(self.config.direction_weight) * direction_loss
-                + float(self.config.joint_limit_weight) * joint_limit_loss
+                + float(self.config.joint_limit_weight) * limit_loss
                 + float(self.config.joint_reg_weight) * joint_reg
                 + float(self.config.trans_reg_weight) * trans_reg
                 + float(self.config.orient_reg_weight) * orient_reg
@@ -704,7 +659,7 @@ class RobotHandLandmarkFitter:
                         "weighted_landmark_rmse_m": float(
                             torch.sqrt(landmark_loss).detach().cpu()
                         ),
-                        "joint_limit_loss": float(joint_limit_loss.detach().cpu()),
+                        "joint_limit_loss": float(limit_loss.detach().cpu()),
                     }
                 )
 
@@ -738,7 +693,7 @@ class RobotHandLandmarkFitter:
         )
 
 
-def _joint_limit_loss(
+def joint_limit_loss(
     joints: torch.Tensor,
     lower: torch.Tensor,
     upper: torch.Tensor,
@@ -779,9 +734,3 @@ def _finger_direction_loss(
         target_vec = F.normalize(target[:, tip] - target[:, middle], dim=-1)
         losses.append((pred_vec - target_vec).square().mean())
     return torch.stack(losses).mean()
-
-
-def _resolve_device(device: str) -> torch.device:
-    if device == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return torch.device(device)

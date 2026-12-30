@@ -1,3 +1,4 @@
+# Adapted from RoboDex for DexGenTransfer. See THIRD_PARTY_NOTICES.md.
 """Runtime compatibility patches required by the verified RoboDex checkout."""
 
 from __future__ import annotations

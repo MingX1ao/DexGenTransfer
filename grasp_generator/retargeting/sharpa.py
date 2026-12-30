@@ -34,6 +34,7 @@ def create_sharpa_wave_right_spec(
             "pinky": ("right_pinky_elastomer",),
         },
         mano_to_joint_seed=sharpa_wave_right_joints_from_mano,
+        mano_to_global_orient_seed=sharpa_wave_right_global_orient_from_mano,
     )
 
 
@@ -84,22 +85,9 @@ def sharpa_wave_right_joints_from_mano(
     return seed.astype(np.float32)
 
 
-def sharpa_wave_right_global_orient_from_gripper_mano(
-    *,
-    mano_global_orient_object: np.ndarray,
-    gripper_t_object: np.ndarray,
-) -> np.ndarray:
-    """Initialize Sharpa orientation with its local-frame offset from MANO."""
-    orient = np.asarray(mano_global_orient_object, dtype=np.float32)
-    if orient.ndim != 1 or orient.shape[0] != 3:
-        raise ValueError(
-            "mano_global_orient_object must have shape (3,), got "
-            f"{orient.shape}"
-        )
-    gripper_t_object = np.asarray(gripper_t_object, dtype=np.float32).reshape(4, 4)
-    object_r_mano = Rotation.from_rotvec(orient)
-    object_r_sharpa = object_r_mano * SHARPA_WAVE_RIGHT_GRIPPER_ORIENT_CORRECTION
-    return object_r_sharpa.as_rotvec().astype(np.float32)
+def sharpa_wave_right_global_orient_from_mano(mano_global_orient: np.ndarray) -> np.ndarray:
+    rotation = Rotation.from_rotvec(mano_global_orient) * SHARPA_WAVE_RIGHT_GRIPPER_ORIENT_CORRECTION
+    return rotation.as_rotvec().astype(np.float32)
 
 
 def _sharpa_mano_joint_seed_mapping() -> dict[str, tuple[int, float, float]]:

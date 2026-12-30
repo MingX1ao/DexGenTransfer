@@ -1,3 +1,4 @@
+# Adapted from RoboDex for DexGenTransfer. See THIRD_PARTY_NOTICES.md.
 """Franka FR3-style joint impedance (torque) controller, shared by the Panda
 gripper and the dex-hand wrappers. Ported from the joint_impedance_controller
 branch (task/robots/franka_joint_impedance_controller.py @ b244281) with three

@@ -1,2 +1,4 @@
-# Bash entry points must keep Unix line endings on Windows checkouts.
+* text=auto
 *.sh text eol=lf
+*.pt binary
+*.jpg binary

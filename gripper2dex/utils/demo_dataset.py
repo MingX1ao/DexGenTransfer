@@ -1,19 +1,18 @@
+# Adapted from RoboDex for DexGenTransfer. See THIRD_PARTY_NOTICES.md.
 """LeRobot demonstration loading and demo-state resets required by PPO."""
 
 from __future__ import annotations
 
 import glob
 import json
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
 import numpy as np
+import pyarrow.parquet as pq
 import torch
 from mani_skill.vector.wrappers.gymnasium import ManiSkillVectorEnv
-
-from gripper2dex.utils.paths import demo_path
 
 
 def _sort_paths(paths: list[Path]) -> list[Path]:
@@ -21,18 +20,15 @@ def _sort_paths(paths: list[Path]) -> list[Path]:
 
 
 def _resolve_input_paths(data_path: str) -> list[Path]:
-    resolved_data_path = demo_path(data_path)
-    if resolved_data_path is None:
-        raise ValueError("Demo path cannot be None.")
-    if any(char in resolved_data_path for char in "*?[]"):
-        paths = [Path(path).expanduser().resolve() for path in glob.glob(resolved_data_path)]
+    if any(char in data_path for char in "*?[]"):
+        paths = [Path(path).expanduser().resolve() for path in glob.glob(data_path)]
         if not paths:
-            raise FileNotFoundError(f"Demo path glob did not match any files: {resolved_data_path}")
+            raise FileNotFoundError(f"Demo path glob did not match any files: {data_path}")
         return list(dict.fromkeys(_sort_paths(paths)))
 
-    path = Path(resolved_data_path).expanduser()
+    path = Path(data_path).expanduser()
     if not path.exists():
-        raise FileNotFoundError(f"Demo path does not exist: {resolved_data_path}")
+        raise FileNotFoundError(f"Demo path does not exist: {data_path}")
     return [path.resolve()]
 
 
@@ -61,16 +57,6 @@ def resolve_lerobot_dataset_roots(data_path: str) -> list[Path]:
                 if _is_lerobot_dataset_root(root):
                     roots.append(root)
     return list(dict.fromkeys(_sort_paths(roots)))
-
-
-def _import_pyarrow() -> Any:
-    try:
-        import pyarrow.parquet as pq
-    except ImportError as exc:
-        raise RuntimeError(
-            "PyArrow is required to read the LeRobot demonstrations."
-        ) from exc
-    return pq
 
 
 def _feature_flat_dim(feature: dict[str, Any]) -> int:
@@ -120,8 +106,8 @@ def _group_flat_env_state_names(
 
 def _env_state_keys(flat_names: Sequence[str]) -> tuple[tuple[str, tuple[str, ...]], ...]:
     grouped: dict[str, list[str]] = {}
-    for field, _ in _group_flat_env_state_names(flat_names):
-        grouped.setdefault(field.category, []).append(field.name)
+    for item, _ in _group_flat_env_state_names(flat_names):
+        grouped.setdefault(item.category, []).append(item.name)
     return tuple((category, tuple(names)) for category, names in grouped.items())
 
 
@@ -137,17 +123,17 @@ def _unflatten_env_state_batch(
         )
 
     state: dict[str, dict[str, np.ndarray]] = {}
-    for field, entries in _group_flat_env_state_names(flat_names):
-        state.setdefault(field.category, {})
-        if not field.tail_shape:
-            state[field.category][field.name] = values[:, entries[0][1]]
+    for item, entries in _group_flat_env_state_names(flat_names):
+        state.setdefault(item.category, {})
+        if not item.tail_shape:
+            state[item.category][item.name] = values[:, entries[0][1]]
             continue
-        output = np.zeros((values.shape[0], *field.tail_shape), dtype=np.float32)
+        output = np.zeros((values.shape[0], *item.tail_shape), dtype=np.float32)
         for indices, column in entries:
             output[(slice(None), *indices)] = values[:, column]
         if output.ndim >= 2 and output.shape[1] == 1:
             output = np.squeeze(output, axis=1)
-        state[field.category][field.name] = output
+        state[item.category][item.name] = output
     return state
 
 
@@ -197,7 +183,6 @@ def load_demo_dataset(
     if not roots:
         raise RuntimeError(f"No LeRobot dataset roots found from path: {data_path}")
 
-    pq = _import_pyarrow()
     dataset = LoadedDemoDataset(data_path=data_path, source_paths=roots)
     bc_observations: list[np.ndarray] = []
     bc_actions: list[np.ndarray] = []

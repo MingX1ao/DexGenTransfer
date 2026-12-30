@@ -1,49 +1,26 @@
+"""PPO training adapted from ManiSkill and RoboDex. See THIRD_PARTY_NOTICES.md."""
+
 from collections import defaultdict
 import os
 import random
 import time
 
-import gymnasium as gym
-
 import numpy as np
 import torch
 
 from gripper2dex.config import parse_args
-import swanlab
-
-# ManiSkill specific imports
-import mani_skill.envs
-from mani_skill.utils import gym_utils
-from mani_skill.utils.wrappers.flatten import FlattenActionSpaceWrapper
-from mani_skill.utils.wrappers.record import RecordEpisode
-from mani_skill.vector.wrappers.gymnasium import ManiSkillVectorEnv
-
-from gripper2dex.utils.maniskill_patches import patch_maniskill_gpu_ik
-
-patch_maniskill_gpu_ik()
-
-from gripper2dex.ppo import PPOAgent
-import gripper2dex.task  # noqa: F401
-from gripper2dex.utils.demo_dataset import (
-    DemoInitManiSkillVectorEnv,
-    DemoStateInitializer,
-    format_dim_counts,
-    load_demo_dataset,
-)
 from gripper2dex.utils.paths import runs_path
 
 
-def maybe_load_demo_dataset(
+def load_training_demos(
     *,
     data_path,
     expected_obs_dim,
     expected_act_dim,
     load_bc_data,
     load_reset_states,
-    label,
 ):
-    if not data_path or (not load_bc_data and not load_reset_states):
-        return None
+    from gripper2dex.utils.demo_dataset import format_dim_counts, load_demo_dataset
 
     dataset = load_demo_dataset(
         data_path,
@@ -61,7 +38,7 @@ def maybe_load_demo_dataset(
         )
     if load_reset_states and dataset.reset_obs is not None:
         print(
-            f"Loaded {label} reset states from {data_path}: "
+            f"Loaded reset states from {data_path}: "
             f"{dataset.num_reset_samples} states across {dataset.matched_reset_trajectories} trajectories, "
             f"obs_dim={dataset.reset_obs.shape[1]}, sources={len(dataset.matched_source_paths)}"
         )
@@ -84,7 +61,9 @@ def maybe_load_demo_dataset(
     return dataset
 
 
-def maybe_apply_gpu_id(backend: str | None, gpu_id: int | None, gpu_backends: set[str]) -> str | None:
+def maybe_apply_gpu_id(
+    backend: str | None, gpu_id: int | None, gpu_backends: set[str]
+) -> str | None:
     if backend is None or gpu_id is None or ":" in backend:
         return backend
     if backend not in gpu_backends:
@@ -111,8 +90,23 @@ def resolve_render_backend(args) -> str:
     return maybe_apply_gpu_id(backend, args.gpu_id, {"sapien_cuda", "gpu", "cuda"})
 
 
-if __name__ == "__main__":
+def main():
     args = parse_args()
+
+    import gymnasium as gym
+    from mani_skill.utils.wrappers.flatten import FlattenActionSpaceWrapper
+    from mani_skill.utils.wrappers.record import RecordEpisode
+    from mani_skill.vector.wrappers.gymnasium import ManiSkillVectorEnv
+
+    import gripper2dex.task  # noqa: F401 - register the pick environments
+    from gripper2dex.ppo import PPOAgent
+    from gripper2dex.utils.demo_dataset import DemoInitManiSkillVectorEnv, DemoStateInitializer
+
+    if args.control_mode and args.control_mode.startswith("pd_ee"):
+        from gripper2dex.utils.maniskill_patches import patch_maniskill_gpu_ik
+
+        patch_maniskill_gpu_ik()
+
     sim_backend = resolve_sim_backend(args)
     if sim_backend in {"cpu", "physx_cpu"}:
         if args.num_envs != 1 or args.num_eval_envs != 1:
@@ -134,8 +128,6 @@ if __name__ == "__main__":
     else:
         run_name = args.exp_name
 
-
-    # TRY NOT TO MODIFY: seeding
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -157,7 +149,7 @@ if __name__ == "__main__":
         env_kwargs["control_mode"] = args.control_mode
     if args.reward_mode is not None:
         env_kwargs["reward_mode"] = args.reward_mode
-    if args.obj_id is not None and 'specific' in args.env_id.lower():
+    if args.obj_id is not None and "specific" in args.env_id.lower():
         env_kwargs["obj_id"] = args.obj_id
     assert args.num_steps == args.num_eval_steps
     env_kwargs["max_episode_steps"] = args.num_steps
@@ -199,7 +191,9 @@ if __name__ == "__main__":
             video_fps=video_fps,
             avoid_overwriting_video=True,
         )
-    train_vector_env_cls = DemoInitManiSkillVectorEnv if args.use_demo_init_states else ManiSkillVectorEnv
+    train_vector_env_cls = (
+        DemoInitManiSkillVectorEnv if args.use_demo_init_states else ManiSkillVectorEnv
+    )
     envs = train_vector_env_cls(
         envs,
         args.num_envs,
@@ -212,56 +206,38 @@ if __name__ == "__main__":
         ignore_terminations=not args.eval_partial_reset,
         record_metrics=True,
     )
-    assert isinstance(envs.single_action_space, gym.spaces.Box), "only continuous action space is supported"
+    assert isinstance(envs.single_action_space, gym.spaces.Box), (
+        "only continuous action space is supported"
+    )
 
     expected_obs_dim = int(np.array(envs.single_observation_space.shape).prod())
     expected_act_dim = int(np.prod(envs.single_action_space.shape))
 
-    bc_dataset = None
-    use_bc_dataset = bool(args.use_bc_loss and args.bc_coef > 0 and args.bc_data_path)
-    demo_init_path = args.demo_init_data_path or args.bc_data_path
-    use_demo_init_dataset = bool(args.use_demo_init_states and demo_init_path)
-    if use_bc_dataset or use_demo_init_dataset:
-        if use_bc_dataset and args.bc_data_path == demo_init_path and use_demo_init_dataset:
-            shared_dataset = maybe_load_demo_dataset(
-                data_path=args.bc_data_path,
-                expected_obs_dim=expected_obs_dim,
-                expected_act_dim=expected_act_dim,
-                load_bc_data=True,
-                load_reset_states=True,
-                label="demo-init",
-            )
-            bc_dataset = shared_dataset
-            demo_init_dataset = shared_dataset
-        else:
-            if use_bc_dataset:
-                bc_dataset = maybe_load_demo_dataset(
-                    data_path=args.bc_data_path,
-                    expected_obs_dim=expected_obs_dim,
-                    expected_act_dim=expected_act_dim,
-                    load_bc_data=True,
-                    load_reset_states=False,
-                    label="bc",
-                )
-            else:
-                bc_dataset = None
-            if use_demo_init_dataset:
-                demo_init_dataset = maybe_load_demo_dataset(
-                    data_path=demo_init_path,
-                    expected_obs_dim=expected_obs_dim,
-                    expected_act_dim=expected_act_dim,
-                    load_bc_data=False,
-                    load_reset_states=True,
-                    label="demo-init",
-                )
-            else:
-                demo_init_dataset = None
-    else:
-        demo_init_dataset = None
+    bc_path = args.bc_data_path if args.use_bc_loss and args.bc_coef > 0 else None
+    init_path = (
+        (args.demo_init_data_path or args.bc_data_path) if args.use_demo_init_states else None
+    )
+    bc_dataset = demo_init_dataset = None
+    for path in dict.fromkeys((bc_path, init_path)):
+        if path is None:
+            continue
+        dataset = load_training_demos(
+            data_path=path,
+            expected_obs_dim=expected_obs_dim,
+            expected_act_dim=expected_act_dim,
+            load_bc_data=path == bc_path,
+            load_reset_states=path == init_path,
+        )
+        if path == bc_path:
+            bc_dataset = dataset
+        if path == init_path:
+            demo_init_dataset = dataset
 
     if args.use_demo_init_states:
         if demo_init_dataset is None or demo_init_dataset.reset_env_states is None:
-            raise RuntimeError("Demo-state initialization is enabled but no reset-state dataset was loaded.")
+            raise RuntimeError(
+                "Demo-state initialization is enabled but no reset-state dataset was loaded."
+            )
         # articulation state keys are robot-uid-based; demos recorded on another plant
         # variant of the same robot (e.g. panda -> panda_smooth) need a key remap
         if args.robot_uids is not None:
@@ -269,8 +245,12 @@ if __name__ == "__main__":
             if arts is not None and args.robot_uids not in arts and len(arts) == 1:
                 old_key = next(iter(arts))
                 arts[args.robot_uids] = arts.pop(old_key)
-                print(f"Remapped demo-init articulation state key '{old_key}' -> '{args.robot_uids}'")
-        demo_init_decay_steps = max(1, int(args.total_timesteps * float(args.demo_init_decay_steps)))
+                print(
+                    f"Remapped demo-init articulation state key '{old_key}' -> '{args.robot_uids}'"
+                )
+        demo_init_decay_steps = max(
+            1, int(args.total_timesteps * float(args.demo_init_decay_steps))
+        )
         envs.demo_state_initializer = DemoStateInitializer(
             reset_env_states=demo_init_dataset.reset_env_states,
             reset_obs=demo_init_dataset.reset_obs,
@@ -282,33 +262,23 @@ if __name__ == "__main__":
             decay_steps=demo_init_decay_steps,
             curriculum_mode=args.demo_init_curriculum,
             curriculum_start_frac=args.demo_init_curriculum_start_frac,
-            curriculum_steps=max(1, int(args.total_timesteps * float(args.demo_init_curriculum_steps))),
+            curriculum_steps=max(
+                1, int(args.total_timesteps * float(args.demo_init_curriculum_steps))
+            ),
         )
         envs.demo_state_initializer.set_train_progress(global_step=0)
 
-    max_episode_steps = gym_utils.find_max_episode_steps_value(envs._env)
     print("Running training")
     if args.track:
-        config = vars(args)
-        # env_kwargs may already carry reward_mode (when --reward-mode is set);
-        # log the effective mode without duplicating the keyword.
-        log_env_kwargs = {k: v for k, v in env_kwargs.items() if k != "reward_mode"}
-        effective_reward_mode = env_kwargs.get("reward_mode", "normalized_dense")
-        config["env_cfg"] = dict(
-            **log_env_kwargs,
-            num_envs=args.num_envs,
-            env_id=args.env_id,
-            reward_mode=effective_reward_mode,
-            env_horizon=max_episode_steps,
-            partial_reset=args.partial_reset,
-        )
-        config["eval_env_cfg"] = dict(
-            **log_env_kwargs,
-            num_envs=args.num_eval_envs,
-            env_id=args.env_id,
-            reward_mode=effective_reward_mode,
-            env_horizon=max_episode_steps,
-            partial_reset=False,
+        import swanlab
+
+        env_cfg = dict(env_kwargs, env_id=args.env_id, env_horizon=args.num_steps)
+        config = dict(
+            vars(args),
+            env_cfg=dict(env_cfg, num_envs=args.num_envs, partial_reset=args.partial_reset),
+            eval_env_cfg=dict(
+                env_cfg, num_envs=args.num_eval_envs, partial_reset=args.eval_partial_reset
+            ),
         )
         swanlab.init(
             project=args.swanlab_project_name,
@@ -333,28 +303,29 @@ if __name__ == "__main__":
             0,
         )
 
-    # ALGO Logic: Storage setup
-    obs = torch.zeros((args.num_steps, args.num_envs) + envs.single_observation_space.shape).to(device)
-    actions = torch.zeros((args.num_steps, args.num_envs) + envs.single_action_space.shape).to(device)
+    # Rollout storage
+    obs = torch.zeros((args.num_steps, args.num_envs) + envs.single_observation_space.shape).to(
+        device
+    )
+    actions = torch.zeros((args.num_steps, args.num_envs) + envs.single_action_space.shape).to(
+        device
+    )
     logprobs = torch.zeros((args.num_steps, args.num_envs)).to(device)
     rewards = torch.zeros((args.num_steps, args.num_envs)).to(device)
     dones = torch.zeros((args.num_steps, args.num_envs)).to(device)
     values = torch.zeros((args.num_steps, args.num_envs)).to(device)
 
-    # TRY NOT TO MODIFY: start the game
     global_step = 0
     start_time = time.time()
     next_obs, _ = envs.reset(seed=args.seed)
-    eval_obs, _ = eval_envs.reset(seed=args.seed)
+    eval_envs.reset(seed=args.seed)
     next_done = torch.zeros(args.num_envs, device=device)
-    print("####")
     print(
         f"args.num_iterations={args.num_iterations} args.num_envs={args.num_envs} args.num_eval_envs={args.num_eval_envs}"
     )
     print(
         f"args.minibatch_size={args.minibatch_size} args.batch_size={args.batch_size} args.update_epochs={args.update_epochs}"
     )
-    print("####")
     action_space_low = torch.from_numpy(envs.single_action_space.low).to(device)
     action_space_high = torch.from_numpy(envs.single_action_space.high).to(device)
     initial_ent_coef = args.ent_coef
@@ -366,7 +337,8 @@ if __name__ == "__main__":
         print(f"Epoch: {iteration}, global_step={global_step}")
         final_values = torch.zeros((args.num_steps, args.num_envs), device=device)
         agent.eval()
-        if iteration % args.eval_freq == 1:
+        evaluate = (iteration - 1) % args.eval_freq == 0
+        if evaluate:
             print("Evaluating")
             eval_obs, _ = eval_envs.reset()
             eval_metrics = defaultdict(list)
@@ -375,18 +347,22 @@ if __name__ == "__main__":
                 with torch.no_grad():
                     eval_action = agent.actor_critic.get_action(eval_obs, deterministic=True)
                     eval_step_action = clip_action(agent.to_env_action(eval_action, eval_obs))
-                    eval_obs, eval_rew, eval_terminations, eval_truncations, eval_infos = eval_envs.step(eval_step_action)
+                    eval_obs, eval_rew, eval_terminations, eval_truncations, eval_infos = (
+                        eval_envs.step(eval_step_action)
+                    )
                     if "final_info" in eval_infos:
                         mask = eval_infos["_final_info"]
                         num_episodes += int(mask.sum().item())
                         for k, v in eval_infos["final_info"]["episode"].items():
                             eval_metrics[k].append(v[mask])
-            print(f"Evaluated {args.num_eval_steps * args.num_eval_envs} steps resulting in {num_episodes} episodes")
+            print(
+                f"Evaluated {args.num_eval_steps * args.num_eval_envs} steps resulting in {num_episodes} episodes"
+            )
             for k, v in eval_metrics.items():
                 mean = torch.stack(v).float().mean()
                 agent.logger.add_scalar(f"eval/{k}", mean, global_step)
                 print(f"eval_{k}_mean={mean}")
-        if args.save_model and iteration % args.eval_freq == 1:
+        if args.save_model and evaluate:
             model_path = runs_path(run_name, f"ckpt_{iteration}.pt")
             agent.save(model_path)
 
@@ -414,7 +390,6 @@ if __name__ == "__main__":
                 values[step] = value.flatten()
             actions[step] = action
             logprobs[step] = logprob
-            # TRY NOT TO MODIFY: execute the game and log data.
             if args.use_demo_init_states:
                 envs.demo_state_initializer.set_train_progress(global_step)
             step_action = clip_action(agent.to_env_action(action, next_obs))
@@ -437,8 +412,9 @@ if __name__ == "__main__":
                                 global_step,
                             )
                 with torch.no_grad():
-                    final_values[step, torch.arange(args.num_envs, device=device)[done_mask]] = \
+                    final_values[step, torch.arange(args.num_envs, device=device)[done_mask]] = (
                         agent.actor_critic.get_value(infos["final_observation"][done_mask]).view(-1)
+                    )
         rollout_time = time.time() - rollout_time
         if args.use_demo_init_states:
             agent.logger.add_scalar(
@@ -463,7 +439,7 @@ if __name__ == "__main__":
                 else:
                     next_not_done = 1.0 - dones[t + 1]
                     nextvalues = values[t + 1]
-                real_next_values = next_not_done * nextvalues + final_values[t] # t instead of t+1
+                real_next_values = next_not_done * nextvalues + final_values[t]  # t instead of t+1
                 # next_not_done means nextvalues is computed from the correct next_obs
                 # if next_not_done is 1, final_values is always 0
                 # if next_not_done is 0, then use final_values, which is computed according to bootstrap_at_done
@@ -476,22 +452,29 @@ if __name__ == "__main__":
                     lambda^3      *(  -V(s_t)  + r_t + gamma * r_{t+1} + gamma^2 * r_{t+2} + gamma^3 * r_{t+3}
                     We then normalize it by the sum of the lambda^i (instead of 1-lambda)
                     """
-                    if t == args.num_steps - 1: # initialize
-                        lam_coef_sum = 0.
-                        reward_term_sum = 0. # the sum of the second term
-                        value_term_sum = 0. # the sum of the third term
+                    if t == args.num_steps - 1:  # initialize
+                        lam_coef_sum = 0.0
+                        reward_term_sum = 0.0  # the sum of the second term
+                        value_term_sum = 0.0  # the sum of the third term
                     lam_coef_sum = lam_coef_sum * next_not_done
                     reward_term_sum = reward_term_sum * next_not_done
                     value_term_sum = value_term_sum * next_not_done
 
                     lam_coef_sum = 1 + args.gae_lambda * lam_coef_sum
-                    reward_term_sum = args.gae_lambda * args.gamma * reward_term_sum + lam_coef_sum * rewards[t]
-                    value_term_sum = args.gae_lambda * args.gamma * value_term_sum + args.gamma * real_next_values
+                    reward_term_sum = (
+                        args.gae_lambda * args.gamma * reward_term_sum + lam_coef_sum * rewards[t]
+                    )
+                    value_term_sum = (
+                        args.gae_lambda * args.gamma * value_term_sum
+                        + args.gamma * real_next_values
+                    )
 
                     advantages[t] = (reward_term_sum + value_term_sum) / lam_coef_sum - values[t]
                 else:
                     delta = rewards[t] + args.gamma * real_next_values - values[t]
-                    advantages[t] = lastgaelam = delta + args.gamma * args.gae_lambda * next_not_done * lastgaelam # Here actually we should use next_not_terminated, but we don't have lastgamlam if terminated
+                    advantages[t] = lastgaelam = (
+                        delta + args.gamma * args.gae_lambda * next_not_done * lastgaelam
+                    )  # Here actually we should use next_not_terminated, but we don't have lastgamlam if terminated
             returns = advantages + values
 
         # flatten the batch
@@ -503,7 +486,17 @@ if __name__ == "__main__":
         b_values = values.reshape(-1)
 
         # Optimizing the policy and value network
-        agent.update(start_time, rollout_time, global_step, b_obs, b_logprobs, b_actions, b_advantages, b_returns, b_values)
+        agent.update(
+            start_time,
+            rollout_time,
+            global_step,
+            b_obs,
+            b_logprobs,
+            b_actions,
+            b_advantages,
+            b_returns,
+            b_values,
+        )
 
     if args.save_model:
         model_path = runs_path(run_name, "final_ckpt.pt")
@@ -511,3 +504,7 @@ if __name__ == "__main__":
     agent.logger.close()
     envs.close()
     eval_envs.close()
+
+
+if __name__ == "__main__":
+    main()

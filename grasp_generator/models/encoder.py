@@ -82,30 +82,6 @@ class GraspEncoder(nn.Module):
         )
 
 
-class _SharedMLP(nn.Module):
-    def __init__(self, in_dim: int, dims: tuple[int, ...]) -> None:
-        super().__init__()
-        if in_dim <= 0:
-            raise ValueError("in_dim must be positive")
-        if not dims:
-            raise ValueError("dims must not be empty")
-        layers: list[nn.Module] = []
-        current_dim = in_dim
-        for index, dim in enumerate(dims):
-            if dim <= 0:
-                raise ValueError("MLP dimensions must be positive")
-            layers.append(nn.Linear(current_dim, dim))
-            if index != len(dims) - 1:
-                layers.append(nn.ReLU(inplace=True))
-            current_dim = dim
-        self.net = nn.Sequential(*layers)
-
-    def forward(self, values: torch.Tensor) -> torch.Tensor:
-        if values.ndim != 3:
-            raise ValueError(f"values must have shape (B, N, C), got {tuple(values.shape)}")
-        return self.net(values)
-
-
 @dataclass(frozen=True)
 class PointNetPlusPlusHierarchy:
     sa1_points: torch.Tensor

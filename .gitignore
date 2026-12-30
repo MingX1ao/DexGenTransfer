@@ -1,7 +1,9 @@
-# Local datasets, licensed assets, and third-party checkouts
+# Local datasets, licensed assets, third-party checkouts and manuscript
 /data/
 /gripper2dex/task/assets/
 /bps_torch/
+/_ICRA_2027_DexGenTransfer/
+MANO_*.pkl
 
 # Generated training and execution results
 /outputs/
@@ -10,6 +12,12 @@
 /gripper2dex/data/
 swanlog/
 wandb/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+!checkpoints/gripper2dex/ckpt_676.pt
+!checkpoints/gripper2dex/ckpt_701.pt
 
 # Python caches, environments, and build artifacts
 __pycache__/

@@ -263,14 +263,6 @@ def build_finger_surface_regions(
     )
 
 
-def build_sharpa_finger_surface_regions(
-    robot_model,
-    **kwargs,
-) -> FingerSurfaceRegions:
-    """Backward-compatible alias for the former Sharpa-only builder."""
-    return build_finger_surface_regions(robot_model, **kwargs)
-
-
 def _reference_joints(robot_model, flexion: float) -> np.ndarray:
     lower = robot_model.joint_limits.lower.detach().cpu().numpy()
     upper = robot_model.joint_limits.upper.detach().cpu().numpy()

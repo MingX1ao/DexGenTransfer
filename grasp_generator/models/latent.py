@@ -112,20 +112,6 @@ def reparameterize(mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
     return mu + torch.randn_like(mu) * torch.exp(0.5 * logvar)
 
 
-def standard_normal_sample(
-    *,
-    batch_size: int,
-    latent_dim: int,
-    dtype: torch.dtype,
-    device: torch.device,
-) -> torch.Tensor:
-    if batch_size <= 0:
-        raise ValueError("batch_size must be positive")
-    if latent_dim <= 0:
-        raise ValueError("latent_dim must be positive")
-    return torch.randn(batch_size, latent_dim, dtype=dtype, device=device)
-
-
 def _validate_2d(name: str, value: torch.Tensor, dim: int) -> None:
     if value.ndim != 2 or value.shape[-1] != dim:
         raise ValueError(f"{name} must have shape (B, {dim}), got {tuple(value.shape)}")

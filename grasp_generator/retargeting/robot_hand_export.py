@@ -9,6 +9,9 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 import torch
 
+from grasp_generator.geometry import transform_points
+from grasp_generator.retargeting.urdf import origin_matrix, parse_vector, resolve_urdf_mesh_path
+
 
 class UrdfVisualMeshExporter:
     def __init__(self, urdf_path: Path) -> None:
@@ -79,9 +82,6 @@ class UrdfVisualMeshExporter:
                 if isinstance(mesh, trimesh.Scene):
                     mesh = mesh.dump(concatenate=True)
                 vertices = np.asarray(mesh.vertices, dtype=np.float32)
-                colors = None
-                if hasattr(mesh.visual, "vertex_colors") and len(mesh.visual.vertex_colors) == len(vertices):
-                    colors = np.asarray(mesh.visual.vertex_colors[:, :3], dtype=np.uint8)
                 scale_text = mesh_element.attrib.get("scale")
                 if scale_text:
                     scale = parse_vector(scale_text, size=3)
@@ -92,7 +92,6 @@ class UrdfVisualMeshExporter:
                         vertices=vertices,
                         faces=np.asarray(mesh.faces, dtype=np.int64),
                         origin=origin_matrix(visual_element.find("origin")),
-                        colors=colors,
                     )
                 )
         return visuals
@@ -104,7 +103,6 @@ class UrdfVisualMesh:
     vertices: np.ndarray
     faces: np.ndarray
     origin: np.ndarray
-    colors: np.ndarray | None = None
 
 
 def joints_in_chain_order(
@@ -121,37 +119,6 @@ def joints_in_chain_order(
     return np.asarray([value_by_name[name] for name in target_names], dtype=np.float32)
 
 
-def resolve_urdf_mesh_path(urdf_path: Path, filename: str) -> Path:
-    if filename.startswith("package://"):
-        relative = filename.removeprefix("package://")
-        parts = Path(relative).parts
-        if len(parts) >= 2 and parts[0] == urdf_path.parent.name:
-            relative = str(Path(*parts[1:]))
-        return (urdf_path.parent / relative).resolve()
-    path = Path(filename)
-    if path.is_absolute():
-        return path
-    return (urdf_path.parent / path).resolve()
-
-
-def origin_matrix(origin_element: ET.Element | None) -> np.ndarray:
-    matrix = np.eye(4, dtype=np.float32)
-    if origin_element is None:
-        return matrix
-    xyz = parse_vector(origin_element.attrib.get("xyz", "0 0 0"), size=3)
-    rpy = parse_vector(origin_element.attrib.get("rpy", "0 0 0"), size=3)
-    matrix[:3, :3] = Rotation.from_euler("xyz", rpy).as_matrix().astype(np.float32)
-    matrix[:3, 3] = xyz
-    return matrix
-
-
-def parse_vector(text: str, *, size: int) -> np.ndarray:
-    values = np.asarray([float(value) for value in text.split()], dtype=np.float32)
-    if values.shape != (size,):
-        raise ValueError(f"expected {size} values, got {text!r}")
-    return values
-
-
 def apply_pose(
     points: np.ndarray,
     *,
@@ -160,14 +127,6 @@ def apply_pose(
 ) -> np.ndarray:
     rotation = Rotation.from_rotvec(global_orient).as_matrix().astype(np.float32)
     return (points @ rotation.T + trans.reshape(1, 3)).astype(np.float32)
-
-
-def transform_points(transform: np.ndarray, points: np.ndarray) -> np.ndarray:
-    transform = np.asarray(transform, dtype=np.float32).reshape(4, 4)
-    points = np.asarray(points, dtype=np.float32)
-    if points.ndim != 2 or points.shape[1] != 3:
-        raise ValueError(f"points must have shape (N, 3), got {points.shape}")
-    return (points @ transform[:3, :3].T + transform[:3, 3]).astype(np.float32)
 
 
 def solid_colors(count: int, color: tuple[int, int, int]) -> np.ndarray:

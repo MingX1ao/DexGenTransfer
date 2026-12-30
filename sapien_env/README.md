@@ -24,26 +24,20 @@ and contact refinement are provided by the sibling `grasp_generator` package.
 
 ## Requirements
 
-Use an environment with compatible RoboDex, ManiSkill, and SAPIEN versions,
-plus the dependencies required by `grasp_generator`:
+Follow the [environment instructions](../README.md#getting-started) and
+[asset guide](../docs/assets.md#sapien-planning-and-execution). Run from
+the repository root with a working SAPIEN renderer.
 
-- PyTorch, NumPy, SciPy, Gymnasium, Pillow, ImageIO, and an FFmpeg backend.
-- `smplx`, `pytorch_kinematics`, and `trimesh` for MANO and robot-hand geometry.
-- A compatible grasp-generator checkpoint. Its `coordinate_contract.physical_frame`
-  must be `robodex_world_z_up` and its `pointcloud_view` must be `fused`.
-- Licensed MANO assets and the URDF/mesh assets for the selected robot hand.
-- RoboDex's `task/grasping.py` and the required YCB or DexGraspNet object assets.
-- A working SAPIEN rendering environment.
-
-Run commands from the repository root. Default resource paths are:
-
-| Resource | Default path | Override |
+| Input | Default path | Override |
 | --- | --- | --- |
 | RoboDex | `data/githubRepo/RoboDex` | `--robodex-root` |
 | MANO | `data/HandsAndObejects/mano` | `--mano-root` |
 | Robot hands | `data/HandsAndObejects/hands` | `--hand-assets-root` |
+| DexGraspNet meshes | `data/githubRepo/DexGraspNet/meshdata` | `--dexgraspnet-mesh-root` |
 
-Checkpoints, licensed models, and simulation assets are supplied separately.
+Supply a [generator checkpoint](../checkpoints/README.md#grasp-generator)
+trained on fused world-frame observations. The optional segmentation
+checkpoint must use the same frame.
 
 ## Run a grasp
 
@@ -54,7 +48,7 @@ python -m sapien_env.execute_generator_grasp \
   --robodex-root data/githubRepo/RoboDex \
   --env-id SharpaPickSpecificSingleYCB-v1 \
   --hand-type sharpa_wave_right \
-  --generator-checkpoint path/to/generator.pt \
+  --generator-checkpoint checkpoints/grasp_generator/dexgentransfer_group3_ema.pt \
   --obj-id 2 --seed 0 \
   --output-dir outputs/sapien_env/ycb_obj2
 ```
@@ -65,11 +59,10 @@ commanded lift height defaults to 0.10 m and can be set with `--lift-height-m`.
 Object selection defaults to keeping fused world points more than 2 mm above
 the tabletop. Set `--world-z-segmentation-min-m` to change this threshold, or
 provide `--segmentation-checkpoint path/to/segmentation.pt` to use learned
-segmentation. The segmentation checkpoint must use the same fused world frame.
+segmentation.
 
-The supported right hands are `sharpa_wave_right`, `shadow_hand_right`,
-`wuji_hand2_beta1_right`, `allegro_hand_right`, and `leap_hand_right`. Use a
-compatible RoboDex environment ID for the selected hand.
+Choose a [supported right hand](../README.md#supported-hands) and a
+compatible RoboDex environment ID.
 
 For DexGraspNet objects, select the registered DexGraspNet environment:
 
@@ -77,15 +70,13 @@ For DexGraspNet objects, select the registered DexGraspNet environment:
 python -m sapien_env.execute_generator_grasp \
   --env-id AnyGraspDexGraspNetPick-v1 \
   --hand-type sharpa_wave_right \
-  --generator-checkpoint path/to/generator.pt \
+  --generator-checkpoint checkpoints/grasp_generator/dexgentransfer_group3_ema.pt \
   --obj-id 2 --seed 0 \
   --output-dir outputs/sapien_env/dexgraspnet_obj2 \
   --execute
 ```
 
-DexGraspNet meshes default to `data/githubRepo/DexGraspNet/meshdata`.
-Object IDs are dataset-specific; the same numeric ID can identify different
-objects in YCB and DexGraspNet.
+The same numeric ID can identify different objects in YCB and DexGraspNet.
 
 Certain YCB objects use predefined yaw offsets, persistent invisible object
 supports, and finger contraction settings. These choices and the effective

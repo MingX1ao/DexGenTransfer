@@ -1,30 +1,25 @@
 name: DexGenTransfer
 channels:
-  - defaults
+  - conda-forge
+  - nodefaults
 dependencies:
   - python=3.10
-  - pip
-  - numpy
+  # Chumpy 0.70 uses the legacy setup.py build path.
+  - pip<25.3
+  - setuptools
+  - wheel
+  - numpy=1.26
   - scipy
   - pillow
   - tqdm
   - transforms3d
   - trimesh
-  - pyyaml
-  - pandas
   - pyarrow
-  - h5py
-  - zarr
-  - numcodecs
-  - matplotlib
   - pip:
       - torch==2.6.0
-      - opencv-python
-      - einops
       - smplx
       - pytorch-kinematics==0.7.6
-      - transformations
-      - chumpy
+      - chumpy==0.70
       - sapien==3.0.3
       - mani_skill==3.0.0b22
       - gymnasium

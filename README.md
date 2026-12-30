@@ -1,84 +1,99 @@
-# Gripper-Hand-Adapter
+# DexGenTransfer
 
-Generate MANO grasps from object point clouds, retarget them to robot hands,
-refine geometric finger contacts, and execute grasps in SAPIEN. The repository
-also includes PPO training for two gripper pick-and-place experts.
+**Cross-Embodiment Dexterous Grasp Generation with Training-Free Interaction Adaptation**
 
-## Repository layout
+DexGenTransfer generates a grasp from a partial object point cloud. A conditional
+variational autoencoder with a diffusion decoder predicts a MANO hand pose.
+The same generator serves five robot hands. Each hand fits the MANO landmarks
+and refines finger contacts using its own geometry, without further training.
 
-```text
-Gripper-Hand-Adapter/
-  README.md
-  environment.yml        # Shared Conda environment
-  grasp_generator/       # Models, datasets, training, inference, and retargeting
-  sapien_env/            # RGB-D perception, simulation, and grasp execution
-  gripper2dex/           # Gripper PPO training, tasks, and robot controllers
-  checkpoints/
-    gripper2dex/          # Existing PPO checkpoint files
-  data/                  # Local datasets, third-party repositories, and assets (ignored)
-  outputs/               # Generator training and execution results (ignored)
-  runs/                  # PPO logs and training checkpoints (ignored)
-```
+<p align="center">
+  <img src="docs/teaser.jpg" width="720" alt="A partial RGB-D observation becomes a MANO grasp, then finger contacts guide the grasp onto five robot hands.">
+</p>
 
-The three Python packages live at the repository root. Run module commands
-from this directory; no additional `PYTHONPATH` setting is required.
-`data/`, `outputs/`, and `runs/` are created or populated when needed.
+## What you can run
 
-| Package | Responsibilities | Documentation |
+| Goal | Start here | Inputs you supply |
 | --- | --- | --- |
-| `grasp_generator` | Data preparation, grasp models, training, inference, MANO-to-robot retargeting, and contact refinement | [Generator guide](grasp_generator/README.md) |
-| `sapien_env` | RGB-D point-cloud fusion, simulation scenes, free-hand closing, and lifting | [Simulation guide](sapien_env/README.md) |
-| `gripper2dex` | PPO experts, demonstration loading, pick-and-place tasks, and arm controllers | [PPO guide](gripper2dex/README.md) |
+| Prepare data and train a generator | [Grasp generator](grasp_generator/README.md) | DexGraspNet or GRAB source data for preprocessing, packed samples for training |
+| Generate a robot grasp from a saved point cloud | [Offline inference](grasp_generator/README.md#offline-inference) | World-frame weights, a point cloud, MANO and a hand model |
+| Plan a grasp and simulate a lift | [SAPIEN execution](sapien_env/README.md#run-a-grasp) | World-frame weights, hand assets, RoboDex and object assets |
+| Train the two Panda gripper experts | [PPO training](gripper2dex/README.md) | ManiSkill assets and LeRobot demonstrations |
 
-`grasp_generator` does not depend on the other two packages. `sapien_env`
-reuses its inference, retargeting, and refinement interfaces. Command-line
-entry points orchestrate workflows; shared logic stays in the relevant package.
-Keep package-specific scripts with their package. Add `docs/`, `configs/`, or
-`tests/` when they contain actual project documentation, reusable configurations,
-or tests; these directories are not ignored.
+The checkout includes [two gripper policies](checkpoints/README.md). Generator
+weights, training data, MANO models and simulation assets are absent from
+the source tree. The full gripper-to-hand policy transfer
+experiment and real-robot deployment scripts are outside this release.
 
-## Environment
+## Getting started
 
-The environment targets Python 3.10, PyTorch 2.6, CUDA 12.4, SAPIEN 3.0.3,
-and ManiSkill 3.0.0b22. GPU simulation and rendering require a compatible
-Linux/NVIDIA setup. PyTorch 2.6 is installed through pip because its official
-releases no longer provide Conda packages.
+Use Python 3.10 and Conda. The full environment targets Linux with an NVIDIA
+GPU for SAPIEN rendering and GPU simulation. Run the commands from the
+repository root in Bash.
 
 ```bash
+git clone https://github.com/MingX1ao/DexGenTransfer.git
+cd DexGenTransfer
 conda env create -f environment.yml
-conda activate grasp-generator
+conda activate DexGenTransfer
 ```
 
-Datasets, licensed MANO models, robot meshes, and external repositories must
-be supplied separately. See the package guides for the required asset paths
-and command-line overrides. In particular, PPO robot assets belong under
-`gripper2dex/task/assets/`; they are not included in this checkout.
+### Try the generator on CPU
 
-## Entry points
-
-Run from the repository root after installing the environment:
+For this example alone, a Python 3.10 environment with PyTorch is enough.
+You can skip the full Conda environment and run `python -m pip install torch==2.6.0`
+if you only want to inspect the model output. The example uses random weights
+and a synthetic point cloud. It does not predict a usable grasp.
 
 ```bash
-python -m grasp_generator.scripts.train_grasp_generator --help
-python -m sapien_env.execute_generator_grasp --help
-python -m gripper2dex.train_ppo --help
+python - <<'PY'
+import torch
+from grasp_generator.models import DDPMSchedule, GraspGeneratorModel
+
+torch.manual_seed(0)
+model = GraspGeneratorModel().eval()
+cloud = torch.rand(1, 2048, 3) - 0.5
+schedule = DDPMSchedule.create(num_steps=2, device=cloud.device)
+grasp = model.sample(cloud, diffusion_schedule=schedule)
+print(grasp.grasp_target.shape)  # torch.Size([1, 51])
+PY
 ```
 
-Dataset builders live in `grasp_generator.scripts.datasets`. PPO training
-shortcuts are provided by `gripper2dex/train_ppo.sh`; their interpreter,
-asset paths, and demonstration paths can be overridden with environment variables.
+The 51 values encode wrist translation (3), global orientation (3) and
+finger joint rotations (45). For a trained grasp, choose a workflow above
+and follow the [asset guide](docs/assets.md).
 
-The existing PPO weights are in [checkpoints/gripper2dex](checkpoints/README.md).
-Generator weights and datasets are supplied separately. Keep future large model
-releases in release assets or Git LFS rather than accumulating training files
-in the source packages.
+**Check the coordinate frame before simulation.** SAPIEN expects fused
+`robodex_world_z_up` observations. The offline DexGraspNet builder produces
+camera-frame samples. Its checkpoints cannot be used directly for SAPIEN lifts.
 
-## Shared interfaces
+## Supported hands
 
-- `grasp_generator.inference.checkpoint`: Weights, normalization, and coordinate conventions.
-- `grasp_generator.inference.runtime`: World-coordinate inference and retargeting workflows.
-- `grasp_generator.refinement.semantic_contacts`: Geometric semantic contact labels.
-- `grasp_generator.retargeting.hand_registry`: Hand registration and adapters.
-- `grasp_generator.retargeting.grasp_export`: Generated and optimized mesh export.
-- `sapien_env.execution`: Free-hand closing, contraction, and lifting workflows.
-- `sapien_env.simulation.object_setup`: Object pose and support configuration.
+| Right hand | `--hand-type` | Actuated joints |
+| --- | --- | ---: |
+| Allegro Hand | `allegro_hand_right` | 16 |
+| LEAP Hand | `leap_hand_right` | 16 |
+| Shadow Hand | `shadow_hand_right` | 24 |
+| Sharpa Wave | `sharpa_wave_right` | 22 |
+| Wuji Hand 2 Beta 1 | `wuji_hand2_beta1_right` | 20 |
+
+## Citation
+
+Use [CITATION.cff](CITATION.cff) to cite the software. Include the commit
+or release you used so others can reproduce your setup.
+
+```bibtex
+@software{dexgentransfer,
+  author = {{DexGenTransfer Project Team}},
+  title  = {{DexGenTransfer}: Cross-Embodiment Dexterous Grasp Generation
+            with Training-Free Interaction Adaptation},
+  url    = {https://github.com/MingX1ao/DexGenTransfer}
+}
+```
+
+## Contributing and licensing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and reporting guidelines.
+Original project code is available under the [MIT License](LICENSE).
+[Third-party notices](THIRD_PARTY_NOTICES.md) cover adapted software and
+separately licensed assets.

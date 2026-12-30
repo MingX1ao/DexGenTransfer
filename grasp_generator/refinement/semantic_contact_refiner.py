@@ -6,17 +6,17 @@ from typing import Any
 import numpy as np
 import torch
 
+from grasp_generator.device import resolve_device
 from grasp_generator.refinement.contact_surface_regions import (
+    FINGER_SEGMENT_LINKS_BY_HAND,
     build_finger_surface_regions,
     pose_finger_surface_regions,
 )
-from grasp_generator.refinement.contact_refiner import (
+from grasp_generator.refinement.contact_geometry import (
     _estimate_outward_normals,
-    _joint_limit_loss,
     _penetration_loss,
     _penetration_metrics,
     _point_cloud_sdf,
-    _resolve_device,
     _validate_sdf_points,
     _weighted_contact_losses,
 )
@@ -24,18 +24,7 @@ from grasp_generator.retargeting.robot_hand_model import (
     FINGER_NAMES,
     RobotHandModel,
     RobotHandSpec,
-)
-
-
-_INNER_SURFACE_HANDS = frozenset(
-    {
-        "right_sharpa_wave",
-        "right_wuji_hand",
-        "right_wuji_hand2_beta1",
-        "right_shadow_hand",
-        "right_allegro_hand",
-        "right_leap_hand",
-    }
+    joint_limit_loss,
 )
 
 
@@ -85,7 +74,7 @@ class SemanticContactRefiner:
     ) -> None:
         self.config = config
         _validate_config(config)
-        self.device = _resolve_device(config.device)
+        self.device = resolve_device(config.device)
         self.hand_model = RobotHandModel(robot_spec).to(
             device=self.device,
             dtype=torch.float32,
@@ -101,7 +90,7 @@ class SemanticContactRefiner:
                 inner_max_angle_deg=float(config.surface_inner_max_angle_deg),
             )
             if config.use_inner_finger_surfaces
-            and robot_spec.name in _INNER_SURFACE_HANDS
+            and robot_spec.name in FINGER_SEGMENT_LINKS_BY_HAND
             else None
         )
 
@@ -242,7 +231,7 @@ class SemanticContactRefiner:
             wrist_loss = torch.mean((trans - trans0).square()) + torch.mean(
                 (orient - orient0).square()
             )
-            joint_limit_loss = _joint_limit_loss(
+            limit_loss = joint_limit_loss(
                 joints,
                 self.hand_model.joint_limits.lower,
                 self.hand_model.joint_limits.upper,
@@ -253,7 +242,7 @@ class SemanticContactRefiner:
                 + float(self.config.coverage_weight) * coverage_loss
                 + float(self.config.seed_weight) * seed_loss
                 + float(self.config.wrist_weight) * wrist_loss
-                + float(self.config.joint_limit_weight) * joint_limit_loss
+                + float(self.config.joint_limit_weight) * limit_loss
                 + float(self.config.penetration_weight) * penetration_loss
             )
             total.backward()
@@ -272,7 +261,7 @@ class SemanticContactRefiner:
                         "coverage": float(coverage_loss.detach().cpu()),
                         "seed": float(seed_loss.detach().cpu()),
                         "wrist": float(wrist_loss.detach().cpu()),
-                        "joint_limit": float(joint_limit_loss.detach().cpu()),
+                        "joint_limit": float(limit_loss.detach().cpu()),
                         "penetration": float(penetration_loss.detach().cpu()),
                     }
                 )

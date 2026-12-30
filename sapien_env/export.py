@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import imageio.v3 as iio
 import numpy as np
 from PIL import Image
 
@@ -48,6 +47,8 @@ def write_json(path: Path, data: dict) -> None:
 
 
 def save_mp4(frames_rgb: np.ndarray, path: str | Path, fps: int = 10) -> None:
+    import imageio.v3 as iio
+
     if frames_rgb.ndim != 4 or frames_rgb.shape[-1] != 3:
         raise ValueError(f"Expected frames shape (T, H, W, 3), got {frames_rgb.shape}")
     out = Path(path)

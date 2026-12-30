@@ -106,23 +106,5 @@ def wuji_hand2_beta1_right_global_orient_from_mano(
     mano_global_orient: np.ndarray,
 ) -> np.ndarray:
     """Apply the calibrated MANO-to-Wuji-Hand-2-Beta-1 frame offset."""
-    orient = np.asarray(mano_global_orient, dtype=np.float32)
-    squeeze = orient.ndim == 1
-    if squeeze:
-        orient = orient.reshape(1, 3)
-    if orient.ndim != 2 or orient.shape[1] != 3:
-        raise ValueError(
-            "mano_global_orient must have shape (3,) or (B, 3), got "
-            f"{orient.shape}"
-        )
-    corrected = np.stack(
-        [
-            (
-                Rotation.from_rotvec(value)
-                * WUJI_HAND2_BETA1_RIGHT_MANO_ORIENT_CORRECTION
-            ).as_rotvec()
-            for value in orient
-        ],
-        axis=0,
-    ).astype(np.float32)
-    return corrected[0] if squeeze else corrected
+    rotation = Rotation.from_rotvec(mano_global_orient) * WUJI_HAND2_BETA1_RIGHT_MANO_ORIENT_CORRECTION
+    return rotation.as_rotvec().astype(np.float32)

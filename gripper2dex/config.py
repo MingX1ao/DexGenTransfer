@@ -1,9 +1,10 @@
+# Adapted from RoboDex for DexGenTransfer. See THIRD_PARTY_NOTICES.md.
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Optional
 
 import tyro
 
-from gripper2dex.utils.paths import resolve_training_paths
+from gripper2dex.utils.paths import DATA_ROOT, STORAGE_ROOT, resolve_path
 
 
 @dataclass
@@ -15,12 +16,12 @@ class Args:
     """seed of the experiment"""
     torch_deterministic: bool = True
     """if toggled, `torch.backends.cudnn.deterministic=True`"""
-    cuda: bool = True
-    """if toggled, cuda will be enabled by default"""
+    cuda: bool = False
+    """enable CUDA for the policy"""
     gpu_id: Optional[int] = None
     """CUDA device index to use for both PyTorch and ManiSkill GPU backends; defaults to the current CUDA default device"""
-    track: bool = True
-    """if toggled, this experiment will be tracked with Weights and Biases"""
+    track: bool = False
+    """log experiment metrics to SwanLab"""
     swanlab_project_name: str = "ManiSkill"
     """the swanlab's project name"""
     swanlab_entity: Optional[str] = None
@@ -33,7 +34,7 @@ class Args:
     """path to a pretrained checkpoint file to start training from"""
 
     # Algorithm specific arguments
-    env_id: str = "PickCube-v1"
+    env_id: str = "PickSpecificSingleYCB-v1"
     """the id of the environment"""
     robot_uids: Optional[str] = None
     """robot uid override passed to the environment"""
@@ -41,9 +42,9 @@ class Args:
     """total timesteps of the experiments"""
     learning_rate: float = 3e-4
     """the learning rate of the optimizer"""
-    num_envs: int = 512
+    num_envs: int = 1
     """the number of parallel environments"""
-    num_eval_envs: int = 40
+    num_eval_envs: int = 1
     """the number of parallel evaluation environments"""
     partial_reset: bool = True
     """whether to let parallel environments reset upon termination instead of truncation"""
@@ -64,7 +65,7 @@ class Args:
     obj_id: Optional[int] = None
     """the object id to use for the environment (if applicable)"""
     sim_backend: Optional[str] = "physx_cpu"
-    """ManiSkill simulation backend; physx_cpu is the validated default on this host."""
+    """ManiSkill simulation backend (physx_cpu or physx_cuda)."""
     render_backend: Optional[str] = "sapien_cuda"
     """SAPIEN render backend used for video; training without video forces none."""
     anneal_lr: bool = False
@@ -105,7 +106,7 @@ class Args:
     use_bc_loss: bool = False
     """whether to add BC loss when a BC dataset is available"""
     bc_data_path: Optional[str] = "teleop_lerobot"
-    """offline BC dataset path (LeRobot dataset root, parent directory, glob pattern, or legacy .h5 path)"""
+    """offline BC dataset path (LeRobot dataset root, parent directory, or glob pattern)"""
     use_demo_init_states: bool = False
     """whether to reset training envs from randomly sampled states in the demonstration dataset"""
     demo_init_data_path: Optional[str] = None
@@ -155,18 +156,9 @@ class Args:
     """the number of iterations (computed in runtime)"""
 
 
-def parse_args(overrides: Optional[Dict[str, Any]] = None) -> Args:
-    """
-    Parse CLI args and optionally override any fields programmatically
-    (useful when launching experiments from code rather than the shell).
-    """
+def parse_args() -> Args:
     args = tyro.cli(Args)
-    if overrides:
-        for key, value in overrides.items():
-            if not hasattr(args, key):
-                raise ValueError(f"Unknown arg override: {key}")
-            setattr(args, key, value)
-    if args.gpu_id is not None and args.gpu_id < 0:
-        raise ValueError(f"`gpu_id` must be non-negative, got {args.gpu_id}.")
-    resolve_training_paths(args)
+    args.bc_data_path = resolve_path(DATA_ROOT, args.bc_data_path)
+    args.demo_init_data_path = resolve_path(DATA_ROOT, args.demo_init_data_path)
+    args.checkpoint = resolve_path(STORAGE_ROOT, args.checkpoint)
     return args

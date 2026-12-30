@@ -1,3 +1,4 @@
+# Adapted from RoboDex for DexGenTransfer. See THIRD_PARTY_NOTICES.md.
 """Upright Panda + stock Franka gripper on the compact single-arm base."""
 
 from pathlib import Path
@@ -24,8 +25,3 @@ class PandaGripperMobileBase(PandaImpedanceDefault):
         / "panda_gripper_mobile_base.urdf"
     )
     urdf_path = str(_urdf_path.resolve())
-
-    # Mirrors the geometry documented in task/assets/README.md; task authors
-    # can reference these to position the robot without measuring the URDF.
-    mobile_base_horizontal_scale = 0.75
-    mobile_base_height = 0.91964257

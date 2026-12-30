@@ -22,27 +22,8 @@ grasp_generator/
 
 ## Environment and assets
 
-Run commands from the repository root. The examples below use Bash syntax:
-
-```bash
-conda env create -f environment.yml
-conda activate DexGenTransfer
-```
-
-The packages are available directly from the repository root. In PowerShell,
-run each command on one line or replace the Bash line continuation with a
-PowerShell backtick.
-
-Provide licensed MANO models under:
-
-```text
-data/HandsAndObejects/mano/models/MANO_RIGHT.pkl
-data/HandsAndObejects/mano/models/MANO_LEFT.pkl
-```
-
-Robot-hand URDFs and meshes default to `data/HandsAndObejects/hands`.
-Checkpoints, datasets, licensed models, and robot assets are supplied separately.
-Use the asset-root options exposed by each command to override these paths.
+Follow the [environment instructions](../README.md#getting-started) and
+[asset guide](../docs/assets.md). Run commands from the repository root.
 
 ## Dataset preparation
 
@@ -95,8 +76,8 @@ python -m grasp_generator.scripts.train_grasp_generator \
 
 `--packed-root` is required. Training uses object-only partial clouds by default
 and trains only the grasp generator. The dataset reader also supports packed
-camera-frame MANO pairs; preserve their coordinate frame when using the resulting
-checkpoint for offline inference.
+camera-frame MANO pairs. For those checkpoints, use the model directly
+in its training frame. The world-frame runtime below requires fused rollouts.
 
 Optional `segmentation` and `segmentation_cache` input modes accept externally
 supplied frozen segmentation weights or an existing prediction cache. They do
@@ -105,9 +86,43 @@ from the generated MANO mesh.
 
 For distributed generator training, replace `python` with
 `torchrun --standalone --nproc_per_node=NUM_GPUS` before the same `-m` command.
-Training writes checkpoints and metrics to a run directory beneath `--output-root`.
+Training writes `args.json`, `metrics.jsonl`, `best.pt` and
+`latest.pt` under `--output-root/<run-id>/`. Use `--run-id` to name the run.
 
-## Grasp inference and execution
+## Offline inference
+
+The following example accepts a fused world-frame PLY point cloud in meters.
+The table is at z = 0. Supply the [generator weights](../checkpoints/README.md#grasp-generator),
+MANO and the selected hand's URDF and meshes. This example generates a grasp
+and fits landmarks without starting a simulator.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import numpy as np
+import trimesh
+
+from grasp_generator.inference.runtime import GeneratorRuntime, GeneratorRuntimeConfig
+from grasp_generator.retargeting.hand_registry import get_hand_adapter
+
+cloud = trimesh.load("data/scene_points_world.ply", process=False)
+config = GeneratorRuntimeConfig(
+    generator_checkpoint=Path("checkpoints/grasp_generator/dexgentransfer_group3_ema.pt"),
+    segmentation_checkpoint=None,
+    device="cpu",
+)
+runtime = GeneratorRuntime(config=config, hand_adapter=get_hand_adapter("allegro_hand_right"))
+result = runtime.run(np.asarray(cloud.vertices, dtype=np.float32))
+print(result.wrist_translation)
+print(dict(zip(result.robot_joint_names, result.robot_joints)))
+PY
+```
+
+The runtime uses a 2 mm height threshold and resamples the object to 2,048
+points by default. The returned joint angles are in radians. For geometric
+contact refinement, see the next section.
+
+## Grasp execution
 
 Use the [SAPIEN entry point](../sapien_env/README.md#run-a-grasp) to generate,
 retarget, refine, and optionally execute a grasp from RGB-D observations.

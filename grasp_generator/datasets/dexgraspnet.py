@@ -109,25 +109,6 @@ def mesh_path_for_object(mesh_root: Path, object_code: str) -> Path:
     return mesh_path
 
 
-def load_coacd_mesh(
-    mesh_root: Path,
-    object_code: str,
-) -> tuple[np.ndarray, np.ndarray]:
-    coacd_root = Path(mesh_root) / object_code / "coacd"
-    paths = sorted(coacd_root.glob("coacd_convex_piece_*.obj"))
-    if not paths:
-        raise FileNotFoundError(f"missing COACD convex pieces: {coacd_root}")
-    vertices = []
-    faces = []
-    offset = 0
-    for path in paths:
-        part_vertices, part_faces = load_obj_mesh(path)
-        vertices.append(part_vertices)
-        faces.append(part_faces + offset)
-        offset += part_vertices.shape[0]
-    return np.concatenate(vertices, axis=0), np.concatenate(faces, axis=0)
-
-
 def load_grasp_entries(grasp_path: Path) -> np.ndarray:
     entries = np.load(grasp_path, allow_pickle=True)
     if entries.ndim != 1 or entries.dtype != object:

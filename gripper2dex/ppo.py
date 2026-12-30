@@ -1,86 +1,62 @@
-# adopted from https://github.com/haosulab/ManiSkill/blob/main/examples/baselines/ppo/ppo.py
+"""Adapted from ManiSkill PPO with RoboDex demonstration losses and delta actions.
+
+See THIRD_PARTY_NOTICES.md for the upstream sources and license.
+"""
 
 import time
+from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn as nn
 from torch.distributions.normal import Normal
 import torch.optim as optim
-from gripper2dex.utils.logger import Logger, SummaryWriter
-from gripper2dex.utils.paths import ensure_parent_dir, runs_path
+from torch.utils.tensorboard import SummaryWriter
+
+from gripper2dex.utils.logger import Logger
+from gripper2dex.utils.paths import runs_path
+
 
 def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
     torch.nn.init.orthogonal_(layer.weight, std)
     torch.nn.init.constant_(layer.bias, bias_const)
     return layer
 
+
 class PPOAgent(nn.Module):
     def __init__(self, args, envs, run_name, bc_dataset=None):
         super().__init__()
         self.args = args
-        self.actor_critic = ActorCritic(envs, logstd_init=float(getattr(args, "actor_logstd_init", -0.2)))
+        self.actor_critic = ActorCritic(envs, logstd_init=args.actor_logstd_init)
         self.optimizer = optim.Adam(self.actor_critic.parameters(), lr=args.learning_rate, eps=1e-5)
 
         writer = SummaryWriter(runs_path(run_name))
         writer.add_text(
             "hyperparameters",
-            "|param|value|\n|-|-|\n%s" % ("\n".join([f"|{key}|{value}|" for key, value in vars(args).items()])),
+            "|param|value|\n|-|-|\n%s"
+            % ("\n".join([f"|{key}|{value}|" for key, value in vars(args).items()])),
         )
-        self.logger = Logger(log_swanlab=args.track, tensorboard=writer)
+        self.logger = Logger(writer, args.track)
 
-        self.bc_data_path = getattr(
-            args,
-            "bc_data_path",
-            "data/teleop_reduced_to_full_outputs",
-        )
-        self.bc_coef = float(getattr(args, "bc_coef", 1.0))
-        self.bc_min_coef = float(getattr(args, "bc_min_coef", 0.0))
-        self.bc_decay = bool(getattr(args, "bc_decay", True))
-        self.bc_loss_type = getattr(args, "bc_loss_type", "mse")
-        self.use_bc_loss = bool(getattr(args, "use_bc_loss", True))
-        # Leading action dims the policy emits as an offset from the observed arm
-        # qpos rather than as absolute targets (0 = absolute, the stock behavior).
-        self.action_delta_dims = int(getattr(args, "action_delta_dims", 0))
-
-        default_decay_steps = int(getattr(args, "total_timesteps", 1))
-        bc_decay_fraction = float(getattr(args, "bc_decay_steps", 1.0))
-        if bc_decay_fraction <= 0:
-            bc_decay_fraction = 1.0
-        self.bc_decay_steps = max(1, int(default_decay_steps * bc_decay_fraction))
-
-        bc_batch_size = int(getattr(args, "bc_batch_size", args.minibatch_size))
-        self.bc_batch_size = bc_batch_size if bc_batch_size > 0 else args.minibatch_size
-
-        self.use_bc = False
-        self.num_bc_samples = 0
-        self.bc_obs = None
-        self.bc_actions = None
-
-        if (
-            bc_dataset is not None
-            and self.use_bc_loss
-            and self.bc_coef > 0
-            and bc_dataset.bc_obs is not None
-            and bc_dataset.bc_actions is not None
-        ):
+        self.action_delta_dims = args.action_delta_dims
+        self.bc_decay_steps = max(1, int(args.total_timesteps * args.bc_decay_steps))
+        self.bc_batch_size = args.bc_batch_size if args.bc_batch_size > 0 else args.minibatch_size
+        self.use_bc = bc_dataset is not None and bc_dataset.num_bc_samples > 0
+        if self.use_bc:
             self.bc_obs = bc_dataset.bc_obs
             self.bc_actions = bc_dataset.bc_actions
-            self.num_bc_samples = self.bc_obs.shape[0]
-            self.use_bc = self.num_bc_samples > 0
-        elif self.use_bc_loss and self.bc_coef > 0 and self.bc_data_path:
-            print(f"BC dataset was not preloaded from {self.bc_data_path}. BC disabled.")
+            self.num_bc_samples = bc_dataset.num_bc_samples
 
         if self.args.checkpoint:
             self.load()
 
     def _get_bc_coef(self, global_step):
-        if not self.use_bc or self.bc_coef <= 0:
+        if not self.use_bc:
             return 0.0
-        if not self.bc_decay:
-            return self.bc_coef
-        progress = min(max(global_step / max(1, self.bc_decay_steps), 0.0), 1.0)
-        return max(self.bc_min_coef, self.bc_coef * (1.0 - progress))
+        if not self.args.bc_decay:
+            return self.args.bc_coef
+        progress = min(global_step / self.bc_decay_steps, 1.0)
+        return max(self.args.bc_min_coef, self.args.bc_coef * (1.0 - progress))
 
     def _sample_bc_batch(self, device):
         batch_size = min(self.bc_batch_size, self.num_bc_samples)
@@ -109,7 +85,7 @@ class PPOAgent(nn.Module):
 
     def _compute_bc_loss(self, bc_obs, bc_actions):
         bc_targets = self._to_policy_action(bc_actions, bc_obs)
-        if self.bc_loss_type == "nll":
+        if self.args.bc_loss_type == "nll":
             _, bc_logprob, _, _ = self.actor_critic.get_action_and_value(bc_obs, bc_targets)
             return -bc_logprob.mean()
         action_mean = self.actor_critic.get_action(bc_obs, deterministic=True)
@@ -124,7 +100,7 @@ class PPOAgent(nn.Module):
         self.actor_critic.load_state_dict(state_dict)
 
     def save(self, model_path):
-        model_path = ensure_parent_dir(model_path)
+        Path(model_path).parent.mkdir(parents=True, exist_ok=True)
         torch.save(self.actor_critic.state_dict(), model_path)
         print(f"model saved to {model_path}")
 
@@ -150,7 +126,18 @@ class PPOAgent(nn.Module):
                 print(f"bc_pretrain step {i}/{num_steps}: loss={loss_item:.4f}")
         print(f"BC pretrain done: {num_steps} steps, final loss={loss_item:.4f}")
 
-    def update(self, start_time, rollout_time, global_step, b_obs, b_logprobs, b_actions, b_advantages, b_returns, b_values):
+    def update(
+        self,
+        start_time,
+        rollout_time,
+        global_step,
+        b_obs,
+        b_logprobs,
+        b_actions,
+        b_advantages,
+        b_returns,
+        b_values,
+    ):
         # Optimizing the policy and value network
         update_time = time.time()
 
@@ -166,7 +153,8 @@ class PPOAgent(nn.Module):
                 mb_inds = b_inds[start:end]
 
                 _, newlogprob, entropy, newvalue = self.actor_critic.get_action_and_value(
-                    b_obs[mb_inds], b_actions[mb_inds])
+                    b_obs[mb_inds], b_actions[mb_inds]
+                )
                 logratio = newlogprob - b_logprobs[mb_inds]
                 ratio = logratio.exp()
 
@@ -181,11 +169,15 @@ class PPOAgent(nn.Module):
 
                 mb_advantages = b_advantages[mb_inds]
                 if self.args.norm_adv:
-                    mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std() + 1e-8)
+                    mb_advantages = (mb_advantages - mb_advantages.mean()) / (
+                        mb_advantages.std() + 1e-8
+                    )
 
                 # Policy loss
                 pg_loss1 = -mb_advantages * ratio
-                pg_loss2 = -mb_advantages * torch.clamp(ratio, 1 - self.args.clip_coef, 1 + self.args.clip_coef)
+                pg_loss2 = -mb_advantages * torch.clamp(
+                    ratio, 1 - self.args.clip_coef, 1 + self.args.clip_coef
+                )
                 pg_loss = torch.max(pg_loss1, pg_loss2).mean()
 
                 # Value loss
@@ -210,7 +202,11 @@ class PPOAgent(nn.Module):
                     bc_loss = self._compute_bc_loss(bc_obs, bc_actions)
                 bc_loss_item = bc_loss.item()
 
-                loss = (pg_loss - self.args.ent_coef * entropy_loss) + v_loss * self.args.vf_coef + bc_coef * bc_loss
+                loss = (
+                    (pg_loss - self.args.ent_coef * entropy_loss)
+                    + v_loss * self.args.vf_coef
+                    + bc_coef * bc_loss
+                )
 
                 self.optimizer.zero_grad()
                 loss.backward()
@@ -226,7 +222,9 @@ class PPOAgent(nn.Module):
         var_y = np.var(y_true)
         explained_var = np.nan if var_y == 0 else 1 - np.var(y_true - y_pred) / var_y
 
-        self.logger.add_scalar("charts/learning_rate", self.optimizer.param_groups[0]["lr"], global_step)
+        self.logger.add_scalar(
+            "charts/learning_rate", self.optimizer.param_groups[0]["lr"], global_step
+        )
         self.logger.add_scalar("losses/value_loss", v_loss.item(), global_step)
         self.logger.add_scalar("losses/policy_loss", pg_loss.item(), global_step)
         self.logger.add_scalar("losses/entropy", entropy_loss.item(), global_step)
@@ -237,11 +235,16 @@ class PPOAgent(nn.Module):
         self.logger.add_scalar("losses/clipfrac", np.mean(clipfracs), global_step)
         self.logger.add_scalar("losses/explained_variance", explained_var, global_step)
         print("SPS:", int(global_step / (time.time() - start_time)))
-        self.logger.add_scalar("charts/SPS", int(global_step / (time.time() - start_time)), global_step)
+        self.logger.add_scalar(
+            "charts/SPS", int(global_step / (time.time() - start_time)), global_step
+        )
         self.logger.add_scalar("time/step", global_step, global_step)
         self.logger.add_scalar("time/update_time", update_time, global_step)
         self.logger.add_scalar("time/rollout_time", rollout_time, global_step)
-        self.logger.add_scalar("time/rollout_fps", self.args.num_envs * self.args.num_steps / rollout_time, global_step)
+        self.logger.add_scalar(
+            "time/rollout_fps", self.args.num_envs * self.args.num_steps / rollout_time, global_step
+        )
+
 
 class ActorCritic(nn.Module):
     def __init__(self, envs, logstd_init: float = -0.2):
@@ -262,12 +265,17 @@ class ActorCritic(nn.Module):
             nn.Tanh(),
             layer_init(nn.Linear(256, 256)),
             nn.Tanh(),
-            layer_init(nn.Linear(256, np.prod(envs.single_action_space.shape)), std=0.01*np.sqrt(2)),
+            layer_init(
+                nn.Linear(256, np.prod(envs.single_action_space.shape)), std=0.01 * np.sqrt(2)
+            ),
         )
-        self.actor_logstd = nn.Parameter(torch.ones(1, np.prod(envs.single_action_space.shape)) * logstd_init)
+        self.actor_logstd = nn.Parameter(
+            torch.ones(1, np.prod(envs.single_action_space.shape)) * logstd_init
+        )
 
     def get_value(self, x):
         return self.critic(x)
+
     def get_action(self, x, deterministic=False):
         action_mean = self.actor_mean(x)
         if deterministic:
@@ -276,6 +284,7 @@ class ActorCritic(nn.Module):
         action_std = torch.exp(action_logstd)
         probs = Normal(action_mean, action_std)
         return probs.sample()
+
     def get_action_and_value(self, x, action=None):
         action_mean = self.actor_mean(x)
         action_logstd = self.actor_logstd.expand_as(action_mean)

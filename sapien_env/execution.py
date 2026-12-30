@@ -16,11 +16,8 @@ class FreeHandExecutionConfig:
     lift_height_m: float = 0.10
     preshape_fraction: float = 0.5
     generator_steps: int = 20
-    placement_steps: int = 2
-    close_steps: int = 40
     settle_steps: int = 20
     lift_steps: int = 50
-    lift_success_threshold_m: float = 0.025
 
 
 @dataclass(frozen=True)
@@ -273,217 +270,6 @@ def free_hand_joint_limits(env, joint_names: list[str]) -> np.ndarray:
     low = np.asarray(agent.controller.single_action_space.low, dtype=np.float32)
     high = np.asarray(agent.controller.single_action_space.high, dtype=np.float32)
     return np.stack([low[order], high[order]], axis=1).astype(np.float32)
-
-
-def execute_free_hand_grasp(
-    env,
-    *,
-    refined_hand_trans_world: np.ndarray,
-    refined_hand_global_orient_world: np.ndarray,
-    refined_hand_joints: np.ndarray,
-    refined_hand_joint_names: list[str],
-    object_center_world: np.ndarray,
-    camera_names: list[str],
-    config: FreeHandExecutionConfig | None = None,
-) -> FreeHandExecutionResult:
-    """Spawn the hand root, close to the corrected target, then lift."""
-    del object_center_world
-    config = FreeHandExecutionConfig() if config is None else config
-    contact_config = ContactConfig()
-    _validate_config(config)
-    agent = env.unwrapped.agent
-    target_hand = _map_and_clamp_hand_joints(
-        refined_hand_joints,
-        refined_hand_joint_names,
-        agent.hand_joint_names,
-        agent.controller,
-    )
-    open_hand = _open_hand_qpos(agent.hand_joint_names, agent.controller)
-    preshape_hand = open_hand + np.float32(config.preshape_fraction) * (
-        target_hand - open_hand
-    )
-    target_root = _pose_matrix(
-        refined_hand_trans_world, refined_hand_global_orient_world
-    )
-    lift_root = target_root.copy()
-    lift_root[2, 3] += np.float32(config.lift_height_m)
-
-    frames_by_camera = {name: [] for name in camera_names}
-    phase_records: list[dict[str, Any]] = []
-    initial_height = _object_height(env)
-    initial_position = _object_position(env)
-    object_heights = [initial_height]
-    object_positions: list[np.ndarray] = []
-    object_in_hand_positions: list[np.ndarray] = []
-    contact_history: list[dict[str, Any]] = []
-
-    _set_hand_state(env, target_root, preshape_hand)
-    _record_trajectory_state(
-        env, object_positions, object_in_hand_positions, contact_history, contact_config
-    )
-    terminated = _run_hand_phase(
-        env,
-        name="placement_check",
-        root=target_root,
-        start_hand=preshape_hand,
-        target_hand=preshape_hand,
-        steps=config.placement_steps,
-        camera_names=camera_names,
-        frames_by_camera=frames_by_camera,
-        object_heights=object_heights,
-        object_positions=object_positions,
-        object_in_hand_positions=object_in_hand_positions,
-        contact_history=contact_history,
-        phase_records=phase_records,
-        contact_config=contact_config,
-    )
-    placement_displacement = float(
-        np.linalg.norm(_object_position(env) - initial_position)
-    )
-    status = "completed"
-    failure_reason = None
-    if terminated:
-        status = "terminated_early"
-        failure_reason = "environment_terminated_or_truncated_during_placement"
-
-    if not terminated:
-        terminated = _run_hand_phase(
-            env,
-            name="close_hand",
-            root=target_root,
-            start_hand=preshape_hand,
-            target_hand=target_hand,
-            steps=config.close_steps,
-            camera_names=camera_names,
-            frames_by_camera=frames_by_camera,
-            object_heights=object_heights,
-            object_positions=object_positions,
-            object_in_hand_positions=object_in_hand_positions,
-            contact_history=contact_history,
-            phase_records=phase_records,
-            contact_config=contact_config,
-        )
-        if terminated:
-            status = "terminated_early"
-            failure_reason = "environment_terminated_or_truncated_during_close"
-    close_state_index = len(object_in_hand_positions) - 1
-
-    if not terminated:
-        terminated = _run_hand_phase(
-            env,
-            name="settle",
-            root=target_root,
-            start_hand=target_hand,
-            target_hand=target_hand,
-            steps=config.settle_steps,
-            camera_names=camera_names,
-            frames_by_camera=frames_by_camera,
-            object_heights=object_heights,
-            object_positions=object_positions,
-            object_in_hand_positions=object_in_hand_positions,
-            contact_history=contact_history,
-            phase_records=phase_records,
-            contact_config=contact_config,
-        )
-        if terminated:
-            status = "terminated_early"
-            failure_reason = "environment_terminated_or_truncated_during_settle"
-    is_grasping_after_close = not terminated and _is_grasping(
-        contact_history[close_state_index:], contact_config
-    )
-    lift_state_index = len(object_positions) - 1
-    if not terminated:
-        terminated = _run_root_lift_phase(
-            env,
-            start_root=target_root,
-            target_root=lift_root,
-            hand_qpos=target_hand,
-            steps=config.lift_steps,
-            camera_names=camera_names,
-            frames_by_camera=frames_by_camera,
-            object_heights=object_heights,
-            object_positions=object_positions,
-            object_in_hand_positions=object_in_hand_positions,
-            contact_history=contact_history,
-            phase_records=phase_records,
-            contact_config=contact_config,
-        )
-        if terminated:
-            status = "terminated_early"
-            failure_reason = "environment_terminated_or_truncated_during_lift"
-
-    final_root = _current_root_world(agent)
-    finger_impulses = [float(state["finger_impulse"]) for state in contact_history]
-    grasp_contact_history = contact_history[close_state_index:]
-    active_finger_impulses = [
-        float(state["finger_impulse"]) / int(state["finger_count"])
-        for state in grasp_contact_history
-        if int(state["finger_count"]) > 0
-    ]
-    object_followed_hand = (
-        max(position[2] for position in object_positions[lift_state_index:])
-        - object_positions[lift_state_index][2]
-        >= 0.005
-    )
-    return FreeHandExecutionResult(
-        frames_by_camera=frames_by_camera,
-        phase_records=phase_records,
-        target_hand_qpos=target_hand,
-        target_hand_root_world=target_root.astype(float).tolist(),
-        final_hand_root_world=final_root.astype(float).tolist(),
-        initial_object_height=initial_height,
-        final_object_height=object_heights[-1],
-        max_object_height=max(object_heights),
-        placement_object_displacement_m=placement_displacement,
-        prelift_object_displacement_m=float(
-            np.linalg.norm(object_positions[lift_state_index] - initial_position)
-        ),
-        lift_object_drop_m=max(object_heights[lift_state_index:]) - object_heights[-1],
-        max_object_slip_m=(
-            max(
-                np.linalg.norm(
-                    position - object_in_hand_positions[close_state_index]
-                )
-                for position in object_in_hand_positions[close_state_index:]
-            )
-            if object_followed_hand
-            else 0.0
-        ),
-        is_grasping_after_close=is_grasping_after_close,
-        is_grasping_after_lift=not terminated and _is_grasping(
-            contact_history[lift_state_index:], contact_config
-        ),
-        max_finger_contact_count=max(int(x["finger_count"]) for x in contact_history),
-        max_palm_contact_count=max(int(x["palm_count"]) for x in contact_history),
-        max_finger_contact_impulse=max(finger_impulses),
-        mean_finger_contact_impulse=float(np.mean(finger_impulses)),
-        max_palm_contact_impulse=max(
-            float(x["palm_impulse"]) for x in contact_history
-        ),
-        mean_active_finger_contact_impulse=(
-            float(np.mean(active_finger_impulses))
-            if active_finger_impulses
-            else 0.0
-        ),
-        sustained_contact_fraction=float(
-            np.mean(
-                [bool(state["valid_grasp_contact"]) for state in grasp_contact_history]
-            )
-        ),
-        mean_contact_enclosure=float(
-            np.mean(
-                [float(state["enclosure_extent_m"]) for state in grasp_contact_history]
-            )
-        ),
-        max_contact_penetration_depth_m=max(
-            float(state["penetration_depth_m"]) for state in contact_history
-        ),
-        object_equivalent_radius_m=0.0,
-        object_followed_hand=object_followed_hand,
-        execution_status=status,
-        failure_reason=failure_reason,
-        finger_contact_links=_summarize_finger_contact_links(grasp_contact_history),
-    )
 
 
 def _run_hand_phase(
@@ -1064,14 +850,12 @@ def _smoothstep(alpha: float) -> np.float32:
 
 
 def _validate_config(config: FreeHandExecutionConfig) -> None:
-    if config.lift_height_m <= 0.0 or config.lift_success_threshold_m <= 0.0:
+    if config.lift_height_m <= 0.0:
         raise ValueError("lift heights must be positive")
     if not 0.0 <= config.preshape_fraction <= 1.0:
         raise ValueError("preshape_fraction must be between 0 and 1")
     for name in (
         "generator_steps",
-        "placement_steps",
-        "close_steps",
         "settle_steps",
         "lift_steps",
     ):

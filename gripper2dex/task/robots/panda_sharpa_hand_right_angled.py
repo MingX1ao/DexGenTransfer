@@ -1,3 +1,4 @@
+# Adapted from RoboDex for DexGenTransfer. See THIRD_PARTY_NOTICES.md.
 from pathlib import Path
 
 import numpy as np
@@ -5,7 +6,7 @@ import sapien
 import torch
 
 from mani_skill.agents.base_agent import BaseAgent, Keyframe
-from mani_skill.agents.controllers import *
+from mani_skill.agents.controllers import PDEEPoseControllerConfig, PDJointPosControllerConfig, deepcopy_dict
 from mani_skill.agents.registration import register_agent
 
 from gripper2dex.task.robots.franka_joint_impedance_controller import (
@@ -107,74 +108,20 @@ class PandaSharpaHandRight(BaseAgent):
     # a convex-hull artifact) is filtered out per-pair in _after_init.
     disable_self_collisions = False
 
-    # Arm gains follow ManiSkill upstream `panda` agent. Hand gains are
-    # per-joint, sourced from `task.robots.hand_controller_gains`
-    # (see docs/hand_controller_parameters.md).
     arm_stiffness = 1e3
     arm_damping = 1e2
     arm_force_limit = 100
-    # Joint impedance is the repo-default pd_joint_pos arm plant; the *_stiff
-    # uid keeps the legacy stiff PD arm for pre-switch data and checkpoints.
-    arm_impedance = True
-
-    # Hand gains are the UNSCALED vendor MJCF values, baked so teleop-recording AND
-    # training use IDENTICAL physics. FORCE LIMIT is the REAL hardware value: the sim
-    # can never exert more joint torque than the hardware, so any recorded grip is
-    # reproducible on the real hand.
-    #
-    # KP SCALE = 1.0 (2026-07-24). History: a black-box 25.0, then a calibrated 3.0,
-    # finally 1.0 once ALL the real transmission physics the original port dropped
-    # was restored. What 25x had been silently compensating, measured piece by piece:
-    #   (a) joint dry friction (SHARPA_HAND_FRICTIONLOSS) — without it light contact
-    #       backdrives the fingers open;
-    #   (b) solver under-realization — the old 100Hz/15-1 TGS config realized only
-    #       ~0.3x of the commanded stiffness in contact (ball_grasping now 200Hz/16-4);
-    #   (c) armature (SHARPA_HAND_ARMATURE) — without the reflected rotor inertia the
-    #       armature-derived kd left the joints ~4-5x OVERdamped and the drive
-    #       constraint poorly conditioned in contact.
-    # With (a)+(b)+(c) in place, vendor kp x1 measures: 100ms step settle, 1.1deg
-    # mean sine lag @20Hz teleop, fist-squeeze 22N at onset+10% closure (>= the
-    # converged high-res reference) — faithful stiffness, no compensation factor.
-    # Every number in the hand plant is now a vendor/real value.
-    SIM_HAND_KP_SCALE = 1.0
-
-    # COMPLIANT (soft) fingertip pads — vendor-aligned. The elastomer pads are
-    # near-massless (vendor URDF: mass 1E-4 kg / ~0 inertia). The vendor MuJoCo
-    # model makes their CONTACT soft (`solref="0.06 0.9"`, a compliant pad), which
-    # is why a ~0.1 g pad is stable there. Our port had dropped that and used a
-    # HARD contact: a near-massless pad hitting a RIGID/IMMOVABLE object is ejected
-    # (the depenetration impulse divided by ~0 mass, Δv=J/m, blows up) — this is the
-    # "fingers get flung off when gripping a fixed object" symptom. PhysX-5 compliant
-    # contacts are exposed in SAPIEN via a NEGATIVE restitution (magnitude = contact
-    # spring stiffness); applied to the elastomer pads only (the DP phalanges keep
-    # the hard material — they carry real mass, 4.55 g). Calibrated to ~halve the
-    # contact-velocity spike while STILL blocking (no pass-through). Set 0.0 = hard
-    # (revert). NOTE: this is a SHARED-agent change — it softens fingertip contact
-    # for every sharpa task (ball_grasping etc.), toward the vendor/real behaviour;
-    # re-verify those grips if it ever regresses.
-    # DEFAULT HARD (0.0). The "fingers flung off" symptom turned out to be a
-    # 90deg-angled-mount SELF-COLLISION (hand wrist/palm penetrating panda_link7,
-    # ~2340 impulse at rest), NOT the fingertip contact — fixed by the mount<->
-    # flange ignore pair on PandaSharpaHandRightAngled. So we keep the fingertip
-    # contact HARD: a soft (negative-restitution) pad let the near-massless pad
-    # PENETRATE a rigid object and then get geometrically TRAPPED (fingers stuck
-    # in the cap; friction/stiffness-independent — measured). Hard = no penetration
-    # = no trap. A negative value re-enables the compliant pad if ever needed.
-    SIM_ELASTOMER_RESTITUTION = 0.0
 
     @property
     def hand_stiffness(self):
-        return [g * self.SIM_HAND_KP_SCALE
-                for g in gains_to_list(self.hand_joint_names, SHARPA_HAND_KP)]
+        return gains_to_list(self.hand_joint_names, SHARPA_HAND_KP)
 
     @property
     def hand_damping(self):
-        s = self.SIM_HAND_KP_SCALE ** 0.5
-        return [g * s for g in gains_to_list(self.hand_joint_names, SHARPA_HAND_DAMPING)]
+        return gains_to_list(self.hand_joint_names, SHARPA_HAND_DAMPING)
 
     @property
     def hand_force_limit(self):
-        # REAL hardware force limits (unscaled) -> demos are reproducible on the real hand.
         return gains_to_list(self.hand_joint_names, SHARPA_HAND_FORCE_LIMIT)
 
     keyframes = dict(
@@ -189,20 +136,9 @@ class PandaSharpaHandRight(BaseAgent):
 
     @property
     def _controller_configs(self):
-        if self.arm_impedance:
-            arm_pd_joint_pos = FrankaJointImpedanceControllerConfig(
-                self.arm_joint_names,
-                lower=None, upper=None,
-            )
-        else:
-            arm_pd_joint_pos = PDJointPosControllerConfig(
-                self.arm_joint_names,
-                lower=None, upper=None,
-                stiffness=self.arm_stiffness,
-                damping=self.arm_damping,
-                force_limit=self.arm_force_limit,
-                normalize_action=False,
-            )
+        arm_pd_joint_pos = FrankaJointImpedanceControllerConfig(
+            self.arm_joint_names, lower=None, upper=None,
+        )
         arm_pd_ee_delta_pose = PDEEPoseControllerConfig(
             joint_names=self.arm_joint_names,
             pos_lower=-0.1, pos_upper=0.1,
@@ -232,20 +168,13 @@ class PandaSharpaHandRight(BaseAgent):
             ),
         ))
 
-    # Per-hand wrist camera pose (palm link frame). INITIAL value — tune for the
-    # Sharpa palm geometry if needed.
+    # Wrist camera pose in the palm frame.
     wrist_camera_pose = sapien.Pose(
         p=[0.02, -0.06, 0.05],
         q=[0.6424, 0.2955, -0.2955, 0.6424],
     )
 
-    # Pairs of links whose collision hulls overlap at REST (a few joints apart, same base
-    # structure) and would otherwise spuriously push apart when self-collision is ON.
-    # Measured: at the open/rest pose only `right_hand_C_MC` <-> `right_thumb_MC` carries a
-    # non-zero contact impulse (~1.1); that constant force transmits through the fixed wrist
-    # to the redundant 7-DOF arm and drives it in a deterministic circle. Disabling just
-    # this pair (a shared group-2 "ignore" bit) lets self-collision stay ON for valid grasp
-    # demos (fingertip-fingertip, fingers-vs-object all preserved) without the arm drift.
+    # The palm and thumb collision hulls overlap in the rest pose.
     SELF_COLLISION_IGNORE_PAIRS = [("right_hand_C_MC", "right_thumb_MC")]
     _SELF_COLLISION_IGNORE_BASE_BIT = 28  # group-2 bits 28+ for our per-pair ignore masks
 
@@ -257,9 +186,6 @@ class PandaSharpaHandRight(BaseAgent):
         ]
         self.tcp = self.palm_link
 
-        # Surgically disable the spuriously-overlapping link pairs (see above). Each pair
-        # gets its OWN group-2 bit set on BOTH its links, so exactly that pair stops
-        # colliding and nothing else is affected. Harmless when self-collision is disabled.
         for _i, (_a, _b) in enumerate(self.SELF_COLLISION_IGNORE_PAIRS):
             _bit = self._SELF_COLLISION_IGNORE_BASE_BIT + _i
             for _n in (_a, _b):
@@ -267,25 +193,9 @@ class PandaSharpaHandRight(BaseAgent):
                 if _lk is not None:
                     _lk.set_collision_group_bit(group=2, bit_idx=_bit, bit=1)
 
-        # Vendor-MJCF joint transmission physics (frozen, sim2real): Coulomb
-        # dry friction (resists backdrive — the physics the original gain port
-        # dropped) + reflected rotor inertia (armature; also makes the
-        # armature-derived kd consistent, restoring the design damping ratio).
         apply_joint_physics(self.robot, self.hand_joint_names,
                             frictionloss=SHARPA_HAND_FRICTIONLOSS,
                             armature=SHARPA_HAND_ARMATURE)
-
-        # Vendor-aligned compliant fingertip pads (see SIM_ELASTOMER_RESTITUTION).
-        # A negative restitution turns the elastomer contact into a soft spring, so
-        # the near-massless pad is cushioned instead of ejected on rigid contact.
-        if self.SIM_ELASTOMER_RESTITUTION < 0.0:
-            soft = sapien.physx.PhysxMaterial(1.2, 1.2,
-                                              float(self.SIM_ELASTOMER_RESTITUTION))
-            for _art in self.robot._objs:
-                for _lk in _art.get_links():
-                    if _lk.get_name().endswith("elastomer"):
-                        for _s in _lk.get_collision_shapes():
-                            _s.set_physical_material(soft)
 
     @property
     def _sensor_configs(self):
@@ -311,48 +221,9 @@ class PandaSharpaHandRight(BaseAgent):
         return self.palm_link.pose.p
 
 
-@register_agent()
-class PandaSharpaHandRightStiff(PandaSharpaHandRight):
-    """Escape hatch: legacy stiff PD arm for pre-impedance data/checkpoints."""
-
-    uid = "panda_sharpa_hand_right_stiff"
-    arm_impedance = False
-
-
-# ---------------------------------------------------------------------------
-# 90-degree angled-mount variant (REAL two-segment elbow bracket)
-# ---------------------------------------------------------------------------
-# Motivation: with the stock straight mount the palm/finger axis is COLINEAR
-# with the Franka flange +Z. So when the arm reset points the flange down the
-# fingers point straight down, and getting "fingers forward / palm down" near
-# the table demands a ~90deg wrist bend that slams j6 into its limit and stalls
-# the differential-IK config branch (see docs / wrist-pitchup notes). Baking a
-# 90deg bend into the mount makes "fingers forward, palm down" the wrist ZERO
-# pose, re-centering the reachable wrist-rotation range on the useful posture.
-#
-# The rotation was measured (not guessed): at the rest keyframe the fingers lie
-# along flange +Z and the palm normal is the palm-frame +X axis, horizontal in
-# the flange frame. Rotating +90deg about the knuckle axis sends the fingers to
-# a flange-horizontal direction and the palm normal to flange +Z (= world -Z =
-# palm-down when the flange points down). Composed with the stock 135deg yaw the
-# full parent->child mount rotation is rpy = (-1.4228, -1.5545, -2.4223).
+# The elbow turns the hand by 90 degrees relative to the flange.
 _ANGLED_MOUNT_RPY = "-1.4228 -1.5545 -2.4223"
 
-# --- Two-segment elbow bracket (replaces the zero-length prototype) --------
-# The zero-length elbow was physically impossible: the hand's mount hub reaches
-# ~21-25 mm BACK past the flange plane, so at xyz=0 it penetrated panda_link7 by
-# 20.8 mm (wrist) / 14 mm (C_MC) — masked in sim by ignore bits, unbuildable in
-# real life. The real bracket is two Ø40 mm barrels at 90°:
-#   segment 1: axial, flange face -> elbow corner, length _ELBOW_L1
-#   segment 2: horizontal, elbow corner -> hand mount face, length _ELBOW_L2
-# Sizes were solved against the measured collision hulls (2026-07-30):
-#   L1 = 32 mm -> hand clears panda_link7 by +11.2 mm
-#   L2 = 28 mm -> hand's back hub clears the segment-1 barrel by +8.1 mm
-#   (segment-2 direction is fixed by the hand's mount-face normal; total hand
-#    offset |t| = 42.5 mm — compact, and the ignore bits are GONE: collision
-#    between the hand chain and panda_link7 is honest again.)
-# The real machined bracket MUST reproduce: both lengths, the Ø40 barrels, the
-# mount rpy above, and (once built) its true mass in _ELBOW_MASS.
 _ELBOW_L1 = 0.032        # m, flange face -> segment-2 axis (along link8 +z)
 _ELBOW_L2 = 0.028        # m, flange axis -> hand mount face (along _ELBOW_DW)
 _ELBOW_DW = (0.7626, -0.6468, 0.0)  # segment-2 dir in link8 frame = mount
@@ -414,21 +285,11 @@ def _generate_elbow_assets():
     return "angled_mount", inertial
 
 
-def _generate_angled_urdf(base=None, out_name="panda_sharpa_hand_right_angled.urdf") -> str:
-    """Derive an angled-mount URDF from ``base`` by replacing the single
-    `panda_to_sharpa_hand_joint` with: a fixed `angle_bracket` link (visual +
-    2 solid convex collisions + realistic inertial) bolted to panda_link8, and
-    the hand fixed on the bracket at the elbow offset with the SAME mount
-    rotation. BOTH joints are `fixed` — the bracket adds ZERO degrees of
-    freedom. Single source of truth = the source URDF; regenerated on import.
-
-    ``base`` defaults to the plain right-hand URDF; the mobile-base composite
-    passes its own URDF (same mount-joint block, so the substitution is
-    identical) to produce the angled x mobile combination."""
+def _generate_angled_urdf() -> str:
+    """Insert the elbow bracket between the flange and the hand."""
     rel, ine = _generate_elbow_assets()
-    if base is None:
-        base = PandaSharpaHandRight._urdf_path
-    out = base.with_name(out_name)
+    base = PandaSharpaHandRight._urdf_path
+    out = base.with_name("panda_sharpa_hand_right_angled.urdf")
     text = base.read_text()
     marker = '<joint name="panda_to_sharpa_hand_joint" type="fixed">'
     i = text.index(marker)
@@ -461,22 +322,11 @@ def _generate_angled_urdf(base=None, out_name="panda_sharpa_hand_right_angled.ur
 
 @register_agent()
 class PandaSharpaHandRightAngled(PandaSharpaHandRight):
-    """Sharpa right hand on a 90deg angled flange mount (zero-length elbow).
-
-    Identical DOF / joints / meshes / gains as `PandaSharpaHandRight`, so the
-    sharpa retargeter and every downstream hand-frame consumer are unaffected;
-    only the fixed flange->hand transform differs. Select in teleop with
-    `--hand-model sharpa --robot-uids panda_sharpa_hand_right_angled`.
-    """
+    """Sharpa right hand on a 90-degree flange mount."""
 
     uid = "panda_sharpa_hand_right_angled"
     urdf_path = _generate_angled_urdf()
 
-    # NO extra self-collision ignore pairs. The zero-length prototype needed
-    # (wrist/C_MC <-> panda_link7) ignore bits because the hand hub physically
-    # overlapped the flange collar (unbuildable). The real two-segment bracket
-    # moves the hand +11.2 mm CLEAR of panda_link7, so hand-chain<->arm collision
-    # is honest again (only the base palm<->thumb_MC pair remains). Keep the base
-    # bit LOW anyway: bit 29 is ManiSkill's `disable_self_collisions` bit that
-    # scene articulations (e.g. the bottle) also use — never let a pair land there.
+
+    # Avoid bit 29, reserved for disabling self-collisions.
     _SELF_COLLISION_IGNORE_BASE_BIT = 24

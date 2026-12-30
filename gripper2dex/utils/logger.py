@@ -1,22 +1,19 @@
-import swanlab
-from torch.utils.tensorboard import SummaryWriter as TorchSummaryWriter
+"""Log PPO metrics to TensorBoard and optionally SwanLab."""
 
-from gripper2dex.utils.paths import storage_path
+from torch.utils.tensorboard import SummaryWriter
 
-
-class SummaryWriter(TorchSummaryWriter):
-    def __init__(self, log_dir=None, *args, **kwargs):
-        if log_dir is not None:
-            log_dir = storage_path(log_dir)
-        super().__init__(log_dir=log_dir, *args, **kwargs)
 
 class Logger:
-    def __init__(self, log_swanlab=False, tensorboard: SummaryWriter = None) -> None:
-        self.writer = tensorboard
-        self.log_swanlab = log_swanlab
+    def __init__(self, writer: SummaryWriter, track: bool) -> None:
+        self.writer = writer
+        self.track = track
+
     def add_scalar(self, tag, scalar_value, step):
-        if self.log_swanlab:
+        if self.track:
+            import swanlab
+
             swanlab.log({tag: scalar_value}, step=step)
         self.writer.add_scalar(tag, scalar_value, step)
+
     def close(self):
         self.writer.close()

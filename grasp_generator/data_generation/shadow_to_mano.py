@@ -475,14 +475,6 @@ def _build_initial_mano_joint_vector(
     return mano_joint_vector
 
 
-def build_initial_mano_axis_angle_pose(shadow_joint_positions: np.ndarray) -> np.ndarray:
-    joint_vector = _build_initial_mano_joint_vector(
-        shadow_joint_positions,
-        _shadow_to_mano_joint_mapping(),
-    )
-    return _mano_joint_vector_to_axis_angle(joint_vector)
-
-
 def _mano_joint_vector_to_axis_angle(
     joint_vector: np.ndarray,
     *,

@@ -7,30 +7,30 @@ from typing import Any, Callable
 import numpy as np
 import torch
 
+from grasp_generator.device import resolve_device
 from grasp_generator.inference.prediction import (
-    denormalize_prediction as _denormalize_prediction,
-    mano_translation_for_wrist as _mano_translation_for_wrist,
+    denormalize_prediction,
+    mano_translation_for_wrist,
 )
 
 from grasp_generator.inference.points import (
-    segment_points_above_world_z as _segment_points_above_world_z,
-    interpolate_object_points as _interpolate_object_points,
-    prepare_backbone_points as _prepare_backbone_points,
-    validate_points as _validate_points,
-    bbox_center as _bbox_center,
+    segment_points_above_world_z,
+    interpolate_object_points,
+    prepare_backbone_points,
+    validate_points,
+    bbox_center,
 )
 
 from grasp_generator.inference.checkpoint import (
-    load_checkpoint as _load_checkpoint,
-    load_model_weights as _load_model_weights,
-    resolve_posterior_conditioning as _resolve_posterior_conditioning,
-    make_segmentation_model as _make_segmentation_model,
-    target_normalizer_from_checkpoint as _target_normalizer_from_checkpoint,
-    data_normalizer_from_checkpoint as _data_normalizer_from_checkpoint,
-    partial_points_source as _partial_points_source,
-    point_translation_normalization as _point_translation_normalization,
-    require_world_contract as _require_world_contract,
-    resolve_device as _resolve_device,
+    load_checkpoint,
+    load_model_weights,
+    resolve_posterior_conditioning,
+    make_segmentation_model,
+    target_normalizer_from_checkpoint,
+    data_normalizer_from_checkpoint,
+    partial_points_source,
+    point_translation_normalization,
+    require_world_contract,
 )
 
 from grasp_generator.retargeting.hand_registry import HandAdapter
@@ -41,11 +41,7 @@ from grasp_generator.models import (
     posterior_points_source_from_checkpoint,
 )
 from grasp_generator.retargeting import ManoToRobotRetargetConfig, ManoToRobotRetargeter
-from grasp_generator.retargeting.mano_model import (
-    ManoModel,
-    ManoModelConfig,
-    flat_hand_mean_from_contract,
-)
+from grasp_generator.retargeting.mano_model import flat_hand_mean_from_contract
 
 
 @dataclass(frozen=True)
@@ -100,19 +96,18 @@ class GeneratorRuntime:
 
     def __init__(self, *, config: GeneratorRuntimeConfig, hand_adapter: HandAdapter) -> None:
         self.config = config
-        self.hand_adapter = hand_adapter
-        self.device = _resolve_device(config.device)
+        self.device = resolve_device(config.device)
         torch.manual_seed(int(config.seed))
 
-        generator_checkpoint = _load_checkpoint(config.generator_checkpoint, self.device)
-        _require_world_contract(generator_checkpoint, "generator")
+        generator_checkpoint = load_checkpoint(config.generator_checkpoint, self.device)
+        require_world_contract(generator_checkpoint, "generator")
 
-        self.generator_normalizer = _data_normalizer_from_checkpoint(generator_checkpoint)
-        self.target_normalizer = _target_normalizer_from_checkpoint(generator_checkpoint)
+        self.generator_normalizer = data_normalizer_from_checkpoint(generator_checkpoint)
+        self.target_normalizer = target_normalizer_from_checkpoint(generator_checkpoint)
         self.mano_flat_hand_mean = flat_hand_mean_from_contract(generator_checkpoint)
-        self.generator_source = _partial_points_source(generator_checkpoint)
-        self.generator_translation = _point_translation_normalization(generator_checkpoint)
-        generator_conditioning = _resolve_posterior_conditioning(
+        self.generator_source = partial_points_source(generator_checkpoint)
+        self.generator_translation = point_translation_normalization(generator_checkpoint)
+        generator_conditioning = resolve_posterior_conditioning(
             generator_checkpoint,
             requested=config.posterior_conditioning,
         )
@@ -124,7 +119,7 @@ class GeneratorRuntime:
             posterior_conditioning=generator_conditioning,
             posterior_points_source=generator_posterior_points,
         ).to(self.device)
-        _load_model_weights(
+        load_model_weights(
             self.generator,
             generator_checkpoint,
             weights=config.generator_weights,
@@ -134,31 +129,17 @@ class GeneratorRuntime:
         self.segmentation = None
         self.segmentation_normalizer = None
         if config.segmentation_checkpoint is not None:
-            segmentation_checkpoint = _load_checkpoint(
+            segmentation_checkpoint = load_checkpoint(
                 config.segmentation_checkpoint, self.device
             )
-            _require_world_contract(segmentation_checkpoint, "segmentation")
-            self.segmentation_normalizer = _data_normalizer_from_checkpoint(
+            require_world_contract(segmentation_checkpoint, "segmentation")
+            self.segmentation_normalizer = data_normalizer_from_checkpoint(
                 segmentation_checkpoint
             )
-            self.segmentation = _make_segmentation_model(segmentation_checkpoint).to(
-                self.device
-            )
-            self.segmentation.load_state_dict(
-                segmentation_checkpoint["model_state_dict"]
-            )
-            self.segmentation.eval()
-            self.segmentation.requires_grad_(False)
+            self.segmentation = make_segmentation_model(segmentation_checkpoint, self.device)
 
         self.diffusion_schedule = DDPMSchedule.create(
             num_steps=int(config.diffusion_steps), device=self.device
-        )
-        self.mano_model = ManoModel(
-            ManoModelConfig(
-                mano_root=Path(config.mano_root),
-                mano_side=str(config.mano_side),
-                flat_hand_mean=self.mano_flat_hand_mean,
-            )
         )
         robot_spec = hand_adapter.create_spec(config.hand_assets_root)
         self.retargeter = ManoToRobotRetargeter(
@@ -171,6 +152,7 @@ class GeneratorRuntime:
                 flat_hand_mean=self.mano_flat_hand_mean,
             ),
         )
+        self.mano_model = self.retargeter.mano_model
         self.metadata = {
             "generator_checkpoint": Path(config.generator_checkpoint).as_posix(),
             "generator_weights": config.generator_weights,
@@ -231,9 +213,9 @@ class GeneratorRuntime:
         exact object points consumed by the network even when inference or a
         later refinement stage fails.
         """
-        scene_raw = _validate_points(scene_points_world, "scene_points_world")
+        scene_raw = validate_points(scene_points_world, "scene_points_world")
         if self.segmentation is None:
-            object_raw, segmentation_scores = _segment_points_above_world_z(
+            object_raw, segmentation_scores = segment_points_above_world_z(
                 scene_raw,
                 point_count=int(self.config.segmentation_point_count),
                 min_world_z_m=float(self.config.world_z_segmentation_min_m),
@@ -251,7 +233,7 @@ class GeneratorRuntime:
                 scene_segmentation, dtype=torch.float32, device=self.device
             ).unsqueeze(0)
             segmentation_output = self.segmentation(scene_segmentation_t)
-            object_segmentation_t = _interpolate_object_points(
+            object_segmentation_t = interpolate_object_points(
                 scene_segmentation_t,
                 segmentation_output.scores,
                 point_count=int(self.config.segmentation_point_count),
@@ -270,9 +252,9 @@ class GeneratorRuntime:
             )
         if segmentation_callback is not None:
             segmentation_callback(scene_raw, object_raw, segmentation_scores)
-        object_center = _bbox_center(object_raw)
+        object_center = bbox_center(object_raw)
 
-        generator_points = _prepare_backbone_points(
+        generator_points = prepare_backbone_points(
             scene_points=scene_raw,
             object_points=object_raw,
             normalizer=self.generator_normalizer,
@@ -288,7 +270,7 @@ class GeneratorRuntime:
             diffusion_schedule=self.diffusion_schedule,
             sample_latent=False,
         )
-        wrist, mano_orient, mano_hand_pose = _denormalize_prediction(
+        wrist, mano_orient, mano_hand_pose = denormalize_prediction(
             prediction, target_normalizer=self.target_normalizer
         )
         partial_sa2_points_world = self.generator_normalizer.denormalize_points(
@@ -298,27 +280,17 @@ class GeneratorRuntime:
             wrist = wrist + object_center
             partial_sa2_points_world = partial_sa2_points_world + object_center[None, :]
 
-        init_orient = None
-        if self.hand_adapter.orient_seed_from_mano_frame is not None:
-            init_orient = self.hand_adapter.orient_seed_from_mano_frame(mano_orient)
-        mano_transl = _mano_translation_for_wrist(
+        mano_transl = mano_translation_for_wrist(
             mano_model=self.mano_model,
             wrist_translation=wrist,
             global_orient=mano_orient,
             hand_pose=mano_hand_pose,
-        )
-        mano_output = self.mano_model.forward(
-            global_orient=mano_orient,
-            hand_pose=mano_hand_pose,
-            betas=np.zeros(10, dtype=np.float32),
-            transl=mano_transl,
         )
         with torch.enable_grad():
             robot = self.retargeter.retarget_sample(
                 mano_global_orient=mano_orient,
                 mano_hand_pose=mano_hand_pose,
                 mano_transl=mano_transl,
-                init_robot_global_orient=init_orient,
             )
         return GeneratorRuntimeOutput(
             scene_points=scene_raw,
@@ -346,7 +318,7 @@ class GeneratorRuntime:
             mano_orient=mano_orient,
             mano_hand_pose=mano_hand_pose,
             mano_translation=mano_transl,
-            mano_vertices=mano_output["vertices"][0],
+            mano_vertices=robot.mano_vertices,
             mano_faces=self.mano_model.faces,
             robot_trans=robot.robot_trans,
             robot_global_orient=robot.robot_global_orient,

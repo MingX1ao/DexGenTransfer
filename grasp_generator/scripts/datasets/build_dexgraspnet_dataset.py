@@ -31,11 +31,8 @@ from grasp_generator.datasets.dexgraspnet import (
     write_json,
 )
 from grasp_generator.datasets.packed_mano_dataset import GraspDataNormalizer, SPLIT_NAMES
-from grasp_generator.datasets.view_sampling import (
-    invert_transform,
-    sample_visible_surface_points,
-    transform_points,
-)
+from grasp_generator.datasets.view_sampling import sample_visible_surface_points
+from grasp_generator.geometry import invert_transform, transform_points
 from grasp_generator.data_generation.shadow_to_mano import (
     ShadowHandToManoRetargeter,
     ShadowToManoRetargetConfig,
@@ -96,37 +93,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-root", type=Path, default=None)
     parser.add_argument("--mano-asset-root", type=Path, default=Path("data/HandsAndObejects/mano"))
     parser.add_argument("--mano-side", choices=("right", "left"), default="right")
-    parser.add_argument(
-        "--num-points",
-        type=int,
-        default=None,
-        help="Deprecated alias for --scene-num-points and --object-num-points when those are unset.",
-    )
     parser.add_argument("--scene-num-points", type=int, default=DEFAULT_SCENE_NUM_POINTS)
     parser.add_argument("--object-num-points", type=int, default=DEFAULT_OBJECT_NUM_POINTS)
     parser.add_argument("--full-num-points", type=int, default=2048)
     parser.add_argument("--visibility-candidate-multiplier", type=int, default=32)
     parser.add_argument("--visibility-image-resolution", type=int, default=192)
     parser.add_argument("--wrist-axis", choices=("x", "y", "z"), default="z")
-    parser.add_argument(
-        "--wrist-camera-p",
-        type=float,
-        nargs=3,
-        default=(-0.045, 0.0, 0.105),
-        help="Virtual wrist-camera translation in Shadow wrist frame.",
-    )
-    parser.add_argument(
-        "--camera-offset-min-m",
-        type=float,
-        default=0.0,
-        help=(
-            "Extra pre-contact standoff from the grasp wrist-camera pose, "
-            "moving away from the object along the wrist-to-object approach axis."
-        ),
-    )
-    parser.add_argument("--camera-offset-max-m", type=float, default=0.22)
-    parser.add_argument("--camera-position-jitter-m", type=float, default=0.02)
-    parser.add_argument("--view-jitter-deg", type=float, default=5.0)
     parser.add_argument("--roll-jitter-deg", type=float, default=5.0)
     parser.add_argument("--grasp-azimuth-center-deg", type=float, default=0.0)
     parser.add_argument("--grasp-azimuth-jitter-deg", type=float, default=30.0)
@@ -154,12 +126,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--plane-size-min-m", type=float, default=0.25)
     parser.add_argument("--plane-size-max-m", type=float, default=0.35)
-    parser.add_argument(
-        "--plane-offset-m",
-        type=float,
-        default=0.0,
-        help="Extra offset behind the object contact plane. Default 0 keeps the plane tangent to the object mesh.",
-    )
     parser.add_argument("--surface-sample-count", type=int, default=4096)
     parser.add_argument("--contact-sigma-m", type=float, default=0.01)
     parser.add_argument("--contact-d-max-m", type=float, default=0.03)
@@ -214,7 +180,6 @@ def build_smoke_dataset(args: argparse.Namespace) -> dict[str, Any]:
     )
     smoke_args.max_objects = int(args.smoke_objects)
     smoke_args.max_grasps_per_object = int(args.smoke_grasps_per_object)
-    smoke_args.num_points = None
     smoke_args.scene_num_points = int(args.smoke_num_points)
     smoke_args.object_num_points = int(args.smoke_num_points)
     smoke_args.full_num_points = int(args.smoke_num_points)
@@ -252,7 +217,6 @@ class _BlankLineFilter:
 
 def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
     roots = DexGraspNetRoots(repo_root=args.dexgraspnet_root.resolve())
-    _resolve_point_count_args(args)
     _validate_args(args, roots)
     if args.output_root is None:
         raise ValueError("--output-root is required unless --smoke-test is set")
@@ -299,7 +263,6 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
             visibility_candidate_multiplier=int(args.visibility_candidate_multiplier),
             visibility_image_resolution=int(args.visibility_image_resolution),
             wrist_axis=str(args.wrist_axis),
-            wrist_camera_p=tuple(float(v) for v in args.wrist_camera_p),
             grasp_azimuth_center_rad=float(np.deg2rad(args.grasp_azimuth_center_deg)),
             grasp_azimuth_jitter_rad=float(np.deg2rad(args.grasp_azimuth_jitter_deg)),
             grasp_elevation_min_rad=float(np.deg2rad(args.grasp_elevation_min_deg)),
@@ -316,14 +279,9 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
             side_camera_palm_max_angle_rad=float(
                 np.deg2rad(args.side_camera_palm_max_angle_deg)
             ),
-            camera_offset_min_m=float(args.camera_offset_min_m),
-            camera_offset_max_m=float(args.camera_offset_max_m),
-            camera_position_jitter_m=float(args.camera_position_jitter_m),
-            view_jitter_rad=float(np.deg2rad(args.view_jitter_deg)),
             roll_jitter_rad=float(np.deg2rad(args.roll_jitter_deg)),
             plane_size_min_m=float(args.plane_size_min_m),
             plane_size_max_m=float(args.plane_size_max_m),
-            plane_offset_m=float(args.plane_offset_m),
             surface_sample_count=int(args.surface_sample_count),
             contact_sigma_m=float(args.contact_sigma_m),
             contact_d_max_m=float(args.contact_d_max_m),
@@ -488,7 +446,6 @@ class BuildJob:
     visibility_candidate_multiplier: int
     visibility_image_resolution: int
     wrist_axis: str
-    wrist_camera_p: tuple[float, float, float]
     grasp_azimuth_center_rad: float
     grasp_azimuth_jitter_rad: float
     grasp_elevation_min_rad: float
@@ -503,14 +460,9 @@ class BuildJob:
     side_camera_distance_max_m: float
     side_camera_target_jitter_m: float
     side_camera_palm_max_angle_rad: float
-    camera_offset_min_m: float
-    camera_offset_max_m: float
-    camera_position_jitter_m: float
-    view_jitter_rad: float
     roll_jitter_rad: float
     plane_size_min_m: float
     plane_size_max_m: float
-    plane_offset_m: float
     surface_sample_count: int
     contact_sigma_m: float
     contact_d_max_m: float
@@ -1271,8 +1223,6 @@ def _write_sample(
         camera_t_object=camera_t_object,
         mano_global_orient_object=mano_global_orient_object,
     )
-    grasp_pose_raw = np.concatenate([wrist_translation_raw, mano_orient_raw], axis=0).astype(np.float32)
-    grasp_target_raw = np.concatenate([grasp_pose_raw, mano_hand_pose], axis=0).astype(np.float32)
 
     partial_points = normalizer.normalize_points(scene_points_camera)
     full_points = normalizer.normalize_points(full_points_camera)
@@ -1578,7 +1528,7 @@ def sample_visible_scene_points(
     to_view = view.camera_origin_object[None, :] - centroids
     visible = np.einsum("ij,ij->i", normals, to_view) > 0.0
     if not np.any(visible):
-        raise ValueError("no scene faces are visible from the virtual wrist camera")
+        raise ValueError("no scene faces are visible from the virtual side camera")
     triangles = triangles[visible]
     semantics = semantics[visible]
     areas = _triangle_areas(triangles)
@@ -1805,22 +1755,6 @@ def _normalize(vector: np.ndarray) -> np.ndarray:
     return (vector / np.float32(norm)).astype(np.float32)
 
 
-def _rotation_between_vectors(source: np.ndarray, target: np.ndarray) -> np.ndarray:
-    source = _normalize(source)
-    target = _normalize(target)
-    cross = np.cross(source, target)
-    dot = float(np.clip(np.dot(source, target), -1.0, 1.0))
-    cross_norm = float(np.linalg.norm(cross))
-    if cross_norm <= 1e-8:
-        if dot > 0.0:
-            return np.eye(3, dtype=np.float32)
-        axis = _orthogonal_axis(source)
-        return Rotation.from_rotvec(axis * np.float32(np.pi)).as_matrix().astype(np.float32)
-    axis = cross / np.float32(cross_norm)
-    angle = float(np.arctan2(cross_norm, dot))
-    return Rotation.from_rotvec(axis * np.float32(angle)).as_matrix().astype(np.float32)
-
-
 def _align_approach_and_palm_frames(
     *,
     source_approach: np.ndarray,
@@ -1960,14 +1894,8 @@ def _validate_args(args: argparse.Namespace, roots: DexGraspNetRoots) -> None:
     ):
         if int(getattr(args, name)) <= 0:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
-    if args.camera_offset_min_m < 0.0 or args.camera_offset_max_m < args.camera_offset_min_m:
-        raise ValueError("camera offset range must be non-negative and ordered")
-    if args.camera_position_jitter_m < 0.0:
-        raise ValueError("--camera-position-jitter-m must be non-negative")
     if args.plane_size_min_m <= 0.0 or args.plane_size_max_m < args.plane_size_min_m:
         raise ValueError("plane size range must be positive and ordered")
-    if args.plane_offset_m < 0.0:
-        raise ValueError("plane offset must be non-negative")
     if args.grasp_azimuth_jitter_deg < 0.0:
         raise ValueError("--grasp-azimuth-jitter-deg must be non-negative")
     if args.grasp_elevation_max_deg < args.grasp_elevation_min_deg:
@@ -2024,13 +1952,6 @@ def _validate_mano_cache_coverage(
             "--mano-cache-packed-root has too few rows for selected samples: "
             f"rows={grasp_index_array.shape[0]}, max_sample_index={max_sample_index}"
         )
-def _resolve_point_count_args(args: argparse.Namespace) -> None:
-    alias = args.num_points
-    if alias is not None:
-        if args.scene_num_points == DEFAULT_SCENE_NUM_POINTS:
-            args.scene_num_points = int(alias)
-        if args.object_num_points == DEFAULT_OBJECT_NUM_POINTS:
-            args.object_num_points = int(alias)
 
 
 def _validate_smoke_output(output_root: Path) -> dict[str, Any]:
