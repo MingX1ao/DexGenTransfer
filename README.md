@@ -8,8 +8,17 @@ The same generator serves five robot hands. Each hand fits the MANO landmarks
 and refines finger contacts using its own geometry, without further training.
 
 <p align="center">
-  <img src="docs/teaser.jpg" width="720" alt="A partial RGB-D observation becomes a MANO grasp, then finger contacts guide the grasp onto five robot hands.">
+  <a href="https://github.com/MingX1ao/DexGenTransfer/releases/tag/video-v1.0">
+    <img src="docs/teaser.jpg" width="720" alt="DexGenTransfer supplementary video. A partial RGB-D observation becomes a MANO grasp, then finger contacts guide the grasp onto five robot hands.">
+  </a>
+  <br>
+  <a href="https://github.com/MingX1ao/DexGenTransfer/releases/tag/video-v1.0"><strong>Supplementary video and chapters</strong></a>
+  &middot; <a href="https://github.com/MingX1ao/DexGenTransfer/releases/download/video-v1.0/DexGenTransfer.mp4">Download MP4</a>
+  (2:04, 1080p, 42.9 MiB)
 </p>
+
+The video shows simulated lifts, policy transfer from a Panda gripper to
+Sharpa Wave, and real-world grasping trials with a Wuji Hand on a Franka arm.
 
 ## What you can run
 
