@@ -12,7 +12,8 @@ and refines finger contacts using its own geometry, without further training.
     <img src="docs/teaser.jpg" width="720" alt="DexGenTransfer supplementary video. A partial RGB-D observation becomes a MANO grasp, then finger contacts guide the grasp onto five robot hands.">
   </a>
   <br>
-  <a href="https://github.com/MingX1ao/DexGenTransfer/releases/tag/video-v1.0"><strong>Supplementary video and chapters</strong></a>
+  <a href="https://arxiv.org/abs/2612.49752"><strong>Paper (arXiv)</strong></a>
+  &middot; <a href="https://github.com/MingX1ao/DexGenTransfer/releases/tag/video-v1.0"><strong>Supplementary video and chapters</strong></a>
   &middot; <a href="https://github.com/MingX1ao/DexGenTransfer/releases/download/video-v1.0/DexGenTransfer.mp4">Download MP4</a>
   (2:04, 1080p, 42.9 MiB)
 </p>
@@ -103,15 +104,19 @@ camera-frame samples. Its checkpoints cannot be used directly for SAPIEN lifts.
 
 ## Citation
 
-Use [CITATION.cff](CITATION.cff) to cite the software. Include the commit
-or release you used so others can reproduce your setup.
+If you use DexGenTransfer in your research, please cite our
+[arXiv preprint](https://arxiv.org/abs/2612.49752).
 
 ```bibtex
-@software{dexgentransfer,
-  author = {{DexGenTransfer Project Team}},
-  title  = {{DexGenTransfer}: Cross-Embodiment Dexterous Grasp Generation
-            with Training-Free Interaction Adaptation},
-  url    = {https://github.com/MingX1ao/DexGenTransfer}
+@misc{wang2026dexgentransfercrossembodimentdexterousgrasp,
+  title         = {{DexGenTransfer}: Cross-Embodiment Dexterous Grasp Generation
+                   with Training-Free Interaction Adaptation},
+  author        = {Junhao Wang and Jianshu Hu and Shuguang Li and Xiao Li and Yutong Ban},
+  year          = {2026},
+  eprint        = {2612.49752},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.RO},
+  url           = {https://arxiv.org/abs/2612.49752}
 }
 ```
 

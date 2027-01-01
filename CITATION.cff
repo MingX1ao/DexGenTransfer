@@ -1,9 +1,25 @@
 cff-version: 1.2.0
-message: "If you use DexGenTransfer in your research, please cite this software."
-type: software
-title: "DexGenTransfer: Cross-Embodiment Dexterous Grasp Generation with Training-Free Interaction Adaptation"
+message: "If you use DexGenTransfer in your research, please cite our arXiv preprint."
+title: "DexGenTransfer"
 authors:
   - name: "DexGenTransfer Project Team"
+preferred-citation:
+  type: generic
+  title: "DexGenTransfer: Cross-Embodiment Dexterous Grasp Generation with Training-Free Interaction Adaptation"
+  authors:
+    - family-names: Wang
+      given-names: Junhao
+    - family-names: Hu
+      given-names: Jianshu
+    - family-names: Li
+      given-names: Shuguang
+    - family-names: Li
+      given-names: Xiao
+    - family-names: Ban
+      given-names: Yutong
+  year: 2026
+  doi: "10.48550/arXiv.2612.49752"
+  url: "https://arxiv.org/abs/2612.49752"
 repository-code: "https://github.com/MingX1ao/DexGenTransfer"
 license: MIT
 keywords:
